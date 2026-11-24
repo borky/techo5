@@ -697,8 +697,9 @@ You can tune a lot of it from Home Assistant: **Microphone gain**, **Microphone 
 averaged, center mic only, delay and sum, or beamformer), **Microphone leveling** (the automatic gain),
 **Microphone noise reduction**, **Microphone echo cancellation**, **Microphone echo suppression** (off
 by default: it takes down what the echo canceller leaves behind over loud music, at up to 10 dB off a
-voice where the music is) and the **Wake word threshold**. The defaults are what worked best in my
-testing, but every room is different.
+voice where the music is; it needs Microphone echo cancellation on with the built-in canceller, and
+does nothing with WebRTC's, which a call uses) and the **Wake word threshold**. The defaults are what
+worked best in my testing, but every room is different.
 [Microphone settings](docs/setup.md#microphone-settings) says what each one does, its range and its
 default.
 
