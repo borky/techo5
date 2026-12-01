@@ -1556,7 +1556,8 @@ step 30 is about as loud as step 15 was under Fire OS, so matching Fire OS's lou
 step, and the higher steps use the tuning's flatter filters. With it, a step keeps the extra bass and
 treble Fire OS gave it at that loudness. The top steps are then much louder than without it (step 30
 about 20 dB louder), and the tuning's compressor works as hard as it did under Fire OS; turn the
-volume down after switching it on.
+volume down after switching it on. **Louder top volume** does nothing while it is on, as this curve
+already takes the top steps past it.
 
 **Headphone jack sleeps when idle** (devices with a headphone jack, which leaves out the Echo Input:
 its line out is its speaker; off by default; the setup page under **Speaker and voice**, and the

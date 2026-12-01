@@ -45,8 +45,7 @@ func speakerSection(w http.ResponseWriter, token string) {
 	}
 	if p.StockCurveAvailable() {
 		sc := p.StockCurve()
-		fmt.Fprintf(w, `<p><label><input type="checkbox" name="stock_curve" value="yes" style="width:auto"%s> Stock volume curve:
-	  each step as loud as under the stock firmware, through the same tuning, so the quieter steps keep its extra bass and treble; the top steps are much louder than without it</label><input type="hidden" name="was_stock_curve" value="%t"></p>`, checkedIf(sc), sc)
+		fmt.Fprintf(w, `<p><label><input type="checkbox" name="stock_curve" value="yes" style="width:auto"%s> %s</label><input type="hidden" name="was_stock_curve" value="%t"></p>`, checkedIf(sc), tr("web_speaker_stock_curve"), sc)
 	}
 	if p.JackSleepAvailable() {
 		js := p.JackSleep()
