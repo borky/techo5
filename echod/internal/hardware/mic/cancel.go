@@ -57,6 +57,8 @@ const cancelMu = 0.1
 // with the suppressor 7 or 8 (a change as small as its delay moves one either way), most scores rising
 // from 0.4-0.7 to over 0.9; 30 s of the same music alone scored nothing near a wake word either way.
 // A floor of -15 dB heard no more and took more off a voice; once over the estimate heard fewer.
+// Measured only there: on the Echo Dot 5th gen it runs after the cascade (aec.Freq adds no delay, so
+// what it is given and what it predicts stay lined up), unmeasured.
 const (
 	suppressOver    = 2
 	suppressFloorDB = -10
@@ -276,6 +278,10 @@ func (c *canceller) fitTaps(taps int) {
 	f.SetAdapting(c.adapting.Load())
 	c.filter.Store(&filterSlot{f})
 	f.SetAdapting(c.adapting.Load()) // a SetAdapting between the two lines above reached the old filter
+	// What the suppressor learned of the leak was the old filter's: a new one leaves another amount
+	// behind, so a leak learned on a worse filter would take a voice down for the two seconds it
+	// takes to learn the new one.
+	c.sup.Reset()
 	slog.Info("echo cancellation filter length", "from", old.Taps(), "to", taps)
 }
 
@@ -474,6 +480,18 @@ func (s *Source) ERLE() float64 {
 func (s *Source) SetCanceling(on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !on && s.canceling && s.cancel != nil {
+		// apply is not called while canceling is off, so a run going now would otherwise still be
+		// running when it is turned back on, and its end would fade from audio held since.
+		c := s.cancel
+		if c.active.Swap(false) {
+			c.erle.Store(0)
+			c.best.Store(0)
+		}
+		c.hold = 0
+		c.stopping = false
+		c.restartSup()
+	}
 	s.canceling = on
 }
 
