@@ -49,6 +49,8 @@ func speakerSection(w http.ResponseWriter, token string) {
 	}
 	louder := c.Speaker.LouderSpeech
 	fmt.Fprintf(w, `<p><label><input type="checkbox" name="louder" value="yes" style="width:auto"%s> %s</label><input type="hidden" name="was_louder" value="%t"></p>`, checkedIf(louder), tr("web_speaker_louder_speech"), louder)
+	choiceField(w, "voicequality", tr("web_speaker_voice_quality"),
+		config.Labels(config.VoiceQualities()), c.Speaker.VoiceQuality.Label())
 
 	if models := wake.Lib().Ours(); len(models) > 0 {
 		cur := c.Wake.Slot(0).ID
@@ -247,6 +249,11 @@ func saveSpeaker(r *http.Request) string {
 	if was := r.PostFormValue("was_jack_sleep"); was != "" && p.JackSleepAvailable() {
 		if on := r.PostFormValue("jack_sleep") == "yes"; strconv.FormatBool(on) != was {
 			p.SetJackSleep(on)
+		}
+	}
+	if v, ok := changed(r, "voicequality"); ok {
+		if q, ok := config.ByLabel(config.VoiceQualities(), v); ok {
+			p.SetVoiceQuality(q)
 		}
 	}
 	if was := r.PostFormValue("was_louder"); was != "" {
