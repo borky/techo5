@@ -170,3 +170,23 @@ func TestSuppressorTurnedOnInARunFadesFromTheFilter(t *testing.T) {
 		t.Errorf("turned on in a run, the first sample is %d: the filter gives %d, the microphone %d", got[0], want[0], mic[0])
 	}
 }
+
+// Canceling turned off in a run and on again with nothing playing hands back the mix as it is: no
+// fade out of what the suppressor held when it was turned off.
+func TestCancelingTurnedOffInARunLeavesNoStaleFade(t *testing.T) {
+	src := &Source{cancel: newCanceller(), canceling: true}
+	c := src.cancel
+	mic := sine300()
+	src.SetSuppressing(true)
+	for n := 0; n < 20; n++ {
+		c.apply(rawFrame(n, true), mic)
+	}
+	src.SetCanceling(false)
+	src.SetCanceling(true)
+	if c.active.Load() {
+		t.Fatal("the run was still going after canceling was turned off")
+	}
+	if out := c.apply(rawFrame(20, false), mic); out != nil {
+		t.Error("with nothing playing, turning canceling back on handed back a faded block")
+	}
+}
