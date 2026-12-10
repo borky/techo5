@@ -1,3 +1,5 @@
+//go:build !dot
+
 package ytcast
 
 import (
@@ -40,6 +42,9 @@ type session struct {
 	screen string
 	device string
 	token  string
+
+	// ctx is the session's: what is sent on it ends with it.
+	ctx context.Context
 
 	mu   sync.Mutex
 	sid  string
@@ -262,6 +267,18 @@ func (s *session) bind(ctx context.Context) error {
 func (s *session) run(ctx context.Context) error {
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	s.ctx = rctx
+	s.f.mu.Lock()
+	s.f.sess = s
+	s.f.mu.Unlock()
+	defer func() {
+		s.f.mu.Lock()
+		if s.f.sess == s {
+			s.f.sess = nil
+		}
+		s.f.mu.Unlock()
+	}()
+	go s.f.keepTelling(rctx)
 	go func() {
 		for {
 			select {
@@ -350,27 +367,21 @@ type outgoing struct {
 	fields map[string]string
 }
 
-// handle answers what a phone sent. For now each is logged, and a phone connecting is told that
-// nothing plays yet, which is what keeps its controls up.
+// handle answers what a phone sent: a phone connecting is told what plays, where the queue is and the
+// volume, which is what brings its controls up; the rest is playback (play.go).
 func (s *session) handle(ctx context.Context, m message) {
 	switch m.name {
 	case "noop", "c", "S":
 		return
-	case "loungeStatus", "remoteConnected", "remoteDisconnected":
+	case "loungeStatus", "remoteConnected":
 		slog.Info("ytcast: lounge", "message", m.name)
-		go func() {
-			err := s.send(ctx,
-				outgoing{"onHasPreviousNextChanged", map[string]string{"hasNext": "false", "hasPrevious": "false"}},
-				outgoing{"nowPlaying", map[string]string{}})
-			if err != nil {
-				slog.Warn("ytcast: answering a phone failed", "err", err)
-			}
-		}()
-	case "getNowPlaying":
-		go func() { _ = s.send(ctx, outgoing{"nowPlaying", map[string]string{}}) }()
+		s.f.tell(s.f.navMessage(), s.f.nowPlayingNow(), volumeMessage())
+	case "remoteDisconnected":
+		slog.Info("ytcast: lounge", "message", m.name)
 	default:
 		fields := m.fields()
 		slog.Info("ytcast: lounge", "message", m.name, "video", fields["videoId"], "time", fields["currentTime"],
-			"list", fields["listId"], "volume", fields["volume"], "to", fields["newTime"])
+			"index", fields["currentIndex"], "volume", fields["volume"], "to", fields["newTime"])
+		s.f.command(ctx, m)
 	}
 }

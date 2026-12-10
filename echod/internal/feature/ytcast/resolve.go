@@ -1,0 +1,227 @@
+//go:build !dot
+
+package ytcast
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Resolving: from a video's id to an address the player plays. The Show asks YouTube's player API
+// itself, as YouTube's iOS production app (IOS_PRODUCER) does: that client is answered with an HLS
+// manifest whose streams carry the picture and the sound together, H.264 and AAC, with no signature to
+// work out and no token to show, so neither JavaScript nor anything on another machine is needed. It is
+// the part YouTube changes most: when it stops working, this is where to look first (the clients
+// yt-dlp keeps in yt_dlp/extractor/youtube/_base.py say what YouTube answers now).
+
+// client is the YouTube client the Show asks as.
+var client = struct {
+	name, version, num, ua string
+	ctx                    map[string]any
+}{
+	name: "IOS_PRODUCER", version: "0.147.945", num: "92",
+	ua: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+	ctx: map[string]any{
+		"clientName": "IOS_PRODUCER", "clientVersion": "0.147.945", "deviceMake": "Apple",
+		"deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "US",
+		"userAgent": "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+	},
+}
+
+// playerURL is YouTube's player API; a variable for the tests.
+var playerURL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+
+// stream is what the player is given: the address of the one rendition chosen, what the video is
+// called, and how long it runs.
+type stream struct {
+	url   string
+	title string
+	dur   time.Duration
+	pick  variant
+}
+
+// variant is one rendition in the manifest.
+type variant struct {
+	url    string
+	height int
+	fps    float64
+	bw     int
+	codecs string
+}
+
+var videoIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+
+// errNotPlayable is a video YouTube will not hand this client (made for kids, age-restricted, private,
+// live only to signed-in viewers): its reason is said with it.
+var errNotPlayable = errors.New("ytcast: YouTube will not play this video here")
+
+// resolve is the rendition of the video id to play.
+func resolve(ctx context.Context, id string) (stream, error) {
+	if !videoIDRe.MatchString(id) {
+		return stream{}, fmt.Errorf("ytcast: not a video id: %q", id)
+	}
+	body, _ := json.Marshal(map[string]any{"context": map[string]any{"client": client.ctx}, "videoId": id,
+		"contentCheckOk": true, "racyCheckOk": true})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, playerURL, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", client.ua)
+	req.Header.Set("X-Youtube-Client-Name", client.num)
+	req.Header.Set("X-Youtube-Client-Version", client.version)
+	req.Header.Set("Origin", "https://www.youtube.com")
+	b, err := do(req)
+	if err != nil {
+		return stream{}, err
+	}
+	var p struct {
+		Playability struct {
+			Status string `json:"status"`
+			Reason string `json:"reason"`
+		} `json:"playabilityStatus"`
+		Streaming struct {
+			HLS string `json:"hlsManifestUrl"`
+		} `json:"streamingData"`
+		Details struct {
+			Title  string `json:"title"`
+			Length string `json:"lengthSeconds"`
+		} `json:"videoDetails"`
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return stream{}, err
+	}
+	if p.Playability.Status != "OK" {
+		return stream{}, fmt.Errorf("%w: %s %s", errNotPlayable, p.Playability.Status, p.Playability.Reason)
+	}
+	if p.Streaming.HLS == "" {
+		return stream{}, fmt.Errorf("%w: no HLS stream offered", errNotPlayable)
+	}
+	vs, err := manifest(ctx, p.Streaming.HLS)
+	if err != nil {
+		return stream{}, err
+	}
+	v, ok := choose(vs)
+	if !ok {
+		return stream{}, fmt.Errorf("%w: no H.264 rendition", errNotPlayable)
+	}
+	secs, _ := strconv.Atoi(p.Details.Length)
+	return stream{url: v.url, title: p.Details.Title, dur: time.Duration(secs) * time.Second, pick: v}, nil
+}
+
+// manifest is the renditions an HLS master playlist lists.
+func manifest(ctx context.Context, u string) ([]variant, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req.Header.Set("User-Agent", client.ua)
+	b, err := do(req)
+	if err != nil {
+		return nil, err
+	}
+	return variants(bytes.NewReader(b)), nil
+}
+
+// variants reads a master playlist: each #EXT-X-STREAM-INF and the address on the line after it.
+func variants(r io.Reader) []variant {
+	var out []variant
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	var cur *variant
+	for sc.Scan() {
+		l := strings.TrimSpace(sc.Text())
+		switch {
+		case strings.HasPrefix(l, "#EXT-X-STREAM-INF:"):
+			v := variant{}
+			for _, kv := range attrs(strings.TrimPrefix(l, "#EXT-X-STREAM-INF:")) {
+				switch kv[0] {
+				case "RESOLUTION":
+					if _, h, ok := strings.Cut(kv[1], "x"); ok {
+						v.height, _ = strconv.Atoi(h)
+					}
+				case "FRAME-RATE":
+					v.fps, _ = strconv.ParseFloat(kv[1], 64)
+				case "BANDWIDTH":
+					v.bw, _ = strconv.Atoi(kv[1])
+				case "CODECS":
+					v.codecs = kv[1]
+				}
+			}
+			cur = &v
+		case cur != nil && l != "" && !strings.HasPrefix(l, "#"):
+			cur.url = l
+			out = append(out, *cur)
+			cur = nil
+		}
+	}
+	return out
+}
+
+// attrs splits an attribute list, minding the commas inside quoted values (CODECS="avc1...,mp4a...").
+func attrs(s string) [][2]string {
+	var out [][2]string
+	for s != "" {
+		k, rest, ok := strings.Cut(s, "=")
+		if !ok {
+			break
+		}
+		var v string
+		if strings.HasPrefix(rest, `"`) {
+			end := strings.IndexByte(rest[1:], '"')
+			if end < 0 {
+				break
+			}
+			v, rest = rest[1:1+end], rest[2+end:]
+		} else {
+			v, rest, _ = strings.Cut(rest, ",")
+			rest = "," + rest
+		}
+		out = append(out, [2]string{strings.TrimSpace(k), v})
+		s = strings.TrimPrefix(rest, ",")
+	}
+	return out
+}
+
+// choose is the rendition to play: H.264 with its sound, the tallest up to 720 lines at no more than
+// 30 frames a second, which an Echo Show 5 1st gen decodes with room to spare; failing that, the
+// tallest up to 480 lines at any rate; failing that, the shortest there is. (A 720p at 60 frames
+// takes two of its four cores to decode, before the screen and the sound.)
+func choose(vs []variant) (variant, bool) {
+	var best variant
+	found := false
+	better := func(v variant, maxH int, maxFPS float64) {
+		if v.height > maxH || (maxFPS > 0 && v.fps > maxFPS+0.5) {
+			return
+		}
+		if !found || v.height > best.height || (v.height == best.height && v.bw > best.bw) {
+			best, found = v, true
+		}
+	}
+	h264 := vs[:0:0]
+	for _, v := range vs {
+		if strings.Contains(v.codecs, "avc1") && strings.Contains(v.codecs, "mp4a") {
+			h264 = append(h264, v)
+		}
+	}
+	for _, v := range h264 {
+		better(v, 720, 30)
+	}
+	if !found {
+		for _, v := range h264 {
+			better(v, 480, 0)
+		}
+	}
+	if !found {
+		for _, v := range h264 {
+			if !found || v.height < best.height {
+				best, found = v, true
+			}
+		}
+	}
+	return best, found
+}

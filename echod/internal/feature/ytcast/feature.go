@@ -1,3 +1,5 @@
+//go:build !dot
+
 // Package ytcast makes a Show a screen the YouTube app casts to: it is listed in the app's Cast
 // button beside the smart TVs, and a video sent to it plays full screen. Fork-only (FORK.md).
 //
@@ -54,6 +56,10 @@ type Feature struct {
 	launched chan string
 	// running is whether a phone launched the app since the receiver came on: the DIAL status says so.
 	running bool
+	// sess is the Lounge session open now, for what the player does to be told to the phones.
+	sess *session
+
+	pb playback
 }
 
 // saved is the receiver's own file in the state folder (stateFile): whether it is on, and the ids
@@ -79,6 +85,20 @@ func Get() *Feature {
 			Base:      esphome.Base{ObjectID: "youtube_cast", Name: "YouTube cast", Icon: "mdi:youtube", Category: esphome.CategoryConfig},
 			OnCommand: shared.Set,
 		}
+		// What the player does is looked at away from its telling: it may tell while it holds its own
+		// lock, and looking reads its state.
+		changes := make(chan struct{}, 1)
+		video.Listen(func() {
+			select {
+			case changes <- struct{}{}:
+			default:
+			}
+		})
+		go func() {
+			for range changes {
+				shared.videoChanged()
+			}
+		}()
 	})
 	return shared
 }
