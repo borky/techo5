@@ -1,4 +1,4 @@
-//go:build !dot
+//go:build !dot && !panel
 
 package ytcast
 
@@ -43,6 +43,8 @@ type playback struct {
 	ended bool     // the video up played to its end
 	// lastSent is what the phones were last told, so a change is told once.
 	lastPhase video.Phase
+	// phones is how many phones the last loungeStatus listed, -1 before one did.
+	phones int
 }
 
 // tellEvery is how often the phones are told where a playing video is, between its changes: they move
@@ -56,21 +58,47 @@ func (f *Feature) current() *session {
 	return f.sess
 }
 
-// tell sends to the phones on the current session, if there is one, without holding anything up.
+// tell sends to the phones on the current session, if there is one, without holding anything up: the
+// session's sender posts it in its turn (session.queue).
 func (f *Feature) tell(out ...outgoing) {
-	s := f.current()
-	if s == nil {
+	if s := f.current(); s != nil {
+		s.queue(out...)
+	}
+}
+
+// phones is a loungeStatus's count of phones: when the last one has left and the switch for it is on,
+// the phones' video stops, as a TV's cast does when the phone disconnects.
+func (f *Feature) phones(n int) {
+	if n < 0 {
 		return
 	}
-	go func() {
-		if err := s.send(s.ctx, out...); err != nil && s.ctx.Err() == nil {
-			slog.Debug("ytcast: telling the phones failed", "err", err)
+	f.pb.mu.Lock()
+	was := f.pb.phones
+	f.pb.phones = n
+	f.pb.mu.Unlock()
+	if n == 0 && was > 0 && f.stopsWithPhone() {
+		if _, ok := f.ours(); ok {
+			slog.Info("ytcast: the last phone left, the video stops")
 		}
-	}()
+		f.stopOwn()
+	}
+}
+
+// stopOwn stops the phones' video, if it is the one up, and tells them nothing plays.
+func (f *Feature) stopOwn() {
+	if st, ok := f.ours(); ok {
+		video.StopID(st.ID)
+	}
+	f.pb.mu.Lock()
+	had := f.pb.id != ""
+	f.pb.mu.Unlock()
+	if had {
+		f.stopped()
+	}
 }
 
 // setPlaylist is a phone sending a video (and the queue it is in): it plays from where the phone was.
-func (f *Feature) setPlaylist(ctx context.Context, fl map[string]string) {
+func (f *Feature) setPlaylist(fl map[string]string) {
 	id := fl["videoId"]
 	queue := splitIDs(fl["videoIds"])
 	index, _ := strconv.Atoi(fl["currentIndex"])
@@ -87,7 +115,7 @@ func (f *Feature) setPlaylist(ctx context.Context, fl map[string]string) {
 	if len(queue) == 0 {
 		return
 	}
-	f.playIndex(ctx, index, start)
+	f.playIndex(index, start)
 }
 
 // updatePlaylist is the queue changed on a phone: what plays plays on.
@@ -102,8 +130,9 @@ func (f *Feature) updatePlaylist(fl map[string]string) {
 	f.tell(f.navMessage())
 }
 
-// playIndex plays the queue's video at index, from start.
-func (f *Feature) playIndex(ctx context.Context, index int, start time.Duration) {
+// playIndex plays the queue's video at index, from start. The video is found under the receiver's own
+// context, not the session's: a session opened again meanwhile does not cancel it.
+func (f *Feature) playIndex(index int, start time.Duration) {
 	f.pb.mu.Lock()
 	if index < 0 || index >= len(f.pb.queue) {
 		f.pb.mu.Unlock()
@@ -120,6 +149,12 @@ func (f *Feature) playIndex(ctx context.Context, index int, start time.Duration)
 	f.pb.mu.Unlock()
 	f.tell(f.nowPlaying(stLoading, start, 0), f.navMessage())
 
+	f.mu.Lock()
+	ctx := f.runCtx
+	f.mu.Unlock()
+	if ctx == nil {
+		return
+	}
 	go func() {
 		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -136,7 +171,9 @@ func (f *Feature) playIndex(ctx context.Context, index int, start time.Duration)
 			f.stopped()
 			return
 		}
-		slog.Info("ytcast: playing", "video", id, "title", s.title, "lines", s.pick.height, "fps", s.pick.fps, "own sound", s.audio != "",
+		// The title at Debug: the log is not to keep what the house watches.
+		slog.Debug("ytcast: found", "video", id, "title", s.title)
+		slog.Info("ytcast: playing", "video", id, "lines", s.pick.height, "fps", s.pick.fps, "own sound", s.audio != "",
 			"from", start.Round(time.Second), "found in", time.Since(t).Round(time.Millisecond))
 		vid, err := video.Play(video.Request{URL: s.url, Title: s.title, Origin: video.FromHomeAssistant, Start: start, Audio: s.audio})
 		if err != nil {
@@ -145,10 +182,19 @@ func (f *Feature) playIndex(ctx context.Context, index int, start time.Duration)
 			return
 		}
 		f.pb.mu.Lock()
-		if gen == f.pb.gen {
+		current := gen == f.pb.gen
+		if current {
 			f.pb.vid = vid
 		}
 		f.pb.mu.Unlock()
+		if !current {
+			// A stop or another video came while this one was starting: it is nobody's now.
+			video.StopID(vid)
+			return
+		}
+		// What the player said before the video was known as the phones' (a start that failed at
+		// once) is looked at now.
+		f.videoChanged()
 	}()
 }
 
@@ -187,9 +233,7 @@ func (f *Feature) videoChanged() {
 		f.pb.mu.Unlock()
 		f.tell(f.stateMsg(stEnded, st.Dur, st.Dur))
 		if hasNext {
-			if s := f.current(); s != nil {
-				f.playIndex(s.ctx, next, 0)
-			}
+			f.playIndex(next, 0)
 		}
 		return
 	case st.Failed == vid:
@@ -308,11 +352,11 @@ func volumeMessage() outgoing {
 }
 
 // command is play, pause, seek, stop, next, previous or the volume from a phone.
-func (f *Feature) command(ctx context.Context, m message) {
+func (f *Feature) command(m message) {
 	fl := m.fields()
 	switch m.name {
 	case "setPlaylist":
-		f.setPlaylist(ctx, fl)
+		f.setPlaylist(fl)
 	case "updatePlaylist":
 		f.updatePlaylist(fl)
 	case "play":
@@ -335,10 +379,7 @@ func (f *Feature) command(ctx context.Context, m message) {
 		}
 		f.tell(f.stateMsg(stLoading, to, st.Dur))
 	case "stopVideo":
-		if st, ok := f.ours(); ok {
-			video.StopID(st.ID)
-		}
-		f.stopped()
+		f.stopOwn()
 	case "next", "previous":
 		f.pb.mu.Lock()
 		i := f.pb.index + 1
@@ -346,7 +387,7 @@ func (f *Feature) command(ctx context.Context, m message) {
 			i = f.pb.index - 1
 		}
 		f.pb.mu.Unlock()
-		f.playIndex(ctx, i, 0)
+		f.playIndex(i, 0)
 	case "setVolume":
 		v, err := strconv.Atoi(fl["volume"])
 		if err != nil || v < 0 || v > 100 {

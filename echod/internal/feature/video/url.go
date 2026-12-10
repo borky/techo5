@@ -95,5 +95,10 @@ func Redacted(u *url.URL) string {
 		c.RawQuery = "…"
 	}
 	c.Fragment = ""
+	// YouTube's stream addresses carry their parameters in the path, the viewer's public address
+	// among them (.../ip/<address>/...): only the host is kept (feature/ytcast, fork-only).
+	if h := strings.ToLower(c.Hostname()); strings.HasSuffix(h, ".googlevideo.com") || strings.HasSuffix(h, ".youtube.com") {
+		c.Path, c.RawPath = "/…", ""
+	}
 	return c.String()
 }

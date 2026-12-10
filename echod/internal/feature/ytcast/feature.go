@@ -1,4 +1,4 @@
-//go:build !dot
+//go:build !dot && !panel
 
 // Package ytcast makes a Show a screen the YouTube app casts to: it is listed in the app's Cast
 // button beside the smart TVs, and a video sent to it plays full screen. Fork-only (FORK.md).
@@ -34,10 +34,11 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 )
 
+// Here is whether this build has the receiver: a Show or a Spot. Not a Dot, which has no screen, nor a
+// Panel, whose player (the Android app's) takes one address and would play YouTube's picture alone.
+const Here = true
+
 func init() {
-	if !video.Here {
-		return
-	}
 	component.Register(component.Network, Get(), component.Order(83))
 	web.Handle(pathPrefix, "", On, Get().serve)
 }
@@ -47,8 +48,14 @@ const pathPrefix = "/ytcast/"
 
 // Feature is the receiver.
 type Feature struct {
-	sw   *esphome.Switch
-	wake chan struct{}
+	sw     *esphome.Switch
+	stops  *esphome.Switch // the video stops when the last phone leaves
+	forget *esphome.Button // phones paired before are forgotten
+	wake   chan struct{}
+	// restart has Run open the receiver again (forget: a new screen id needs a new session).
+	restart bool
+	// runCtx is the receiver's while it is on: what the phones asked for is fetched under it.
+	runCtx context.Context
 
 	mu    sync.Mutex
 	state saved
@@ -67,9 +74,11 @@ type Feature struct {
 // same screen again. Its own file rather than the settings, as a fork-only feature: upstream's
 // settings stay as upstream keeps them.
 type saved struct {
-	On       bool   `json:"on"`
-	ScreenID string `json:"screen_id,omitempty"`
-	DeviceID string `json:"device_id,omitempty"`
+	On bool `json:"on"`
+	// KeepPlaying is the video playing on when the last phone leaves; off (the default), it stops.
+	KeepPlaying bool   `json:"keep_playing,omitempty"`
+	ScreenID    string `json:"screen_id,omitempty"`
+	DeviceID    string `json:"device_id,omitempty"`
 }
 
 var (
@@ -84,6 +93,16 @@ func Get() *Feature {
 		shared.sw = &esphome.Switch{
 			Base:      esphome.Base{ObjectID: "youtube_cast", Name: "YouTube cast", Icon: "mdi:youtube", Category: esphome.CategoryConfig},
 			OnCommand: shared.Set,
+		}
+		shared.stops = &esphome.Switch{
+			Base: esphome.Base{ObjectID: "youtube_cast_stops_with_phone", Name: "YouTube cast stops with the phone",
+				Icon: "mdi:cellphone-remove", Category: esphome.CategoryConfig},
+			OnCommand: shared.SetStopsWithPhone,
+		}
+		shared.forget = &esphome.Button{
+			Base: esphome.Base{ObjectID: "youtube_cast_forget_phones", Name: "YouTube cast forget phones",
+				Icon: "mdi:cellphone-erase", Category: esphome.CategoryConfig},
+			OnPress: shared.Forget,
 		}
 		// What the player does is looked at away from its telling: it may tell while it holds its own
 		// lock, and looking reads its state.
@@ -105,15 +124,56 @@ func Get() *Feature {
 
 func (f *Feature) Name() string { return "youtube_cast" }
 
-func (f *Feature) Entities() []esphome.Entity { return []esphome.Entity{f.sw} }
+func (f *Feature) Entities() []esphome.Entity { return []esphome.Entity{f.sw, f.stops, f.forget} }
 
 // Restore reads the receiver's own file; the settings hold nothing of it.
 func (f *Feature) Restore(config.Config) {
 	f.mu.Lock()
 	f.state = load()
-	on := f.state.On
+	on, keep := f.state.On, f.state.KeepPlaying
 	f.mu.Unlock()
 	f.sw.Set(on)
+	f.stops.Set(!keep)
+}
+
+// stopsWithPhone is whether the phones' video stops when the last of them leaves.
+func (f *Feature) stopsWithPhone() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.state.KeepPlaying
+}
+
+// SetStopsWithPhone is its switch, from Home Assistant.
+func (f *Feature) SetStopsWithPhone(on bool) {
+	f.mu.Lock()
+	f.state.KeepPlaying = !on
+	err := f.saveLocked()
+	f.mu.Unlock()
+	if err != nil {
+		slog.Error("saving a setting failed", "setting", "youtube_cast_stops_with_phone", "err", err)
+	}
+	f.stops.Set(on)
+	slog.Info("setting changed", "setting", "youtube_cast_stops_with_phone", "using", on)
+}
+
+// Forget unpairs every phone: the screen gets a new id from YouTube, and a phone paired with the old
+// one (YouTube keeps a pairing for good) no longer reaches the Show; a phone in the house finds it again
+// by its Cast button, as the first time.
+func (f *Feature) Forget() {
+	f.mu.Lock()
+	f.state.ScreenID = ""
+	err := f.saveLocked()
+	f.restart = true
+	f.mu.Unlock()
+	if err != nil {
+		slog.Error("ytcast: forgetting the phones failed", "err", err)
+		return
+	}
+	slog.Info("ytcast: phones forgotten, the screen gets a new id")
+	select {
+	case f.wake <- struct{}{}:
+	default:
+	}
 }
 
 // On is whether the receiver is on now.
@@ -171,11 +231,14 @@ func (f *Feature) Run(ctx context.Context) error {
 	for {
 		if On() {
 			rctx, cancel := context.WithCancel(ctx)
+			f.mu.Lock()
+			f.runCtx, f.restart = rctx, false
+			f.mu.Unlock()
 			var wg sync.WaitGroup
 			wg.Add(2)
 			go func() { defer wg.Done(); f.announce(rctx) }()
 			go func() { defer wg.Done(); f.lounge(rctx) }()
-			for On() && ctx.Err() == nil {
+			for On() && ctx.Err() == nil && !f.restarting() {
 				select {
 				case <-ctx.Done():
 				case <-f.wake:
@@ -184,8 +247,14 @@ func (f *Feature) Run(ctx context.Context) error {
 			cancel()
 			wg.Wait()
 			f.mu.Lock()
-			f.running = false
+			f.running, f.runCtx = false, nil
+			again := f.restart
 			f.mu.Unlock()
+			if again && On() && ctx.Err() == nil {
+				continue // forget: open again with a new screen id
+			}
+			// Nobody can control the phones' video now: it stops with the receiver.
+			f.stopOwn()
 			slog.Info("ytcast: receiver off")
 		}
 		select {
@@ -194,6 +263,12 @@ func (f *Feature) Run(ctx context.Context) error {
 		case <-f.wake:
 		}
 	}
+}
+
+func (f *Feature) restarting() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.restart
 }
 
 // friendlyName is what the YouTube app lists the device as.
