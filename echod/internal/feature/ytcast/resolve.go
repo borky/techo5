@@ -45,6 +45,7 @@ var playerURL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
 // called, and how long it runs.
 type stream struct {
 	url   string
+	audio string // the sound's own stream, where the rendition is picture alone; "" when it is in it
 	title string
 	dur   time.Duration
 	pick  variant
@@ -57,6 +58,10 @@ type variant struct {
 	fps    float64
 	bw     int
 	codecs string
+	// audio is the address of the sound the rendition names (AUDIO="group"), from the manifest's
+	// #EXT-X-MEDIA of that group: YouTube's renditions are picture alone, and their CODECS name the
+	// sound they are meant to be played with.
+	audio string
 }
 
 var videoIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
@@ -113,7 +118,7 @@ func resolve(ctx context.Context, id string) (stream, error) {
 		return stream{}, fmt.Errorf("%w: no H.264 rendition", errNotPlayable)
 	}
 	secs, _ := strconv.Atoi(p.Details.Length)
-	return stream{url: v.url, title: p.Details.Title, dur: time.Duration(secs) * time.Second, pick: v}, nil
+	return stream{url: v.url, audio: v.audio, title: p.Details.Title, dur: time.Duration(secs) * time.Second, pick: v}, nil
 }
 
 // manifest is the renditions an HLS master playlist lists.
@@ -127,15 +132,27 @@ func manifest(ctx context.Context, u string) ([]variant, error) {
 	return variants(bytes.NewReader(b)), nil
 }
 
-// variants reads a master playlist: each #EXT-X-STREAM-INF and the address on the line after it.
+// variants reads a master playlist: each #EXT-X-STREAM-INF and the address on the line after it, with
+// the address of the sound its AUDIO group names.
 func variants(r io.Reader) []variant {
 	var out []variant
+	groups := map[string]string{} // an audio group's id: its default stream's address
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	var cur *variant
 	for sc.Scan() {
 		l := strings.TrimSpace(sc.Text())
 		switch {
+		case strings.HasPrefix(l, "#EXT-X-MEDIA:"):
+			m := map[string]string{}
+			for _, kv := range attrs(strings.TrimPrefix(l, "#EXT-X-MEDIA:")) {
+				m[kv[0]] = kv[1]
+			}
+			if m["TYPE"] == "AUDIO" && m["URI"] != "" {
+				if _, seen := groups[m["GROUP-ID"]]; !seen || m["DEFAULT"] == "YES" {
+					groups[m["GROUP-ID"]] = m["URI"]
+				}
+			}
 		case strings.HasPrefix(l, "#EXT-X-STREAM-INF:"):
 			v := variant{}
 			for _, kv := range attrs(strings.TrimPrefix(l, "#EXT-X-STREAM-INF:")) {
@@ -150,6 +167,8 @@ func variants(r io.Reader) []variant {
 					v.bw, _ = strconv.Atoi(kv[1])
 				case "CODECS":
 					v.codecs = kv[1]
+				case "AUDIO":
+					v.audio = kv[1] // the group's id until the end, where it becomes the group's address
 				}
 			}
 			cur = &v
@@ -157,6 +176,12 @@ func variants(r io.Reader) []variant {
 			cur.url = l
 			out = append(out, *cur)
 			cur = nil
+		}
+	}
+	// A group may be named after the renditions using it: their sound is looked up once all is read.
+	for i := range out {
+		if out[i].audio != "" {
+			out[i].audio = groups[out[i].audio]
 		}
 	}
 	return out

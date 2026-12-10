@@ -136,9 +136,9 @@ func (f *Feature) playIndex(ctx context.Context, index int, start time.Duration)
 			f.stopped()
 			return
 		}
-		slog.Info("ytcast: playing", "video", id, "title", s.title, "lines", s.pick.height, "fps", s.pick.fps,
+		slog.Info("ytcast: playing", "video", id, "title", s.title, "lines", s.pick.height, "fps", s.pick.fps, "own sound", s.audio != "",
 			"from", start.Round(time.Second), "found in", time.Since(t).Round(time.Millisecond))
-		vid, err := video.Play(video.Request{URL: s.url, Title: s.title, Origin: video.FromHomeAssistant, Start: start})
+		vid, err := video.Play(video.Request{URL: s.url, Title: s.title, Origin: video.FromHomeAssistant, Start: start, Audio: s.audio})
 		if err != nil {
 			slog.Warn("ytcast: the player would not play it", "video", id, "err", err)
 			f.stopped()
