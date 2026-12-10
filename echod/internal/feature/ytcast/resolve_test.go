@@ -9,9 +9,11 @@ import (
 
 const master = `#EXTM3U
 #EXT-X-INDEPENDENT-SEGMENTS
+#EXT-X-MEDIA:URI="https://example.invalid/a233.m3u8",TYPE=AUDIO,GROUP-ID="233",NAME="Default",DEFAULT=YES,AUTOSELECT=YES
+#EXT-X-MEDIA:URI="https://example.invalid/a234.m3u8",TYPE=AUDIO,GROUP-ID="234",NAME="Default",DEFAULT=YES,AUTOSELECT=YES
 #EXT-X-STREAM-INF:BANDWIDTH=310508,CODECS="avc1.4D4015,mp4a.40.5",RESOLUTION=426x240,FRAME-RATE=30,VIDEO-RANGE=SDR
 https://example.invalid/240.m3u8
-#EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=854x480,FRAME-RATE=30,VIDEO-RANGE=SDR
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,CODECS="avc1.4D401E,mp4a.40.2",RESOLUTION=854x480,FRAME-RATE=30,VIDEO-RANGE=SDR,AUDIO="234"
 https://example.invalid/480.m3u8
 #EXT-X-STREAM-INF:BANDWIDTH=3801024,CODECS="avc1.4D4020,mp4a.40.2",RESOLUTION=1280x720,FRAME-RATE=60,VIDEO-RANGE=SDR
 https://example.invalid/720p60.m3u8
@@ -27,7 +29,7 @@ func TestChooseSkips720At60(t *testing.T) {
 		t.Fatalf("variants = %+v", vs)
 	}
 	v, ok := choose(vs)
-	if !ok || v.url != "https://example.invalid/480.m3u8" {
+	if !ok || v.url != "https://example.invalid/480.m3u8" || v.audio != "https://example.invalid/a234.m3u8" {
 		t.Fatalf("choose = %+v, %v", v, ok)
 	}
 }

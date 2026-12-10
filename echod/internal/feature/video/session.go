@@ -206,6 +206,10 @@ func (s *session) play(insecure bool) (error, bool) {
 		if err != nil {
 			return err, false
 		}
+		if s.req.Audio != "" {
+			// The sound is the second address's own and only stream (Request.Audio).
+			info.AudioIndex, info.AudioCodec = 0, "separate"
+		}
 		s.mu.Lock()
 		s.info, s.rate, s.probed = info, FrameRate(info.FPS), true
 		s.sound = info.AudioIndex >= 0
@@ -231,7 +235,7 @@ func (s *session) play(insecure bool) (error, bool) {
 	s.mu.Unlock()
 	s.changed()
 
-	dec, err := start(s.ctx, DecodeArgs(Decoding{URL: s.u.String(), Info: info, Screen: s.screen, CAFile: caFileIf(), Insecure: insecure, Proxy: proxy, Start: from, Aspect: aspect}), true, s.sound)
+	dec, err := start(s.ctx, DecodeArgs(Decoding{URL: s.u.String(), Audio: s.req.Audio, Info: info, Screen: s.screen, CAFile: caFileIf(), Insecure: insecure, Proxy: proxy, Start: from, Aspect: aspect}), true, s.sound)
 	if err != nil {
 		return err, false
 	}
