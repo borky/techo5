@@ -1,4 +1,4 @@
-//go:build !dot
+//go:build !dot && !panel
 
 package ytcast
 
@@ -19,8 +19,9 @@ import (
 
 // Resolving: from a video's id to an address the player plays. The Show asks YouTube's player API
 // itself, as YouTube's iOS production app (IOS_PRODUCER) does: that client is answered with an HLS
-// manifest whose streams carry the picture and the sound together, H.264 and AAC, with no signature to
-// work out and no token to show, so neither JavaScript nor anything on another machine is needed. It is
+// manifest of H.264 renditions with no signature to work out and no token to show, so neither
+// JavaScript nor anything on another machine is needed. Each rendition is picture alone; the AAC sound
+// it is meant for is a stream of its own, the one its AUDIO group names (variants). It is
 // the part YouTube changes most: when it stops working, this is where to look first (the clients
 // yt-dlp keeps in yt_dlp/extractor/youtube/_base.py say what YouTube answers now).
 
@@ -62,6 +63,8 @@ type variant struct {
 	// #EXT-X-MEDIA of that group: YouTube's renditions are picture alone, and their CODECS name the
 	// sound they are meant to be played with.
 	audio string
+	// noSound is a rendition whose AUDIO group the manifest did not list: it would play silent.
+	noSound bool
 }
 
 var videoIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
@@ -182,6 +185,7 @@ func variants(r io.Reader) []variant {
 	for i := range out {
 		if out[i].audio != "" {
 			out[i].audio = groups[out[i].audio]
+			out[i].noSound = out[i].audio == ""
 		}
 	}
 	return out
@@ -229,8 +233,16 @@ func choose(vs []variant) (variant, bool) {
 	}
 	h264 := vs[:0:0]
 	for _, v := range vs {
-		if strings.Contains(v.codecs, "avc1") && strings.Contains(v.codecs, "mp4a") {
+		if strings.Contains(v.codecs, "avc1") && strings.Contains(v.codecs, "mp4a") && !v.noSound {
 			h264 = append(h264, v)
+		}
+	}
+	if len(h264) == 0 {
+		// None with its sound found: a silent picture is better than nothing.
+		for _, v := range vs {
+			if strings.Contains(v.codecs, "avc1") {
+				h264 = append(h264, v)
+			}
 		}
 	}
 	for _, v := range h264 {

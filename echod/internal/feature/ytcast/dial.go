@@ -1,4 +1,4 @@
-//go:build !dot
+//go:build !dot && !panel
 
 package ytcast
 
@@ -73,7 +73,7 @@ func (f *Feature) announce(ctx context.Context) {
 		if len(last) > 256 {
 			clear(last)
 		}
-		go reply(from, device)
+		reply(from, device)
 	}
 }
 
@@ -159,6 +159,10 @@ func (f *Feature) serve(w http.ResponseWriter, r *http.Request) {
   <state>`+state+`</state>
 </service>`)
 	case path == appPath && r.Method == http.MethodPost:
+		if !fromApp(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
 		q, _ := url.ParseQuery(string(body))
 		code := q.Get("pairingCode")
@@ -176,6 +180,10 @@ func (f *Feature) serve(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Location", base(host)+"apps/YouTube/run")
 		w.WriteHeader(http.StatusCreated)
 	case path == appPath+"/run" && r.Method == http.MethodDelete:
+		if !fromApp(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		f.mu.Lock()
 		f.running = false
 		f.mu.Unlock()
@@ -183,4 +191,21 @@ func (f *Feature) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// fromApp is whether a launch or a stop comes from an app rather than a web page. A page can send a
+// form here with no question asked of the browser first, and a launch registers a pairing code for
+// good: a page opened anywhere in the house could pair a phone of its own with the Show. The YouTube
+// apps send their package as the Origin (package:com.google.android.youtube) or none; a browser sends
+// the page's (http:, https:, file:, or null). As DIAL asks of a server, only YouTube's own site is let
+// through of those.
+func fromApp(r *http.Request) bool {
+	o := strings.ToLower(strings.TrimSpace(r.Header.Get("Origin")))
+	switch {
+	case o == "", strings.HasPrefix(o, "package:"):
+		return true
+	case o == "https://www.youtube.com", o == "https://m.youtube.com", o == "https://music.youtube.com":
+		return true
+	}
+	return false
 }

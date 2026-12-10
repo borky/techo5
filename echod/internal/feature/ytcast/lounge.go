@@ -1,4 +1,4 @@
-//go:build !dot
+//go:build !dot && !panel
 
 package ytcast
 
@@ -45,6 +45,8 @@ type session struct {
 
 	// ctx is the session's: what is sent on it ends with it.
 	ctx context.Context
+	// out is what is waiting to be sent, in order (sender).
+	out chan []outgoing
 
 	mu   sync.Mutex
 	sid  string
@@ -262,12 +264,13 @@ func (s *session) bind(ctx context.Context) error {
 	return nil
 }
 
-// run reads the session's long polls until it ends, handling each message, and registers the pairing
-// codes the phones bring meanwhile.
+// run reads the session's long polls until it ends, handling each message, sends what the Show has to
+// say one message batch at a time (sender), and registers the pairing codes the phones bring meanwhile.
 func (s *session) run(ctx context.Context) error {
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s.ctx = rctx
+	s.out = make(chan []outgoing, 32)
 	s.f.mu.Lock()
 	s.f.sess = s
 	s.f.mu.Unlock()
@@ -278,6 +281,7 @@ func (s *session) run(ctx context.Context) error {
 		}
 		s.f.mu.Unlock()
 	}()
+	go s.sender(rctx)
 	go s.f.keepTelling(rctx)
 	go func() {
 		for {
@@ -294,32 +298,54 @@ func (s *session) run(ctx context.Context) error {
 		}
 	}()
 	for rctx.Err() == nil {
-		if err := s.poll(rctx); err != nil {
+		began := time.Now()
+		n, err := s.poll(rctx)
+		if err != nil {
 			return err
+		}
+		// A poll answered at once with nothing in it is not asked again at once.
+		if n == 0 && time.Since(began) < time.Second && !after(rctx, time.Second) {
+			break
 		}
 	}
 	return rctx.Err()
 }
 
-// poll is one long poll: each message is handled as it arrives.
-func (s *session) poll(ctx context.Context) error {
+// quiet is how long a poll may bring nothing before its connection is taken for dead: YouTube sends a
+// noop about every 30 s, and a connection that dropped without a word (Wi-Fi gone a moment) would
+// otherwise be noticed only by the kernel's keepalive, minutes later.
+const quiet = 90 * time.Second
+
+// poll is one long poll: each message is handled as it arrives. It says how many came.
+func (s *session) poll(ctx context.Context) (int, error) {
 	s.mu.Lock()
 	q := s.params("poll").Encode()
 	s.mu.Unlock()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, loungeURL+"/bc/bind?"+q, nil)
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	idle := time.AfterFunc(quiet, cancel)
+	defer idle.Stop()
+	req, _ := http.NewRequestWithContext(pctx, http.MethodGet, loungeURL+"/bc/bind?"+q, nil)
 	resp, err := pollClient.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return statusErr(resp.StatusCode, b)
+		return 0, statusErr(resp.StatusCode, b)
 	}
-	return each(resp.Body, func(m message) {
+	n := 0
+	err = each(resp.Body, func(m message) {
+		idle.Reset(quiet)
+		n++
 		s.take([]message{m})
-		s.handle(ctx, m)
+		s.handle(m)
 	})
+	if err != nil && pctx.Err() != nil && ctx.Err() == nil {
+		return n, errors.New("ytcast: the lounge went quiet")
+	}
+	return n, err
 }
 
 // take keeps what the session numbers by from YouTube's messages: its ids, and the last one seen.
@@ -341,7 +367,33 @@ func (s *session) take(msgs []message) {
 	}
 }
 
-// send posts messages to the phones: each a name and its fields.
+// queue hands messages to the session's sender, without waiting: what the Show says is said again
+// soon (keepTelling, a phone asking), so a batch that finds the queue full is dropped.
+func (s *session) queue(out ...outgoing) {
+	select {
+	case s.out <- out:
+	default:
+		slog.Debug("ytcast: telling the phones fell behind, a message dropped")
+	}
+}
+
+// sender posts the queued batches one after another: the session numbers what it sends (ofs), and
+// YouTube takes them in that order, one request at a time.
+func (s *session) sender(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case out := <-s.out:
+			if err := s.send(ctx, out...); err != nil && ctx.Err() == nil {
+				slog.Debug("ytcast: telling the phones failed", "err", err)
+			}
+		}
+	}
+}
+
+// send posts messages to the phones: each a name and its fields. They are counted as sent (ofs) only
+// once YouTube took them, so one lost on the way leaves no gap in the numbering.
 func (s *session) send(ctx context.Context, out ...outgoing) error {
 	s.mu.Lock()
 	q := s.params("send").Encode()
@@ -353,12 +405,16 @@ func (s *session) send(ctx context.Context, out ...outgoing) error {
 			form.Set(p+k, v)
 		}
 	}
-	s.ofs += len(out)
 	s.mu.Unlock()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/bc/bind?"+q, strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	_, err := do(req)
-	return err
+	if _, err := do(req); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.ofs += len(out)
+	s.mu.Unlock()
+	return nil
 }
 
 // outgoing is a message to the phones.
@@ -368,12 +424,18 @@ type outgoing struct {
 }
 
 // handle answers what a phone sent: a phone connecting is told what plays, where the queue is and the
-// volume, which is what brings its controls up; the rest is playback (play.go).
-func (s *session) handle(ctx context.Context, m message) {
+// volume, which is what brings its controls up; the last phone leaving stops the video, when the
+// switch for that is on (phones); the rest is playback (play.go).
+func (s *session) handle(m message) {
 	switch m.name {
 	case "noop", "c", "S":
 		return
-	case "loungeStatus", "remoteConnected":
+	case "loungeStatus":
+		n := remotes(m.fields()["devices"])
+		slog.Info("ytcast: lounge", "message", m.name, "phones", n)
+		s.f.phones(n)
+		s.f.tell(s.f.navMessage(), s.f.nowPlayingNow(), volumeMessage())
+	case "remoteConnected":
 		slog.Info("ytcast: lounge", "message", m.name)
 		s.f.tell(s.f.navMessage(), s.f.nowPlayingNow(), volumeMessage())
 	case "remoteDisconnected":
@@ -382,6 +444,24 @@ func (s *session) handle(ctx context.Context, m message) {
 		fields := m.fields()
 		slog.Info("ytcast: lounge", "message", m.name, "video", fields["videoId"], "time", fields["currentTime"],
 			"index", fields["currentIndex"], "volume", fields["volume"], "to", fields["newTime"])
-		s.f.command(ctx, m)
+		s.f.command(m)
 	}
+}
+
+// remotes is how many phones a loungeStatus lists: its devices, a JSON list in a string, those that are
+// remote controls (the screen is listed too). -1 when the list could not be read.
+func remotes(devices string) int {
+	var list []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal([]byte(devices), &list) != nil {
+		return -1
+	}
+	n := 0
+	for _, d := range list {
+		if d.Type == "REMOTE_CONTROL" {
+			n++
+		}
+	}
+	return n
 }
