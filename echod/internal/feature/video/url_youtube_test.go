@@ -19,3 +19,16 @@ func TestRedactedYouTubeStream(t *testing.T) {
 		t.Fatalf("Redacted = %q", got)
 	}
 }
+
+// YouTube's files are asked for in parts; its playlists and anything else are not.
+func TestRequestSizeForYouTubeFiles(t *testing.T) {
+	file := netArgs("https://rr3---sn-example.googlevideo.com/videoplayback?expire=1&itag=136", "", false, "")
+	if !strings.Contains(strings.Join(file, " "), "-request_size 4194304") {
+		t.Fatalf("a YouTube file not asked for in parts: %v", file)
+	}
+	for _, u := range []string{"https://manifest.googlevideo.com/api/manifest/hls_playlist/x/index.m3u8", "http://192.0.2.20:8096/v.mp4"} {
+		if a := netArgs(u, "", false, ""); strings.Contains(strings.Join(a, " "), "request_size") {
+			t.Fatalf("%s asked for in parts: %v", u, a)
+		}
+	}
+}
