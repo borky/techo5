@@ -52,3 +52,24 @@ func TestRemotes(t *testing.T) {
 		t.Fatalf("remotes = %d", n)
 	}
 }
+
+// The files are chosen as the renditions are, the sound being the AAC with the most bits; one with no
+// address of its own is passed over, and with no sound there is no pair.
+func TestChooseFiles(t *testing.T) {
+	ts := []mp4Track{
+		{URL: "v1080", MimeType: `video/mp4; codecs="avc1.640028"`, Height: 1080, FPS: 30},
+		{URL: "v720", MimeType: `video/mp4; codecs="avc1.4D401F"`, Height: 720, FPS: 30},
+		{URL: "", MimeType: `video/mp4; codecs="avc1.4D401F"`, Height: 720, FPS: 30, Bitrate: 9e6},
+		{URL: "vp9", MimeType: `video/webm; codecs="vp9"`, Height: 720, FPS: 30},
+		{URL: "a48", MimeType: `audio/mp4; codecs="mp4a.40.5"`, Bitrate: 48000},
+		{URL: "a128", MimeType: `audio/mp4; codecs="mp4a.40.2"`, Bitrate: 128000},
+		{URL: "opus", MimeType: `audio/webm; codecs="opus"`, Bitrate: 160000},
+	}
+	v, a, ok := chooseFiles(ts)
+	if !ok || v.URL != "v720" || a.URL != "a128" {
+		t.Fatalf("chooseFiles = %q %q %v", v.URL, a.URL, ok)
+	}
+	if _, _, ok := chooseFiles(ts[:2]); ok {
+		t.Fatal("a picture with no sound chosen")
+	}
+}

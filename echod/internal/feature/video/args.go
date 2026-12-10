@@ -3,6 +3,7 @@ package video
 import (
 	"fmt"
 	"math"
+	neturl "net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -222,6 +223,12 @@ func netArgs(url, caFile string, insecure bool, proxy string) []string {
 	if proxy != "" {
 		a = append(a, "-http_proxy", proxy)
 	}
+	if youTubeFile(url) {
+		// YouTube sends a file's bytes only to requests for a part of it (about 10 MB at most): one for
+		// the whole file, as ffmpeg makes, is answered and then left waiting. Asked in 4 MB parts, it
+		// comes at once (feature/ytcast, fork-only).
+		a = append(a, "-request_size", "4194304")
+	}
 	switch {
 	case !strings.HasPrefix(url, "https://"):
 	case insecure:
@@ -348,3 +355,13 @@ func pixOr(p string) string {
 
 // FrameBytes is one frame's size on the pipe, for a screen whose panel is panelW×panelH.
 func FrameBytes(panelW, panelH int) int { return panelW * panelH * 4 }
+
+// youTubeFile is whether url is one of YouTube's media files (a googlevideo videoplayback address),
+// which ffmpeg must ask for in parts (netArgs). Its playlists and their segments are not.
+func youTubeFile(raw string) bool {
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(u.Hostname()), ".googlevideo.com") && u.Path == "/videoplayback"
+}

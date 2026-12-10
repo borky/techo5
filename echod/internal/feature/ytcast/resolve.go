@@ -96,7 +96,8 @@ func resolve(ctx context.Context, id string) (stream, error) {
 			Reason string `json:"reason"`
 		} `json:"playabilityStatus"`
 		Streaming struct {
-			HLS string `json:"hlsManifestUrl"`
+			HLS      string     `json:"hlsManifestUrl"`
+			Adaptive []mp4Track `json:"adaptiveFormats"`
 		} `json:"streamingData"`
 		Details struct {
 			Title  string `json:"title"`
@@ -109,8 +110,17 @@ func resolve(ctx context.Context, id string) (stream, error) {
 	if p.Playability.Status != "OK" {
 		return stream{}, fmt.Errorf("%w: %s %s", errNotPlayable, p.Playability.Status, p.Playability.Reason)
 	}
+	secs, _ := strconv.Atoi(p.Details.Length)
+	dur := time.Duration(secs) * time.Second
+	// The files first: one for the picture and one for the sound, which the player moves through by
+	// asking for parts of them. YouTube's HLS playlists are the second choice: for some videos the
+	// renditions they list answer 404.
+	if v, a, ok := chooseFiles(p.Streaming.Adaptive); ok {
+		return stream{url: v.URL, audio: a.URL, title: p.Details.Title, dur: dur,
+			pick: variant{height: v.Height, fps: float64(v.FPS), codecs: v.MimeType}}, nil
+	}
 	if p.Streaming.HLS == "" {
-		return stream{}, fmt.Errorf("%w: no HLS stream offered", errNotPlayable)
+		return stream{}, fmt.Errorf("%w: no stream offered", errNotPlayable)
 	}
 	vs, err := manifest(ctx, p.Streaming.HLS)
 	if err != nil {
@@ -120,8 +130,44 @@ func resolve(ctx context.Context, id string) (stream, error) {
 	if !ok {
 		return stream{}, fmt.Errorf("%w: no H.264 rendition", errNotPlayable)
 	}
-	secs, _ := strconv.Atoi(p.Details.Length)
-	return stream{url: v.url, audio: v.audio, title: p.Details.Title, dur: time.Duration(secs) * time.Second, pick: v}, nil
+	return stream{url: v.url, audio: v.audio, title: p.Details.Title, dur: dur, pick: v}, nil
+}
+
+// mp4Track is one of the player API's adaptive formats: a file of picture alone or sound alone.
+type mp4Track struct {
+	URL      string `json:"url"`
+	MimeType string `json:"mimeType"`
+	Height   int    `json:"height"`
+	FPS      int    `json:"fps"`
+	Bitrate  int    `json:"bitrate"`
+}
+
+// chooseFiles is the picture file and the sound file to play: H.264 in MP4 by choose's rule (the
+// tallest up to 720 lines at 30 frames a second, else up to 480 at any rate, else the shortest), and
+// the AAC sound in MP4 with the most bits. A format with no address of its own (one that would need
+// its signature worked out) is passed over.
+func chooseFiles(ts []mp4Track) (video, sound mp4Track, ok bool) {
+	var pics []variant
+	byURL := map[string]mp4Track{}
+	for _, t := range ts {
+		if t.URL == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(t.MimeType, "video/mp4") && strings.Contains(t.MimeType, "avc1"):
+			pics = append(pics, variant{url: t.URL, height: t.Height, fps: float64(t.FPS), bw: t.Bitrate, codecs: "avc1,mp4a"})
+			byURL[t.URL] = t
+		case strings.HasPrefix(t.MimeType, "audio/mp4") && strings.Contains(t.MimeType, "mp4a"):
+			if sound.URL == "" || t.Bitrate > sound.Bitrate {
+				sound = t
+			}
+		}
+	}
+	v, found := choose(pics)
+	if !found || sound.URL == "" {
+		return mp4Track{}, mp4Track{}, false
+	}
+	return byURL[v.url], sound, true
 }
 
 // manifest is the renditions an HLS master playlist lists.
