@@ -55,6 +55,11 @@ type Request struct {
 	// Start is where in the video to begin: zero for its start, else where a seek moved it to (Seek).
 	// A video that says no length (a live stream) starts where it is, whatever this says.
 	Start time.Duration
+
+	// Audio is a second address, for the sound, where URL carries only the picture: YouTube's HLS
+	// renditions are picture alone, with the sound a stream of its own (feature/ytcast, fork-only).
+	// Empty for a video whose sound is in it.
+	Audio string
 }
 
 // Phase is what the player is doing, as Home Assistant's Video sensor says it.

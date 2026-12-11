@@ -715,6 +715,7 @@ func (f *Feature) drawTab(ctx context.Context, w http.ResponseWriter, token, tab
 		immichSection(w, token)
 		photosSection(w, token)
 		videoSection(w, token)
+		ytcastSection(w, token) // fork-only (ytcast_show.go)
 		fmt.Fprintf(w, `<h3>%s</h3>`, tr("web_page_group_more"))
 		deckSection(w, token)
 	case "cameras":

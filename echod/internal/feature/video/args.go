@@ -3,6 +3,7 @@ package video
 import (
 	"fmt"
 	"math"
+	neturl "net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -180,7 +181,9 @@ const protocols = "http,https,tcp,tls,hls,crypto"
 
 // Decoding is how the decoder is run: what to fetch and from where, and how.
 type Decoding struct {
-	URL    string
+	URL string
+	// Audio is the sound's own address, where URL is picture alone (Request.Audio); empty otherwise.
+	Audio  string
 	Info   Info
 	Screen Screen
 
@@ -219,6 +222,12 @@ func netArgs(url, caFile string, insecure bool, proxy string) []string {
 	}
 	if proxy != "" {
 		a = append(a, "-http_proxy", proxy)
+	}
+	if youTubeFile(url) {
+		// YouTube sends a file's bytes only to requests for a part of it (about 10 MB at most): one for
+		// the whole file, as ffmpeg makes, is answered and then left waiting. Asked in 4 MB parts, it
+		// comes at once (feature/ytcast, fork-only).
+		a = append(a, "-request_size", "4194304")
 	}
 	switch {
 	case !strings.HasPrefix(url, "https://"):
@@ -308,11 +317,21 @@ func DecodeArgs(d Decoding) []string {
 		a = append(a, "-ss", strconv.FormatFloat(d.Start.Seconds(), 'f', 3, 64))
 	}
 	a = append(a, "-i", d.URL)
+	sound := "0:a:" + strconv.Itoa(d.Info.AudioIndex)
+	if d.Audio != "" {
+		// The sound's own address, opened as the picture's is and moved to the same place.
+		a = append(a, netArgs(d.Audio, d.CAFile, d.Insecure, d.Proxy)...)
+		if d.Start > 0 {
+			a = append(a, "-ss", strconv.FormatFloat(d.Start.Seconds(), 'f', 3, 64))
+		}
+		a = append(a, "-i", d.Audio)
+		sound = "1:a:0"
+	}
 	a = append(a, "-map", "0:v:"+strconv.Itoa(d.Info.VideoIndex), "-an", "-sn", "-dn",
 		"-vf", Filter(d.Info, d.Screen, d.Aspect), "-fps_mode", "passthrough",
 		"-f", "rawvideo", "-pix_fmt", pixOr(d.Screen.PixFmt), "pipe:3")
 	if d.Info.AudioIndex >= 0 {
-		a = append(a, "-map", "0:a:"+strconv.Itoa(d.Info.AudioIndex), "-vn", "-sn", "-dn",
+		a = append(a, "-map", sound, "-vn", "-sn", "-dn",
 			"-af", soundFilter, "-ac", strconv.Itoa(soundChannels), "-ar", strconv.Itoa(soundRate),
 			"-f", "s16le", "pipe:1")
 	}
@@ -336,3 +355,13 @@ func pixOr(p string) string {
 
 // FrameBytes is one frame's size on the pipe, for a screen whose panel is panelW×panelH.
 func FrameBytes(panelW, panelH int) int { return panelW * panelH * 4 }
+
+// youTubeFile is whether url is one of YouTube's media files (a googlevideo videoplayback address),
+// which ffmpeg must ask for in parts (netArgs). Its playlists and their segments are not.
+func youTubeFile(raw string) bool {
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(u.Hostname()), ".googlevideo.com") && u.Path == "/videoplayback"
+}
