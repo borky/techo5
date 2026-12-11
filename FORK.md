@@ -1,0 +1,136 @@
+# This fork
+
+A fork of [HuskerMinion/techo5](https://github.com/HuskerMinion/techo5). Most of what is done here is
+meant to go upstream; this file says what has not gone yet, what stays in this fork on purpose, and how
+the branches are kept so that both stay easy to carry across upstream's releases.
+
+This file lives on `develop` only. It is never part of a branch proposed upstream.
+
+## Branches
+
+- **`main`**: a mirror of upstream's `main`, nothing else. Never commit to it. Bring it up to date with
+  `git fetch upstream && git merge --ff-only upstream/main && git push origin main`.
+- **`develop`**: `main` plus every branch below merged in. This is what the devices here run. When
+  `main` moves, merge `main` into `develop` (or rebuild it on a fresh `main` and merge the still-open
+  branches again).
+- **One branch per upstream pull request**, cut from `main`, never from `develop`: one feature or fix
+  each, rebased on `main` before the pull request is opened or updated, author and committer
+  `TECHO5 contributor <contributor@example.com>`, written to upstream's
+  conventions (commit style, docs, CI checks for every build tag). Merged into `develop` too, so the
+  devices get it before upstream takes it.
+- **`fork/<name>`**: a feature kept in this fork on purpose. Cut from `main`, merged into `develop`,
+  never proposed upstream. Each one has an entry under "Fork-only features" below.
+
+Once upstream merges a pull request, `main` is fast-forwarded, the branch is deleted, and its entry
+moves from "Waiting to go upstream" to "Merged upstream".
+
+## Waiting to go upstream
+
+- **Stock volume curve** (`feat/stock-volume-curve`, not yet proposed). A switch, off by default, in
+  Home Assistant and on the setup page, on the Echo Show 5 1st gen with its speaker tuning: each volume
+  step goes into the tuning as hot as under Fire OS (its curve measured, and checked digitally against
+  Fire OS's audio HAL, whose processing matches `lib/asp` within half a decibel). The usual curve stops
+  about where Fire OS's step 15 is, so the same loudness needed a higher step and a flatter EQ bucket.
+  Reviewed once; listened to on a device: as loud and full as Fire OS at the same step. Its setup page
+  line is translated in every catalog (`web_speaker_stock_curve`), and the docs say Louder top volume
+  does nothing while it is on. Rebased on v1.6.73 (only the translation table to count again).
+
+- **Residual echo suppressor** (`feat/residual-echo-suppressor`, not yet proposed). After the
+  built-in echo canceller, each frequency is turned down by the echo the filter predicted there times
+  how much of it usually leaks through (learned over two seconds), never more than 10 dB. Behind the
+  switch **Microphone echo suppression** in Home Assistant, off by default. Offline on a recording
+  from the Echo Show 5 1st gen it heard 7-8 wakes out of the same two minutes instead of 5, none on
+  music alone; live it was not clearly better, so it waits for an A/B test with the switch. Reviewed,
+  the findings fixed; committed under a neutral author. Rebased on the v1.6.58 pre-release, onto the
+  filter upstream now keeps behind `filterSlot` (the Echo Dot 5th gen's cascade); the switch is also
+  listed in `docs/setup.md`'s Microphone settings. A second review there: a new filter length (speaker
+  to jack) starts the suppressor's learning over, and canceling turned off ends a run, so turning it
+  back on fades from nothing stale. Rebased on v1.6.73 (no conflicts) after v1.6.72, where upstream now resets the canceller's statistics with resetStats (which also clears the call's near-voice check, #484/#948), and the suppressor's restart follows it at each place; upstream's canceller now
+  learns through a reply (#901), which changes only when the filter adapts, not the suppressor.
+
+- **Resources on the setup page** (`feat/setup-resources`, not yet proposed). A Resources card on
+  the setup page's Status tab: how busy the processor is (over the cores online in both readings, so
+  a core switched on and off doesn't read as idle), how hot it and the Wi-Fi chip are, memory and
+  storage used (a read-only system image left out), flash wear, and the five programs using the
+  processor most and the five holding the most memory, refreshed every 3 s while the tab is open.
+  Reviewed; the findings fixed in a second commit. Proposed upstream as #950; the maintainer's review
+  (names from stat alone, the state folder's storage, nothing waited for or listed where Android hides
+  it, a chained refresh) is answered in a further commit.
+
+## Fork-only features
+
+Each entry here says what the feature does, why it stays in this fork, how to turn it on, and which
+files it touches, so it can be carried across upstream updates.
+
+- **YouTube cast** (`fork/youtube-receiver`). The Show is listed in the YouTube app's Cast button,
+  as a smart TV is, and a video sent to it plays full screen with its sound, from where the phone
+  was; the phone's play, pause, seek, volume and queue reach it, and its progress bar follows the
+  Show. Nothing but the phone and the Show is involved.
+  - *How:* DIAL (the Show answers the app's SSDP search and serves its description and the YouTube
+    app on the web port under `/ytcast/`), then YouTube's Lounge service (screen id, lounge token,
+    the phone's pairing code registered, a bind session's long poll). The video is resolved on the
+    Show as YouTube's `IOS_PRODUCER` client, which gets an HLS manifest with no signature or token;
+    the tallest H.264 rendition up to 720 lines at 30 fps is played (else up to 480), its sound
+    being the stream its AUDIO group names, given to the player as a second address.
+  - *Why fork-only:* the stream resolving is what yt-dlp does, and YouTube changes it: it needs
+    fixing when it breaks (`resolve.go` names where to look), which upstream may not want to carry.
+  - *Turn it on:* on the setup page, **Screen → YouTube cast** (or the **YouTube cast** switch in
+    Home Assistant; off by default), and **Play videos** (Screen → Video), which the player needs as
+    for `play_video`. The card has the same three as Home Assistant.
+    **YouTube cast stops with the phone** (on by default) stops the video when the last phone
+    disconnects; **YouTube cast forget phones** gives the screen a new id, unpairing every phone.
+    A launch is taken only from an app (a web page's is refused), and the Show and the Spot only:
+    not the Dot (no screen) nor the Panel (its player takes one address).
+  - *Files:* `echod/internal/feature/ytcast/` (new; its switch and ids in its own file,
+    `ytcast.json` in the state folder), `echod/internal/component/all/fork.go` and `fork_test.go`
+    (new), and in `echod/internal/feature/video/` a second address for the sound (`Request.Audio`,
+    `Decoding.Audio`: `api.go`, `args.go`, `feature.go`, `session.go`, plus `args_audio_test.go`) and
+    YouTube's stream addresses logged as their host alone and its files asked for in 4 MB parts
+    (`url.go`, `args.go`, plus `url_youtube_test.go`); the setup page's card in
+    `echod/internal/feature/setup/ytcast_show.go` and `ytcast_other.go` (new) and one line in
+    `page.go`, its words in `echod/internal/lib/locale/text_fork.go` (new, every language).
+    Reviewed; the findings fixed in a separate commit.
+  - *Limits:* "made for kids" and age-restricted videos are not handed out to that client; a phone
+    that cast once stays paired through YouTube. Tried on an Echo Show 5 1st gen (v1.6.70).
+
+## Planned
+
+- Nothing at the moment. (A louder, livelier speaker on the Echo Show 5 1st gen is now Stock volume
+  curve, above: the Show's AFE.cfg bypasses AVL, so that stage was never the difference.)
+
+## Merged upstream
+
+- **Kept skin cards** (`perf/dashboard-card-keep`, upstream #937, in v1.6.69). A skin pack's cards,
+  the page under the drawer and the glyphs drawn are kept and put back while nothing under them
+  changed. Upstream added one review fix: the glyph cache hands out its own copy of a new mask. The
+  branch can be deleted.
+
+- **Dashboard slide holds its level** (`fix/dashboard-slide-holds-level`, upstream #936, in v1.6.69).
+  The branch can be deleted.
+
+- **WAV header bounds** (`fix/media-wav-header-bounds`, upstream #932, in v1.6.69). The branch can be
+  deleted.
+
+- **Echo reference on the Echo Show 5 1st gen** (`fix/checkers-echo-reference`, upstream #717, in
+  v1.6.53). The 1st gen Show 5 cancels echo against `lib/echoref`'s software reference, read after read
+  carrying on and held in place. Upstream changed one thing: a placement more than 2 ms away (`settle`,
+  ours was 20 ms `keep`) for 25 reads in a row is followed, in case the capture's clock drifts from the
+  speaker's; and a read with no delay rejoins. To check on the device that the reference still holds
+  still over music (a raw capture and the fixed-response test). The branch can be deleted.
+
+- **Romanian as a screen language** (`locale-romanian`, upstream #684, in v1.6.49). The branch can be
+  deleted.
+
+## Retired
+
+- **Raw capture** (`fork/raw-capture`, not merged). Upstream's own raw dump (#749, in the
+  v1.6.58 pre-release) does the same while the daemon runs: `echo <seconds> > /run/techo5/rawdump`
+  writes the microphones, then the reference, as raw S24_3LE at 16 kHz (three bytes a sample) to
+  `rawdump-<unix seconds>.s24` in a root-only folder (on flash where it fits, otherwise under /run), and
+  removes the trigger when done. The fork's branch is no longer merged into `develop` and can be deleted.
+
+- **Voice Quality** (`feat/voice-quality`, not proposed). Replies and announcements at 16, 24 or
+  48 kHz. Upstream did the same for everyone in v1.6.64 (#858): announcements are asked for at the
+  card's 48 kHz and every reply is fetched from its url at that rate, through the band-limited
+  converter, with the speaker no longer offered to Home Assistant. That is this branch's Highest, which
+  the devices here ran, so the branch is no longer merged into `develop` and can be deleted.
