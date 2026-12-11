@@ -136,6 +136,9 @@ func (f *Feature) Restore(config.Config) {
 	f.stops.Set(!keep)
 }
 
+// StopsWithPhone is whether the phones' video stops when the last of them leaves (its switch).
+func StopsWithPhone() bool { return Get().stopsWithPhone() }
+
 // stopsWithPhone is whether the phones' video stops when the last of them leaves.
 func (f *Feature) stopsWithPhone() bool {
 	f.mu.Lock()
