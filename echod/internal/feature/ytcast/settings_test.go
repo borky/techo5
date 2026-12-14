@@ -24,6 +24,9 @@ func TestSettingsOnlyChangeAfterSaving(t *testing.T) {
 	if f.Configure(true, false) == nil || f.Forget() == nil {
 		t.Fatal("a failed save was reported as successful")
 	}
+	// A controller that optimistically flipped its switches must get the saved values back.
+	f.sw.Set(true)
+	f.stops.Set(false)
 	f.Set(true)
 	f.SetStopsWithPhone(false)
 	if f.state != before || f.restart || len(f.wake) != 0 || f.sw.Get() || !f.stops.Get() {

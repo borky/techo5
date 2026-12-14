@@ -166,6 +166,13 @@ func (f *Feature) change(edit func(*saved), forget bool) error {
 	if err := f.saveLocked(); err != nil {
 		f.state = before
 		f.mu.Unlock()
+		// A controller may already show the requested position. Tell it what was kept.
+		if before.On != after.On {
+			f.sw.Set(before.On)
+		}
+		if before.KeepPlaying != after.KeepPlaying {
+			f.stops.Set(!before.KeepPlaying)
+		}
 		slog.Error("ytcast: saving settings failed", "err", err)
 		return err
 	}
