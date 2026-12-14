@@ -62,6 +62,25 @@ var errGone = errors.New("ytcast: lounge session gone")
 // errToken is a token YouTube refused (401): a new one is fetched.
 var errToken = errors.New("ytcast: lounge token refused")
 
+// Network errors can include the whole request URL, including pairing and viewing information.
+// Only known categories cross the logging boundary, even at Debug.
+func failure(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, errGone):
+		return "session ended"
+	case errors.Is(err, errToken):
+		return "token refused"
+	case errors.Is(err, errNotPlayable):
+		return "unavailable"
+	default:
+		return "request failed"
+	}
+}
+
 // lounge keeps a session open until ctx ends, opening a new one whenever YouTube drops it, and
 // registers each phone's pairing code as it comes.
 func (f *Feature) lounge(ctx context.Context) {
@@ -69,7 +88,7 @@ func (f *Feature) lounge(ctx context.Context) {
 		s, err := f.open(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
-				slog.Warn("ytcast: no lounge session", "err", err, "again in", wait)
+				slog.Warn("ytcast: no lounge session", "reason", failure(err), "again in", wait)
 			}
 			if !after(ctx, wait) {
 				return
@@ -81,7 +100,7 @@ func (f *Feature) lounge(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		slog.Info("ytcast: lounge session ended, opening another", "err", err)
+		slog.Info("ytcast: lounge session ended, opening another", "reason", failure(err))
 		if !after(ctx, time.Second) {
 			return
 		}
@@ -96,7 +115,9 @@ func (f *Feature) open(ctx context.Context) (*session, error) {
 		if err != nil {
 			return nil, fmt.Errorf("screen id: %w", err)
 		}
-		f.setScreenID(id)
+		if err := f.setScreenID(id); err != nil {
+			return nil, err
+		}
 		screen = id
 	}
 	token, err := loungeToken(ctx, screen)
@@ -179,19 +200,19 @@ func do(req *http.Request) ([]byte, error) {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, statusErr(resp.StatusCode, b)
+		return nil, statusErr(resp.StatusCode)
 	}
 	return b, nil
 }
 
-func statusErr(code int, body []byte) error {
+func statusErr(code int) error {
 	switch code {
 	case http.StatusBadRequest, http.StatusGone, http.StatusNotFound:
-		return fmt.Errorf("%w (%d: %.120s)", errGone, code, body)
+		return fmt.Errorf("%w (%d)", errGone, code)
 	case http.StatusUnauthorized:
 		return fmt.Errorf("%w (%d)", errToken, code)
 	}
-	return fmt.Errorf("http %d: %.120s", code, body)
+	return fmt.Errorf("http %d", code)
 }
 
 // params are the query every bind request carries, and what its kind adds.
@@ -290,7 +311,7 @@ func (s *session) run(ctx context.Context) error {
 				return
 			case code := <-s.f.launched:
 				if err := s.register(rctx, code); err != nil {
-					slog.Warn("ytcast: registering a phone's pairing code failed", "err", err)
+					slog.Warn("ytcast: registering a phone's pairing code failed", "reason", failure(err))
 				} else {
 					slog.Info("ytcast: a phone's pairing code registered")
 				}
@@ -332,8 +353,7 @@ func (s *session) poll(ctx context.Context) (int, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return 0, statusErr(resp.StatusCode, b)
+		return 0, statusErr(resp.StatusCode)
 	}
 	n := 0
 	err = each(resp.Body, func(m message) {
@@ -386,7 +406,7 @@ func (s *session) sender(ctx context.Context) {
 			return
 		case out := <-s.out:
 			if err := s.send(ctx, out...); err != nil && ctx.Err() == nil {
-				slog.Debug("ytcast: telling the phones failed", "err", err)
+				slog.Debug("ytcast: telling the phones failed", "reason", failure(err))
 			}
 		}
 	}
@@ -427,6 +447,8 @@ type outgoing struct {
 // volume, which is what brings its controls up; the last phone leaving stops the video, when the
 // switch for that is on (phones); the rest is playback (play.go).
 func (s *session) handle(m message) {
+	s.f.pb.mu.Lock()
+	defer s.f.pb.mu.Unlock()
 	switch m.name {
 	case "noop", "c", "S":
 		return
@@ -441,9 +463,6 @@ func (s *session) handle(m message) {
 	case "remoteDisconnected":
 		slog.Info("ytcast: lounge", "message", m.name)
 	default:
-		fields := m.fields()
-		slog.Info("ytcast: lounge", "message", m.name, "video", fields["videoId"], "time", fields["currentTime"],
-			"index", fields["currentIndex"], "volume", fields["volume"], "to", fields["newTime"])
 		s.f.command(m)
 	}
 }

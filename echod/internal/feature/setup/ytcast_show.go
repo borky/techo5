@@ -69,14 +69,7 @@ func ytcastSummary(on, stops, videos bool) []string {
 
 func saveYTCast(r *http.Request) string {
 	on, stops := r.PostFormValue("on") == "yes", r.PostFormValue("stops") == "yes"
-	f := ytcast.Get()
-	if on != ytcast.On() {
-		f.Set(on)
-	}
-	if stops != ytcast.StopsWithPhone() {
-		f.SetStopsWithPhone(stops)
-	}
-	if ytcast.On() != on || ytcast.StopsWithPhone() != stops {
+	if err := ytcast.Get().Configure(on, stops); err != nil {
 		return tr("web_ytcast_save_failed")
 	}
 	slog.Info("setup page: youtube cast set", "on", on, "stops_with_phone", stops)
@@ -84,7 +77,9 @@ func saveYTCast(r *http.Request) string {
 }
 
 func forgetYTCast(*http.Request) string {
-	ytcast.Get().Forget()
+	if err := ytcast.Get().Forget(); err != nil {
+		return tr("web_ytcast_save_failed")
+	}
 	slog.Info("setup page: youtube cast phones forgotten")
 	return ""
 }
