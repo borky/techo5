@@ -232,6 +232,16 @@ func (f *Feature) Play(req Request) (uint64, error) {
 		return 0, errors.New("the device does not fetch from itself")
 	}
 	req.URL = u.String()
+	if req.Audio != "" {
+		au, err := CheckURL(req.Audio)
+		if err != nil {
+			return 0, err
+		}
+		if ownHost(au.Hostname()) {
+			return 0, errors.New("the device does not fetch from itself")
+		}
+		req.Audio = au.String()
+	}
 	f.mu.Lock()
 	if f.panelW == 0 {
 		f.mu.Unlock()

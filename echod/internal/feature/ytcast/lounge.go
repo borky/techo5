@@ -1,0 +1,467 @@
+//go:build !dot && !panel
+
+package ytcast
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The Lounge: YouTube's service a TV and the phones casting to it meet at. The screen has an id it
+// keeps (generate_screen_id) and a token for it that lasts about two weeks (get_lounge_token_batch);
+// with the token it opens a session (bind), whose long poll brings what the phones send, and posts to
+// the same address what it has to say. A pairing code from a phone's DIAL launch, registered for the
+// screen, is what lets that phone in.
+
+const loungeBase = "https://www.youtube.com/api/lounge"
+
+// loungeURL is where the Lounge is; a variable for the tests.
+var loungeURL = loungeBase
+
+var hc = &http.Client{Timeout: 30 * time.Second}
+
+// pollClient has no timeout of its own: a long poll is held open by YouTube for minutes, and ends with
+// ctx or when YouTube closes it.
+var pollClient = &http.Client{}
+
+// session is one bind: its ids, and the counters both sides number messages by.
+type session struct {
+	f      *Feature
+	screen string
+	device string
+	token  string
+
+	// ctx is the session's: what is sent on it ends with it.
+	ctx context.Context
+	// out is what is waiting to be sent, in order (sender).
+	out chan []outgoing
+
+	mu   sync.Mutex
+	sid  string
+	gsid string
+	rid  int
+	aid  int // the last message from YouTube seen: the poll asks for what came after it
+	ofs  int // how many messages this side has sent
+}
+
+// errGone is the session YouTube no longer knows (an unknown SID, 400 or 410): a new one is opened.
+var errGone = errors.New("ytcast: lounge session gone")
+
+// errToken is a token YouTube refused (401): a new one is fetched.
+var errToken = errors.New("ytcast: lounge token refused")
+
+// lounge keeps a session open until ctx ends, opening a new one whenever YouTube drops it, and
+// registers each phone's pairing code as it comes.
+func (f *Feature) lounge(ctx context.Context) {
+	for wait := 2 * time.Second; ctx.Err() == nil; wait = min(wait*2, 5*time.Minute) {
+		s, err := f.open(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("ytcast: no lounge session", "err", err, "again in", wait)
+			}
+			if !after(ctx, wait) {
+				return
+			}
+			continue
+		}
+		wait = 2 * time.Second
+		err = s.run(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Info("ytcast: lounge session ended, opening another", "err", err)
+		if !after(ctx, time.Second) {
+			return
+		}
+	}
+}
+
+// open makes sure the screen has an id and a token, and binds a session with them.
+func (f *Feature) open(ctx context.Context) (*session, error) {
+	screen, device := f.ids()
+	if screen == "" {
+		id, err := screenID(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("screen id: %w", err)
+		}
+		f.setScreenID(id)
+		screen = id
+	}
+	token, err := loungeToken(ctx, screen)
+	if err != nil {
+		return nil, fmt.Errorf("lounge token: %w", err)
+	}
+	s := &session{f: f, screen: screen, device: device, token: token, rid: 41000 + rand.IntN(9000)}
+	if err := s.bind(ctx); err != nil {
+		return nil, fmt.Errorf("bind: %w", err)
+	}
+	return s, nil
+}
+
+// screenID asks YouTube for a new screen id.
+func screenID(ctx context.Context) (string, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, loungeURL+"/pairing/generate_screen_id", nil)
+	b, err := do(req)
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(string(b))
+	if id == "" || len(id) > 128 {
+		return "", errors.New("no screen id in the answer")
+	}
+	return id, nil
+}
+
+// loungeToken asks YouTube for the screen's token.
+func loungeToken(ctx context.Context, screen string) (string, error) {
+	form := url.Values{"screen_ids": {screen}}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/pairing/get_lounge_token_batch",
+		strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	b, err := do(req)
+	if err != nil {
+		return "", err
+	}
+	var answer struct {
+		Screens []struct {
+			ScreenID    string `json:"screenId"`
+			LoungeToken string `json:"loungeToken"`
+		} `json:"screens"`
+	}
+	if err := json.Unmarshal(b, &answer); err != nil {
+		return "", err
+	}
+	for _, s := range answer.Screens {
+		if s.ScreenID == screen && s.LoungeToken != "" {
+			return s.LoungeToken, nil
+		}
+	}
+	return "", errors.New("no token for the screen in the answer")
+}
+
+// register tells YouTube a phone's pairing code is this screen's, which lets the phone in.
+func (s *session) register(ctx context.Context, code string) error {
+	form := url.Values{
+		"access_type":  {"permanent"},
+		"app":          {"lb-v4"},
+		"pairing_code": {code},
+		"screen_id":    {s.screen},
+		"screen_name":  {friendlyName()},
+		"device_id":    {s.device},
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/pairing/register_pairing_code",
+		strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	_, err := do(req)
+	return err
+}
+
+func do(req *http.Request) ([]byte, error) {
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, statusErr(resp.StatusCode, b)
+	}
+	return b, nil
+}
+
+func statusErr(code int, body []byte) error {
+	switch code {
+	case http.StatusBadRequest, http.StatusGone, http.StatusNotFound:
+		return fmt.Errorf("%w (%d: %.120s)", errGone, code, body)
+	case http.StatusUnauthorized:
+		return fmt.Errorf("%w (%d)", errToken, code)
+	}
+	return fmt.Errorf("http %d: %.120s", code, body)
+}
+
+// params are the query every bind request carries, and what its kind adds.
+func (s *session) params(kind string) url.Values {
+	v := url.Values{
+		"device":           {"LOUNGE_SCREEN"},
+		"id":               {s.device},
+		"obfuscatedGaiaId": {""},
+		"name":             {friendlyName()},
+		"app":              {"techo5"},
+		"theme":            {"cl"},
+		"capabilities":     {"dsp,mic,dpa,ntb"},
+		"cst":              {"m"},
+		"mdxVersion":       {"2"},
+		"loungeIdToken":    {s.token},
+		"VER":              {"8"},
+		"v":                {"2"},
+		"zx":               {strconv.FormatUint(rand.Uint64(), 36)},
+		"t":                {"1"},
+	}
+	info, _ := json.Marshal(map[string]any{
+		"brand": "TECHO5", "model": "Echo", "year": 0, "os": "Linux", "osVersion": "", "chipset": "",
+		"clientName": "TVHTML5", "dialAdditionalDataSupportLevel": "unsupported",
+		"mdxDialServerType": "MDX_DIAL_SERVER_TYPE_UNKNOWN",
+	})
+	switch kind {
+	case "bind":
+		v.Set("deviceInfo", string(info))
+		v.Set("RID", strconv.Itoa(s.rid))
+		v.Set("CVER", "1")
+		s.rid++
+	case "send":
+		v.Set("deviceInfo", string(info))
+		v.Set("SID", s.sid)
+		v.Set("gsessionid", s.gsid)
+		v.Set("RID", strconv.Itoa(s.rid))
+		v.Set("AID", strconv.Itoa(s.aid))
+		s.rid++
+	case "poll":
+		v.Set("RID", "rpc")
+		v.Set("SID", s.sid)
+		v.Set("gsessionid", s.gsid)
+		v.Set("CI", "0")
+		v.Set("AID", strconv.Itoa(s.aid))
+		v.Set("TYPE", "xmlhttp")
+	}
+	return v
+}
+
+// bind opens the session: YouTube answers with its ids (c, S) and whatever is waiting.
+func (s *session) bind(ctx context.Context) error {
+	s.mu.Lock()
+	q := s.params("bind").Encode()
+	s.mu.Unlock()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/bc/bind?"+q, strings.NewReader("count=0"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	b, err := do(req)
+	if err != nil {
+		return err
+	}
+	msgs, err := parse(bytes.NewReader(b))
+	if err != nil && len(msgs) == 0 {
+		return err
+	}
+	s.take(msgs)
+	if s.sid == "" || s.gsid == "" {
+		return errors.New("no session ids in the answer")
+	}
+	slog.Info("ytcast: lounge session open")
+	return nil
+}
+
+// run reads the session's long polls until it ends, handling each message, sends what the Show has to
+// say one message batch at a time (sender), and registers the pairing codes the phones bring meanwhile.
+func (s *session) run(ctx context.Context) error {
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s.ctx = rctx
+	s.out = make(chan []outgoing, 32)
+	s.f.mu.Lock()
+	s.f.sess = s
+	s.f.mu.Unlock()
+	defer func() {
+		s.f.mu.Lock()
+		if s.f.sess == s {
+			s.f.sess = nil
+		}
+		s.f.mu.Unlock()
+	}()
+	go s.sender(rctx)
+	go s.f.keepTelling(rctx)
+	go func() {
+		for {
+			select {
+			case <-rctx.Done():
+				return
+			case code := <-s.f.launched:
+				if err := s.register(rctx, code); err != nil {
+					slog.Warn("ytcast: registering a phone's pairing code failed", "err", err)
+				} else {
+					slog.Info("ytcast: a phone's pairing code registered")
+				}
+			}
+		}
+	}()
+	for rctx.Err() == nil {
+		began := time.Now()
+		n, err := s.poll(rctx)
+		if err != nil {
+			return err
+		}
+		// A poll answered at once with nothing in it is not asked again at once.
+		if n == 0 && time.Since(began) < time.Second && !after(rctx, time.Second) {
+			break
+		}
+	}
+	return rctx.Err()
+}
+
+// quiet is how long a poll may bring nothing before its connection is taken for dead: YouTube sends a
+// noop about every 30 s, and a connection that dropped without a word (Wi-Fi gone a moment) would
+// otherwise be noticed only by the kernel's keepalive, minutes later.
+const quiet = 90 * time.Second
+
+// poll is one long poll: each message is handled as it arrives. It says how many came.
+func (s *session) poll(ctx context.Context) (int, error) {
+	s.mu.Lock()
+	q := s.params("poll").Encode()
+	s.mu.Unlock()
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	idle := time.AfterFunc(quiet, cancel)
+	defer idle.Stop()
+	req, _ := http.NewRequestWithContext(pctx, http.MethodGet, loungeURL+"/bc/bind?"+q, nil)
+	resp, err := pollClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return 0, statusErr(resp.StatusCode, b)
+	}
+	n := 0
+	err = each(resp.Body, func(m message) {
+		idle.Reset(quiet)
+		n++
+		s.take([]message{m})
+		s.handle(m)
+	})
+	if err != nil && pctx.Err() != nil && ctx.Err() == nil {
+		return n, errors.New("ytcast: the lounge went quiet")
+	}
+	return n, err
+}
+
+// take keeps what the session numbers by from YouTube's messages: its ids, and the last one seen.
+func (s *session) take(msgs []message) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range msgs {
+		s.aid = max(s.aid, m.aid)
+		switch m.name {
+		case "c":
+			if len(m.args) > 0 {
+				_ = json.Unmarshal(m.args[0], &s.sid)
+			}
+		case "S":
+			if len(m.args) > 0 {
+				_ = json.Unmarshal(m.args[0], &s.gsid)
+			}
+		}
+	}
+}
+
+// queue hands messages to the session's sender, without waiting: what the Show says is said again
+// soon (keepTelling, a phone asking), so a batch that finds the queue full is dropped.
+func (s *session) queue(out ...outgoing) {
+	select {
+	case s.out <- out:
+	default:
+		slog.Debug("ytcast: telling the phones fell behind, a message dropped")
+	}
+}
+
+// sender posts the queued batches one after another: the session numbers what it sends (ofs), and
+// YouTube takes them in that order, one request at a time.
+func (s *session) sender(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case out := <-s.out:
+			if err := s.send(ctx, out...); err != nil && ctx.Err() == nil {
+				slog.Debug("ytcast: telling the phones failed", "err", err)
+			}
+		}
+	}
+}
+
+// send posts messages to the phones: each a name and its fields. They are counted as sent (ofs) only
+// once YouTube took them, so one lost on the way leaves no gap in the numbering.
+func (s *session) send(ctx context.Context, out ...outgoing) error {
+	s.mu.Lock()
+	q := s.params("send").Encode()
+	form := url.Values{"count": {strconv.Itoa(len(out))}, "ofs": {strconv.Itoa(s.ofs)}}
+	for i, o := range out {
+		p := "req" + strconv.Itoa(i) + "_"
+		form.Set(p+"_sc", o.name)
+		for k, v := range o.fields {
+			form.Set(p+k, v)
+		}
+	}
+	s.mu.Unlock()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/bc/bind?"+q, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if _, err := do(req); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.ofs += len(out)
+	s.mu.Unlock()
+	return nil
+}
+
+// outgoing is a message to the phones.
+type outgoing struct {
+	name   string
+	fields map[string]string
+}
+
+// handle answers what a phone sent: a phone connecting is told what plays, where the queue is and the
+// volume, which is what brings its controls up; the last phone leaving stops the video, when the
+// switch for that is on (phones); the rest is playback (play.go).
+func (s *session) handle(m message) {
+	switch m.name {
+	case "noop", "c", "S":
+		return
+	case "loungeStatus":
+		n := remotes(m.fields()["devices"])
+		slog.Info("ytcast: lounge", "message", m.name, "phones", n)
+		s.f.phones(n)
+		s.f.tell(s.f.navMessage(), s.f.nowPlayingNow(), volumeMessage())
+	case "remoteConnected":
+		slog.Info("ytcast: lounge", "message", m.name)
+		s.f.tell(s.f.navMessage(), s.f.nowPlayingNow(), volumeMessage())
+	case "remoteDisconnected":
+		slog.Info("ytcast: lounge", "message", m.name)
+	default:
+		fields := m.fields()
+		slog.Info("ytcast: lounge", "message", m.name, "video", fields["videoId"], "time", fields["currentTime"],
+			"index", fields["currentIndex"], "volume", fields["volume"], "to", fields["newTime"])
+		s.f.command(m)
+	}
+}
+
+// remotes is how many phones a loungeStatus lists: its devices, a JSON list in a string, those that are
+// remote controls (the screen is listed too). -1 when the list could not be read.
+func remotes(devices string) int {
+	var list []struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal([]byte(devices), &list) != nil {
+		return -1
+	}
+	n := 0
+	for _, d := range list {
+		if d.Type == "REMOTE_CONTROL" {
+			n++
+		}
+	}
+	return n
+}
