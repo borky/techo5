@@ -8,9 +8,9 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` is built on `243fb822` (after v1.6.75) with Stock volume curve, Residual echo suppressor
-and YouTube cast rebased on that same commit. Resources comes from upstream now. The video stop
-and Resources reconnect fixes are picked from branches on v1.6.76 without the rest of that release.
+`develop` includes upstream through `b6a45732` (seven commits after v1.6.76). Stock volume curve,
+Residual echo suppressor and YouTube cast remain based on `243fb822`. Resources comes from upstream.
+The video stop and Resources reconnect fixes are picked from branches on v1.6.76.
 
 - **`main`**: a mirror of upstream's `main`, nothing else. Never commit to it. Bring it up to date with
   `git fetch upstream && git merge --ff-only upstream/main && git push origin main`.
@@ -75,7 +75,9 @@ files it touches, so it can be carried across upstream updates.
     app on the web port under `/ytcast/`), then YouTube's Lounge service (screen id, lounge token,
     the phone's pairing code registered, a bind session's long poll). The video is resolved on the
     Show as YouTube's `IOS_PRODUCER` client. The player takes separate MP4 picture and sound files
-    first, then HLS if no pair is offered. A new request cancels the last lookup; its late answer
+    first, then HLS if no pair is offered. Separate picture and sound use software decoding
+    (`video/session.go`, `video/hw.go`); the hardware path takes one input. A new request cancels
+    the last lookup; its late answer
     cannot replace or stop the new video. The receiver logs a local request number rather than
     the video's id or title.
   - *Why fork-only:* the stream resolving is what yt-dlp does, and YouTube changes it: it needs
