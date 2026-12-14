@@ -1706,8 +1706,9 @@ result, so a change here changes all of them.
   microphones hear, so a wake word or a request over music or a reply is heard.
 - **Microphone echo suppression** (off by default): after the built-in echo canceller, takes down the
   echo it leaves behind over loud music, band by band, by up to 10 dB off a voice where the music is.
-  It needs **Microphone echo cancellation** on with the **Built-in** canceller and does nothing with
-  WebRTC's, which a call uses. It was measured on the Echo Show 5 1st gen only.
+  It needs **Microphone echo cancellation** on with the **Built-in** canceller. During a call it
+  works only if the call uses **Built-in**, not **WebRTC**. It was measured on the Echo Show 5
+  1st gen only.
 - **Microphone noise reduction** (off by default): takes out the steady part of the room, like a fan,
   an air conditioner or a fridge. It learns the room's noise from the moments nobody is speaking and
   turns each band down by up to 20 dB where it hears only that noise. Speech and anything as sudden
