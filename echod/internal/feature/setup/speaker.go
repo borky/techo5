@@ -43,6 +43,10 @@ func speakerSection(w http.ResponseWriter, token string) {
 		top := p.LouderTop()
 		fmt.Fprintf(w, `<p><label><input type="checkbox" name="top" value="yes" style="width:auto"%s> %s</label><input type="hidden" name="was_top" value="%t"></p>`, checkedIf(top), tr("web_speaker_louder_top"), top)
 	}
+	if p.StockCurveAvailable() {
+		sc := p.StockCurve()
+		fmt.Fprintf(w, `<p><label><input type="checkbox" name="stock_curve" value="yes" style="width:auto"%s> %s</label><input type="hidden" name="was_stock_curve" value="%t"></p>`, checkedIf(sc), tr("web_speaker_stock_curve"), sc)
+	}
 	if p.JackSleepAvailable() {
 		js := p.JackSleep()
 		fmt.Fprintf(w, `<p><label><input type="checkbox" name="jack_sleep" value="yes" style="width:auto"%s> %s</label><input type="hidden" name="was_jack_sleep" value="%t"></p>`, checkedIf(js), tr("web_speaker_jack_sleep"), js)
@@ -242,6 +246,11 @@ func saveSpeaker(r *http.Request) string {
 	if was := r.PostFormValue("was_top"); was != "" && p.LouderTopAvailable() {
 		if on := r.PostFormValue("top") == "yes"; strconv.FormatBool(on) != was {
 			p.SetLouderTop(on)
+		}
+	}
+	if was := r.PostFormValue("was_stock_curve"); was != "" && p.StockCurveAvailable() {
+		if on := r.PostFormValue("stock_curve") == "yes"; strconv.FormatBool(on) != was {
+			p.SetStockCurve(on)
 		}
 	}
 	if was := r.PostFormValue("was_jack_sleep"); was != "" && p.JackSleepAvailable() {
