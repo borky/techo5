@@ -682,6 +682,15 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 		slog.Error("echo cancellation failed", "err", err)
 		return nil
 	}
+	erle := int64(erleDB * 1000)
+	c.erle.Store(erle)
+	if erle > c.best.Load() {
+		c.best.Store(erle)
+	}
+	// The call's near-voice check compares the filter's output with this same microphone and
+	// reference frame. Measure it before the fade writes into out or the suppressor delays it.
+	c.noteNear(mic, out, c.ref, erleDB)
+
 	if c.ext == nil && c.stopping {
 		c.stopping = false
 		fade(out, c.sup.InFlight(), out)
@@ -702,13 +711,6 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 			fade(out, from, out)
 		}
 	}
-	erle := int64(erleDB * 1000)
-	c.erle.Store(erle)
-	if erle > c.best.Load() {
-		c.best.Store(erle)
-	}
-	c.noteNear(mic, out, c.ref, erleDB)
-
 	// The engines hand back a buffer of their own that the next block overwrites, and the caller runs
 	// the denoiser and the leveler over what this returns, so the block is moved somewhere they may
 	// write on. This buffer is reused as well: what apply returns is only good until the next call,

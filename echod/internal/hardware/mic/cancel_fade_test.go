@@ -3,7 +3,35 @@ package mic
 import (
 	"math"
 	"testing"
+	"time"
 )
+
+// The call's near-voice check measures the same frame whether or not the listener hears the
+// suppressor's delayed output, including the fades at both switches.
+func TestSuppressionLeavesNearVoiceAlone(t *testing.T) {
+	plain := &Source{cancel: newCanceller()}
+	switched := &Source{cancel: newCanceller()}
+	now := cancelEpoch.Add(time.Second)
+	plain.cancel.now = func() time.Time { return now }
+	switched.cancel.now = plain.cancel.now
+	mic := make([]int16, FrameSamples)
+	for n := 0; n < 16; n++ {
+		if n == 3 || n == 12 {
+			switched.SetSuppressing(n == 3)
+		}
+		for i := range mic {
+			mic[i] = int16(float64(2000+200*n) * math.Sin(2*math.Pi*300*float64(i)/Rate))
+		}
+		raw := rawFrame(n, true)
+		plain.cancel.apply(raw, mic)
+		switched.cancel.apply(raw, mic)
+		want, got := plain.NearOverEchoInfo(), switched.NearOverEchoInfo()
+		if !want.Active || want.OutDBFS <= -120 || got != want {
+			t.Fatalf("frame %d: switched %+v, plain %+v", n, got, want)
+		}
+		now = now.Add(time.Second * FrameSamples / Rate)
+	}
+}
 
 // The switches into the suppressor's late output and back out of it fade rather than step: a run's
 // first block starts where the microphone is and fades into the suppressor's silence, and the block a
