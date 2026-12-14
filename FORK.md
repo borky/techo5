@@ -9,7 +9,8 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 ## Branches
 
 `develop` is built on `243fb822` (after v1.6.75) with Stock volume curve, Residual echo suppressor
-and YouTube cast rebased on that same commit. Resources comes from upstream now.
+and YouTube cast rebased on that same commit. Resources comes from upstream now. The video stop
+and Resources reconnect fixes are picked from branches on v1.6.76 without the rest of that release.
 
 - **`main`**: a mirror of upstream's `main`, nothing else. Never commit to it. Bring it up to date with
   `git fetch upstream && git merge --ff-only upstream/main && git push origin main`.
@@ -28,6 +29,14 @@ Once upstream merges a pull request, `main` is fast-forwarded, the branch is del
 moves from "Waiting to go upstream" to "Merged upstream".
 
 ## Waiting to go upstream
+
+- **Stop only the video asked for** (`fix/video-stop-id`, not yet proposed). On the Show and Spot,
+  a controller's stop checks the id and takes that video out of the player under the same lock.
+  Stopping a pending DLNA request leaves a different video playing, and vice versa.
+
+- **Resources reconnects** (`fix/resources-refresh`, not yet proposed). The Status card keeps its
+  readings through a connection loss and tries again up to 30 seconds apart. It stops refreshing
+  and says why if the setup page closes or the browser is no longer let in.
 
 - **Stock volume curve** (`feat/stock-volume-curve`, not yet proposed). A switch, off by default, in
   Home Assistant and on the setup page, on the Echo Show 5 1st gen with its speaker tuning: each volume
