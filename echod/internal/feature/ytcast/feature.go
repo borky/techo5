@@ -57,8 +57,9 @@ type Feature struct {
 	// runCtx is the receiver's while it is on: what the phones asked for is fetched under it.
 	runCtx context.Context
 
-	mu    sync.Mutex
-	state saved
+	settings sync.Mutex // publish saved switch changes in write order
+	mu       sync.Mutex
+	state    saved
 	// launched is told each pairing code a phone's launch brings, for the session to register.
 	launched chan string
 	// running is whether a phone launched the app since the receiver came on: the DIAL status says so.
@@ -66,7 +67,8 @@ type Feature struct {
 	// sess is the Lounge session open now, for what the player does to be told to the phones.
 	sess *session
 
-	pb playback
+	pb     playback
+	volume volumeSaver
 }
 
 // saved is the receiver's own file in the state folder (stateFile): whether it is on, and the ids
@@ -90,6 +92,8 @@ var (
 func Get() *Feature {
 	once.Do(func() {
 		shared = &Feature{wake: make(chan struct{}, 1), launched: make(chan string, 4)}
+		shared.pb.resolve = resolve
+		shared.pb.player = video.Get()
 		shared.sw = &esphome.Switch{
 			Base:      esphome.Base{ObjectID: "youtube_cast", Name: "YouTube cast", Icon: "mdi:youtube", Category: esphome.CategoryConfig},
 			OnCommand: shared.Set,
@@ -102,7 +106,7 @@ func Get() *Feature {
 		shared.forget = &esphome.Button{
 			Base: esphome.Base{ObjectID: "youtube_cast_forget_phones", Name: "YouTube cast forget phones",
 				Icon: "mdi:cellphone-erase", Category: esphome.CategoryConfig},
-			OnPress: shared.Forget,
+			OnPress: func() { shared.Forget() },
 		}
 		// What the player does is looked at away from its telling: it may tell while it holds its own
 		// lock, and looking reads its state.
@@ -146,37 +150,67 @@ func (f *Feature) stopsWithPhone() bool {
 	return !f.state.KeepPlaying
 }
 
+// change saves both switches together when the setup page submits them. No switch or receiver
+// sees a change until the file has been replaced, including when a phone is forgotten.
+func (f *Feature) change(edit func(*saved), forget bool) error {
+	f.settings.Lock()
+	defer f.settings.Unlock()
+	f.mu.Lock()
+	before := f.state
+	edit(&f.state)
+	after := f.state
+	if before == after && !forget {
+		f.mu.Unlock()
+		return nil
+	}
+	if err := f.saveLocked(); err != nil {
+		f.state = before
+		f.mu.Unlock()
+		// A controller may already show the requested position. Tell it what was kept.
+		if before.On != after.On {
+			f.sw.Set(before.On)
+		}
+		if before.KeepPlaying != after.KeepPlaying {
+			f.stops.Set(!before.KeepPlaying)
+		}
+		slog.Error("ytcast: saving settings failed", "err", err)
+		return err
+	}
+	if forget {
+		f.restart = true
+	}
+	f.mu.Unlock()
+	if before.KeepPlaying != after.KeepPlaying {
+		f.stops.Set(!after.KeepPlaying)
+	}
+	if before.On != after.On {
+		f.sw.Set(after.On)
+		web.Wake()
+	}
+	if forget || before.On != after.On {
+		select {
+		case f.wake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+// Configure applies the two switches on the setup page in one write.
+func (f *Feature) Configure(on, stops bool) error {
+	return f.change(func(s *saved) { s.On, s.KeepPlaying = on, !stops }, false)
+}
+
 // SetStopsWithPhone is its switch, from Home Assistant.
 func (f *Feature) SetStopsWithPhone(on bool) {
-	f.mu.Lock()
-	f.state.KeepPlaying = !on
-	err := f.saveLocked()
-	f.mu.Unlock()
-	if err != nil {
-		slog.Error("saving a setting failed", "setting", "youtube_cast_stops_with_phone", "err", err)
-	}
-	f.stops.Set(on)
-	slog.Info("setting changed", "setting", "youtube_cast_stops_with_phone", "using", on)
+	f.change(func(s *saved) { s.KeepPlaying = !on }, false)
 }
 
 // Forget unpairs every phone: the screen gets a new id from YouTube, and a phone paired with the old
 // one (YouTube keeps a pairing for good) no longer reaches the Show; a phone in the house finds it again
 // by its Cast button, as the first time.
-func (f *Feature) Forget() {
-	f.mu.Lock()
-	f.state.ScreenID = ""
-	err := f.saveLocked()
-	f.restart = true
-	f.mu.Unlock()
-	if err != nil {
-		slog.Error("ytcast: forgetting the phones failed", "err", err)
-		return
-	}
-	slog.Info("ytcast: phones forgotten, the screen gets a new id")
-	select {
-	case f.wake <- struct{}{}:
-	default:
-	}
+func (f *Feature) Forget() error {
+	return f.change(func(s *saved) { s.ScreenID = "" }, true)
 }
 
 // On is whether the receiver is on now.
@@ -189,20 +223,7 @@ func On() bool {
 
 // Set is the switch, from Home Assistant.
 func (f *Feature) Set(on bool) {
-	f.mu.Lock()
-	f.state.On = on
-	err := f.saveLocked()
-	f.mu.Unlock()
-	if err != nil {
-		slog.Error("saving a setting failed", "setting", "youtube_cast", "err", err)
-	}
-	f.sw.Set(on)
-	slog.Info("setting changed", "setting", "youtube_cast", "using", on)
-	web.Wake()
-	select {
-	case f.wake <- struct{}{}:
-	default:
-	}
+	f.change(func(s *saved) { s.On = on }, false)
 }
 
 // ids are the screen's and the device's ids, the device's made now if there is none yet. The
@@ -219,13 +240,20 @@ func (f *Feature) ids() (screen, device string) {
 	return f.state.ScreenID, f.state.DeviceID
 }
 
-func (f *Feature) setScreenID(id string) {
+func (f *Feature) setScreenID(id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// A response already on its way when Forget was pressed belongs to the old run.
+	if f.restart || !f.state.On {
+		return context.Canceled
+	}
+	old := f.state.ScreenID
 	f.state.ScreenID = id
 	if err := f.saveLocked(); err != nil {
-		slog.Warn("ytcast: saving the screen id failed", "err", err)
+		f.state.ScreenID = old
+		return err
 	}
+	return nil
 }
 
 // Run keeps the receiver up while the switch is on: the DIAL answers on the network and the session
@@ -253,11 +281,10 @@ func (f *Feature) Run(ctx context.Context) error {
 			f.running, f.runCtx = false, nil
 			again := f.restart
 			f.mu.Unlock()
+			f.endPlayback()
 			if again && On() && ctx.Err() == nil {
 				continue // forget: open again with a new screen id
 			}
-			// Nobody can control the phones' video now: it stops with the receiver.
-			f.stopOwn()
 			slog.Info("ytcast: receiver off")
 		}
 		select {
@@ -266,6 +293,17 @@ func (f *Feature) Run(ctx context.Context) error {
 		case <-f.wake:
 		}
 	}
+}
+
+// Once the session has exited and runCtx is nil, no new lookup can start. Wait outside the
+// playback lock so canceled lookups can come back and discard their results.
+func (f *Feature) endPlayback() {
+	f.pb.mu.Lock()
+	f.stopOwn()
+	f.pb.queue, f.pb.list, f.pb.phones = nil, "", -1
+	f.pb.mu.Unlock()
+	f.pb.lookups.Wait()
+	f.volume.flush()
 }
 
 func (f *Feature) restarting() bool {
@@ -302,7 +340,11 @@ func (f *Feature) saveLocked() error {
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, stateFile)
+	if err := os.Rename(tmp, stateFile); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func newUUID() string {

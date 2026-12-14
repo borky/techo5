@@ -65,16 +65,21 @@ files it touches, so it can be carried across upstream updates.
   - *How:* DIAL (the Show answers the app's SSDP search and serves its description and the YouTube
     app on the web port under `/ytcast/`), then YouTube's Lounge service (screen id, lounge token,
     the phone's pairing code registered, a bind session's long poll). The video is resolved on the
-    Show as YouTube's `IOS_PRODUCER` client, which gets an HLS manifest with no signature or token;
-    the tallest H.264 rendition up to 720 lines at 30 fps is played (else up to 480), its sound
-    being the stream its AUDIO group names, given to the player as a second address.
+    Show as YouTube's `IOS_PRODUCER` client. The player takes separate MP4 picture and sound files
+    first, then HLS if no pair is offered. A new request cancels the last lookup; its late answer
+    cannot replace or stop the new video. The receiver logs a local request number rather than
+    the video's id or title.
   - *Why fork-only:* the stream resolving is what yt-dlp does, and YouTube changes it: it needs
     fixing when it breaks (`resolve.go` names where to look), which upstream may not want to carry.
   - *Turn it on:* on the setup page, **Screen → YouTube cast** (or the **YouTube cast** switch in
     Home Assistant; off by default), and **Play videos** (Screen → Video), which the player needs as
     for `play_video`. The card has the same three as Home Assistant.
     **YouTube cast stops with the phone** (on by default) stops the video when the last phone
-    disconnects; **YouTube cast forget phones** gives the screen a new id, unpairing every phone.
+    disconnects; **YouTube cast forget phones** stops the cast and gives the screen a new id,
+    unpairing every phone.
+    The setup page reports a failed save without applying either switch or forgetting the phones.
+    The phone sees the actual mute state. A raise respects Night volume, and moving the slider
+    saves the level once it settles for two seconds or the last phone disconnects.
     A launch is taken only from an app (a web page's is refused), and the Show and the Spot only:
     not the Dot (no screen) nor the Panel (its player takes one address).
   - *Files:* `echod/internal/feature/ytcast/` (new; its switch and ids in its own file,

@@ -48,7 +48,7 @@ func (f *Feature) announce(ctx context.Context) {
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	slog.Info("ytcast: receiver on", "name", friendlyName())
+	slog.Info("ytcast: receiver on")
 	_, device := f.ids()
 	buf := make([]byte, 2048)
 	last := map[string]time.Time{}
@@ -166,8 +166,7 @@ func (f *Feature) serve(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
 		q, _ := url.ParseQuery(string(body))
 		code := q.Get("pairingCode")
-		slog.Info("ytcast: launched from a phone", "from", r.RemoteAddr, "origin", r.Header.Get("Origin"),
-			"launch", q.Get("dialLaunch"), "code", code != "")
+		slog.Info("ytcast: launched from a phone")
 		f.mu.Lock()
 		f.running = true
 		f.mu.Unlock()
