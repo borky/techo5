@@ -49,7 +49,7 @@ func (f *Feature) announce(ctx context.Context) {
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	slog.Info("ytcast: receiver on")
-	_, device := f.ids()
+	_, _, device := f.ids()
 	buf := make([]byte, 2048)
 	last := map[string]time.Time{}
 	for {
@@ -130,7 +130,7 @@ func (f *Feature) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch path := strings.TrimSuffix(r.URL.Path, "/"); {
 	case path == pathPrefix+"dd.xml" && r.Method == http.MethodGet:
-		_, device := f.ids()
+		_, _, device := f.ids()
 		w.Header().Set("Application-URL", base(host)+"apps/")
 		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 		_, _ = io.WriteString(w, `<?xml version="1.0"?>
@@ -163,19 +163,42 @@ func (f *Feature) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
+		f.mu.Lock()
+		gen := f.generation
+		f.mu.Unlock()
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
 		q, _ := url.ParseQuery(string(body))
 		code := q.Get("pairingCode")
-		slog.Info("ytcast: launched from a phone")
 		f.mu.Lock()
+		if !f.state.On || f.generation != gen || f.restart {
+			f.mu.Unlock()
+			http.Error(w, "receiver changed", http.StatusConflict)
+			return
+		}
+		slog.Info("ytcast: launched from a phone")
 		f.running = true
-		f.mu.Unlock()
 		if code != "" {
 			select {
 			case f.launched <- code:
 			default:
+				// Old codes can expire during an outage. Keep the latest launch.
+				select {
+				case <-f.launched:
+				default:
+				}
+				select {
+				case f.launched <- code:
+				default:
+				}
 			}
 		}
+		if f.sess == nil {
+			select {
+			case f.retry <- struct{}{}:
+			default:
+			}
+		}
+		f.mu.Unlock()
 		w.Header().Set("Location", base(host)+"apps/YouTube/run")
 		w.WriteHeader(http.StatusCreated)
 	case path == appPath+"/run" && r.Method == http.MethodDelete:

@@ -62,8 +62,11 @@ type Feature struct {
 	state    saved
 	// launched is told each pairing code a phone's launch brings, for the session to register.
 	launched chan string
+	// retry wakes a disconnected receiver without consuming the pairing code.
+	retry chan struct{}
 	// running is whether a phone launched the app since the receiver came on: the DIAL status says so.
-	running bool
+	running    bool
+	generation uint64 // invalidate in-flight launches on Forget or switch-off
 	// sess is the Lounge session open now, for what the player does to be told to the phones.
 	sess *session
 
@@ -78,9 +81,10 @@ type Feature struct {
 type saved struct {
 	On bool `json:"on"`
 	// KeepPlaying is the video playing on when the last phone leaves; off (the default), it stops.
-	KeepPlaying bool   `json:"keep_playing,omitempty"`
-	ScreenID    string `json:"screen_id,omitempty"`
-	DeviceID    string `json:"device_id,omitempty"`
+	KeepPlaying  bool   `json:"keep_playing,omitempty"`
+	ScreenID     string `json:"screen_id,omitempty"`
+	ScreenSecret string `json:"screen_id_secret,omitempty"`
+	DeviceID     string `json:"device_id,omitempty"`
 }
 
 var (
@@ -91,7 +95,7 @@ var (
 // Get is the receiver.
 func Get() *Feature {
 	once.Do(func() {
-		shared = &Feature{wake: make(chan struct{}, 1), launched: make(chan string, 4)}
+		shared = &Feature{wake: make(chan struct{}, 1), launched: make(chan string, 4), retry: make(chan struct{}, 1)}
 		shared.pb.resolve = resolve
 		shared.pb.player = video.Get()
 		shared.sw = &esphome.Switch{
@@ -179,6 +183,13 @@ func (f *Feature) change(edit func(*saved), forget bool) error {
 	if forget {
 		f.restart = true
 	}
+	if forget || !after.On {
+		f.generation++
+		// Codes queued before Forget must not pair a phone with the new screen.
+		clearLaunches(f.launched)
+		clearLaunches(f.retry)
+		f.running = false
+	}
 	f.mu.Unlock()
 	if before.KeepPlaying != after.KeepPlaying {
 		f.stops.Set(!after.KeepPlaying)
@@ -196,6 +207,17 @@ func (f *Feature) change(edit func(*saved), forget bool) error {
 	return nil
 }
 
+// The caller holds mu, excluding DIAL launches. A session can still consume a code.
+func clearLaunches[T any](ch chan T) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
 // Configure applies the two switches on the setup page in one write.
 func (f *Feature) Configure(on, stops bool) error {
 	return f.change(func(s *saved) { s.On, s.KeepPlaying = on, !stops }, false)
@@ -210,7 +232,7 @@ func (f *Feature) SetStopsWithPhone(on bool) {
 // one (YouTube keeps a pairing for good) no longer reaches the Show; a phone in the house finds it again
 // by its Cast button, as the first time.
 func (f *Feature) Forget() error {
-	return f.change(func(s *saved) { s.ScreenID = "" }, true)
+	return f.change(func(s *saved) { s.ScreenID, s.ScreenSecret = "", "" }, true)
 }
 
 // On is whether the receiver is on now.
@@ -228,7 +250,7 @@ func (f *Feature) Set(on bool) {
 
 // ids are the screen's and the device's ids, the device's made now if there is none yet. The
 // screen's comes from YouTube (lounge.go), and is empty until it has.
-func (f *Feature) ids() (screen, device string) {
+func (f *Feature) ids() (screen, secret, device string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.state.DeviceID == "" {
@@ -237,20 +259,20 @@ func (f *Feature) ids() (screen, device string) {
 			slog.Warn("ytcast: saving the device id failed", "err", err)
 		}
 	}
-	return f.state.ScreenID, f.state.DeviceID
+	return f.state.ScreenID, f.state.ScreenSecret, f.state.DeviceID
 }
 
-func (f *Feature) setScreenID(id string) error {
+func (f *Feature) setScreenID(id, secret string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	// A response already on its way when Forget was pressed belongs to the old run.
 	if f.restart || !f.state.On {
 		return context.Canceled
 	}
-	old := f.state.ScreenID
-	f.state.ScreenID = id
+	old := f.state
+	f.state.ScreenID, f.state.ScreenSecret = id, secret
 	if err := f.saveLocked(); err != nil {
-		f.state.ScreenID = old
+		f.state = old
 		return err
 	}
 	return nil
@@ -336,15 +358,20 @@ func (f *Feature) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := stateFile + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	file, err := os.CreateTemp(filepath.Dir(stateFile), ".ytcast-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, stateFile); err != nil {
-		os.Remove(tmp)
+	defer os.Remove(file.Name())
+	_, err = file.Write(b)
+	closeErr := file.Close()
+	if err != nil {
 		return err
 	}
-	return nil
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(file.Name(), stateFile)
 }
 
 func newUUID() string {

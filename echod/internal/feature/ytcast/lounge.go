@@ -32,16 +32,23 @@ var loungeURL = loungeBase
 
 var hc = &http.Client{Timeout: 30 * time.Second}
 
+// Neither the bind URL nor the registration form may follow a redirect.
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+var loungeClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect}
+
 // pollClient has no timeout of its own: a long poll is held open by YouTube for minutes, and ends with
 // ctx or when YouTube closes it.
-var pollClient = &http.Client{}
+var pollClient = &http.Client{CheckRedirect: noRedirect}
 
 // session is one bind: its ids, and the counters both sides number messages by.
 type session struct {
-	f      *Feature
-	screen string
-	device string
-	token  string
+	f        *Feature
+	screen   string
+	secret   string
+	received bool // first message on the poll, not merely a successful bind
+	device   string
+	token    string
 
 	// ctx is the session's: what is sent on it ends with it.
 	ctx context.Context
@@ -65,6 +72,10 @@ var errToken = errors.New("ytcast: lounge token refused")
 // Network errors can include the whole request URL, including pairing and viewing information.
 // Only known categories cross the logging boundary, even at Debug.
 func failure(err error) string {
+	var status *httpFailure
+	if errors.As(err, &status) {
+		return status.Error()
+	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
@@ -85,64 +96,71 @@ func failure(err error) string {
 // registers each phone's pairing code as it comes.
 func (f *Feature) lounge(ctx context.Context) {
 	for wait := 2 * time.Second; ctx.Err() == nil; wait = min(wait*2, 5*time.Minute) {
-		s, err := f.open(ctx)
+		s, stage, err := f.open(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
-				slog.Warn("ytcast: no lounge session", "reason", failure(err), "again in", wait)
+				slog.Warn("ytcast: no lounge session", "stage", stage, "reason", failure(err), "again in", wait)
 			}
-			if !after(ctx, wait) {
+			if !f.waitForRetry(ctx, wait, err) {
 				return
 			}
 			continue
 		}
-		wait = 2 * time.Second
 		err = s.run(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		slog.Info("ytcast: lounge session ended, opening another", "reason", failure(err))
-		if !after(ctx, time.Second) {
+		if s.received {
+			wait = 2 * time.Second
+		}
+		slog.Info("ytcast: lounge session ended, opening another", "stage", "poll", "reason", failure(err), "again in", wait)
+		if !f.waitForRetry(ctx, wait, err) {
 			return
 		}
 	}
 }
 
 // open makes sure the screen has an id and a token, and binds a session with them.
-func (f *Feature) open(ctx context.Context) (*session, error) {
-	screen, device := f.ids()
-	if screen == "" {
-		id, err := screenID(ctx)
+func (f *Feature) open(ctx context.Context) (*session, string, error) {
+	screen, secret, device := f.ids()
+	// Legacy ids cannot be upgraded in place. Replace the pair only after a valid answer.
+	if screen == "" || secret == "" {
+		id, key, err := screenID(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("screen id: %w", err)
+			return nil, "screen id", err
 		}
-		if err := f.setScreenID(id); err != nil {
-			return nil, err
+		if err := f.setScreenID(id, key); err != nil {
+			return nil, "save screen", err
 		}
-		screen = id
+		screen, secret = id, key
 	}
 	token, err := loungeToken(ctx, screen)
 	if err != nil {
-		return nil, fmt.Errorf("lounge token: %w", err)
+		return nil, "token", err
 	}
-	s := &session{f: f, screen: screen, device: device, token: token, rid: 41000 + rand.IntN(9000)}
+	s := &session{f: f, screen: screen, secret: secret, device: device, token: token, rid: 41000 + rand.IntN(9000)}
 	if err := s.bind(ctx); err != nil {
-		return nil, fmt.Errorf("bind: %w", err)
+		return nil, "bind", err
 	}
-	return s, nil
+	return s, "", nil
 }
 
 // screenID asks YouTube for a new screen id.
-func screenID(ctx context.Context) (string, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, loungeURL+"/pairing/generate_screen_id", nil)
-	b, err := do(req)
+func screenID(ctx context.Context) (string, string, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, loungeURL+"/pairing/generate_screen_id?enable_screen_id_secret_generation=true", nil)
+	b, err := request(loungeClient, req)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	id := strings.TrimSpace(string(b))
-	if id == "" || len(id) > 128 {
-		return "", errors.New("no screen id in the answer")
+	var pair struct {
+		ID     string `json:"screenId"`
+		Secret string `json:"screenIdSecret"`
 	}
-	return id, nil
+	if json.Unmarshal(b, &pair) != nil || len(pair.ID) > 128 || len(pair.Secret) > 512 ||
+		strings.TrimSpace(pair.ID) == "" || strings.TrimSpace(pair.Secret) == "" {
+		return "", "", errors.New("invalid screen credentials")
+	}
+	return pair.ID, pair.Secret, nil
 }
 
 // loungeToken asks YouTube for the screen's token.
@@ -151,7 +169,7 @@ func loungeToken(ctx context.Context, screen string) (string, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/pairing/get_lounge_token_batch",
 		strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	b, err := do(req)
+	b, err := request(loungeClient, req)
 	if err != nil {
 		return "", err
 	}
@@ -182,15 +200,20 @@ func (s *session) register(ctx context.Context, code string) error {
 		"screen_name":  {friendlyName()},
 		"device_id":    {s.device},
 	}
+	s.authenticate(form)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/pairing/register_pairing_code",
 		strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	_, err := do(req)
+	_, err := request(loungeClient, req)
 	return err
 }
 
 func do(req *http.Request) ([]byte, error) {
-	resp, err := hc.Do(req)
+	return request(hc, req)
+}
+
+func request(client *http.Client, req *http.Request) ([]byte, error) {
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -200,19 +223,60 @@ func do(req *http.Request) ([]byte, error) {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, statusErr(resp.StatusCode)
+		return nil, statusErr(resp.StatusCode, b)
 	}
 	return b, nil
 }
 
-func statusErr(code int) error {
-	switch code {
-	case http.StatusBadRequest, http.StatusGone, http.StatusNotFound:
-		return fmt.Errorf("%w (%d)", errGone, code)
-	case http.StatusUnauthorized:
-		return fmt.Errorf("%w (%d)", errToken, code)
+// Keep only a status and a known category, never a response body or a URL.
+type httpFailure struct {
+	code           int
+	screenRejected bool
+}
+
+func (e *httpFailure) Error() string {
+	if e.screenRejected {
+		return "http 403: screen credentials rejected"
 	}
-	return fmt.Errorf("http %d", code)
+	return fmt.Sprintf("http %d", e.code)
+}
+
+func (e *httpFailure) Unwrap() error {
+	switch e.code {
+	case http.StatusBadRequest, http.StatusGone, http.StatusNotFound:
+		return errGone
+	case http.StatusUnauthorized:
+		return errToken
+	}
+	return nil
+}
+
+func statusErr(code int, body []byte) error {
+	return &httpFailure{code, code == http.StatusForbidden && bytes.Contains(body, []byte("Invalid or missing screen id secret"))}
+}
+
+// Launches can wake a long network backoff, but never speed up a refusal or rate limit.
+func (f *Feature) waitForRetry(ctx context.Context, wait time.Duration, err error) bool {
+	var status *httpFailure
+	if errors.As(err, &status) && (status.code == 401 || status.code == 403 || status.code == 429) {
+		return after(ctx, wait)
+	}
+	minimum := min(2*time.Second, wait)
+	if !after(ctx, minimum) {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-f.retry:
+	case <-time.After(wait - minimum):
+	}
+	return ctx.Err() == nil
+}
+
+func (s *session) authenticate(v url.Values) {
+	v.Set("screenIdSecret", s.secret)
+	v.Set("enforce_screen_id_secret_validation", "true")
 }
 
 // params are the query every bind request carries, and what its kind adds.
@@ -233,6 +297,7 @@ func (s *session) params(kind string) url.Values {
 		"zx":               {strconv.FormatUint(rand.Uint64(), 36)},
 		"t":                {"1"},
 	}
+	s.authenticate(v)
 	info, _ := json.Marshal(map[string]any{
 		"brand": "TECHO5", "model": "Echo", "year": 0, "os": "Linux", "osVersion": "", "chipset": "",
 		"clientName": "TVHTML5", "dialAdditionalDataSupportLevel": "unsupported",
@@ -269,7 +334,7 @@ func (s *session) bind(ctx context.Context) error {
 	s.mu.Unlock()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/bc/bind?"+q, strings.NewReader("count=0"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	b, err := do(req)
+	b, err := request(loungeClient, req)
 	if err != nil {
 		return err
 	}
@@ -294,6 +359,7 @@ func (s *session) run(ctx context.Context) error {
 	s.out = make(chan []outgoing, 32)
 	s.f.mu.Lock()
 	s.f.sess = s
+	clearLaunches(s.f.retry)
 	s.f.mu.Unlock()
 	defer func() {
 		s.f.mu.Lock()
@@ -353,10 +419,14 @@ func (s *session) poll(ctx context.Context) (int, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, statusErr(resp.StatusCode)
+		return 0, statusErr(resp.StatusCode, nil)
 	}
 	n := 0
 	err = each(resp.Body, func(m message) {
+		if !s.received {
+			s.received = true
+			slog.Info("ytcast: lounge poll active")
+		}
 		idle.Reset(quiet)
 		n++
 		s.take([]message{m})
@@ -428,7 +498,7 @@ func (s *session) send(ctx context.Context, out ...outgoing) error {
 	s.mu.Unlock()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/bc/bind?"+q, strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if _, err := do(req); err != nil {
+	if _, err := request(loungeClient, req); err != nil {
 		return err
 	}
 	s.mu.Lock()

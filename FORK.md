@@ -73,7 +73,12 @@ files it touches, so it can be carried across upstream updates.
   Show. Nothing but the phone and the Show is involved.
   - *How:* DIAL (the Show answers the app's SSDP search and serves its description and the YouTube
     app on the web port under `/ytcast/`), then YouTube's Lounge service (screen id, lounge token,
-    the phone's pairing code registered, a bind session's long poll). The video is resolved on the
+    the phone's pairing code registered, a bind session's long poll). YouTube now issues a
+    secret with the screen id. The Show saves the pair privately and sends the secret when
+    pairing and on the session requests. A Show with an old id but no secret gets a new pair
+    the first time Cast runs after the update. Select it again in the phone's Cast list.
+    A phone launch can shorten the wait after a connection failure, but not a rate limit
+    or an authentication refusal. The video is resolved on the
     Show as YouTube's `IOS_PRODUCER` client. The player takes separate MP4 picture and sound files
     first, then HLS if no pair is offered. Separate picture and sound use software decoding
     (`video/session.go`, `video/hw.go`); the hardware path takes one input. A new request cancels
