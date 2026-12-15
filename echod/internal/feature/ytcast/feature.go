@@ -65,7 +65,8 @@ type Feature struct {
 	// retry wakes a disconnected receiver without consuming the pairing code.
 	retry chan struct{}
 	// running is whether a phone launched the app since the receiver came on: the DIAL status says so.
-	running bool
+	running    bool
+	generation uint64 // invalidate in-flight launches on Forget or switch-off
 	// sess is the Lounge session open now, for what the player does to be told to the phones.
 	sess *session
 
@@ -183,6 +184,7 @@ func (f *Feature) change(edit func(*saved), forget bool) error {
 		f.restart = true
 	}
 	if forget || !after.On {
+		f.generation++
 		// Codes queued before Forget must not pair a phone with the new screen.
 		clearLaunches(f.launched)
 		clearLaunches(f.retry)

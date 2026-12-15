@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,7 +40,14 @@ func TestScreenUpgrade(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"screens":[{"screenId":"new","loungeToken":"test"}]}`)
 		case "/bc/bind", "/pairing/register_pairing_code":
-			if r.FormValue("screenIdSecret") != "test+key=" || r.FormValue("enforce_screen_id_secret_validation") != "true" {
+			values := r.URL.Query()
+			if r.URL.Path == "/pairing/register_pairing_code" {
+				if r.ParseForm() != nil || values.Has("screenIdSecret") {
+					t.Error("registration must use POST form")
+				}
+				values = r.PostForm
+			}
+			if values.Get("screenIdSecret") != "test+key=" || values.Get("enforce_screen_id_secret_validation") != "true" {
 				t.Error("missing authentication")
 			}
 			fmt.Fprint(w, `[[0,["c","session"]],[1,["S","global"]]]`)
@@ -81,6 +89,83 @@ func TestScreenUpgrade(t *testing.T) {
 	}
 	if fi, err := os.Stat(stateFile); err != nil || fi.Mode().Perm() != 0600 {
 		t.Fatal("screen file must be private")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestPollRefusalBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		old, oldPoll := loungeClient, pollClient
+		defer func() { loungeClient, pollClient = old, oldPoll }()
+		start := time.Now()
+		var times []time.Duration
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			status, body := 200, `[[0,["c","session"]],[1,["S","global"]]]`
+			if strings.Contains(r.URL.Path, "token_batch") {
+				body = `{"screens":[{"screenId":"screen","loungeToken":"test"}]}`
+			} else if r.Method == "GET" {
+				times = append(times, time.Since(start))
+				status = 429
+				if len(times) == 3 {
+					cancel()
+				}
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		loungeClient, pollClient = client, client
+		f := &Feature{state: saved{On: true, DeviceID: "device", ScreenID: "screen", ScreenSecret: "test"}}
+		f.lounge(ctx)
+		if len(times) != 3 || times[1] != 2*time.Second || times[2] != 6*time.Second {
+			t.Fatal(times)
+		}
+	})
+}
+
+func TestLoungeDoesNotFollowRedirect(t *testing.T) {
+	dest := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("redirect followed") }))
+	defer dest.Close()
+	src := httptest.NewServer(http.RedirectHandler(dest.URL, 307))
+	defer src.Close()
+	old := loungeURL
+	loungeURL = src.URL
+	defer func() { loungeURL = old }()
+	s := &session{secret: "private"}
+	_, pollErr := s.poll(t.Context())
+	for _, err := range []error{s.register(t.Context(), "test"), s.bind(t.Context()), pollErr} {
+		if failure(err) != "http 307" {
+			t.Fatal(failure(err))
+		}
+	}
+}
+
+func TestForgetDuringLaunch(t *testing.T) {
+	old := stateFile
+	defer func() { stateFile = old }()
+	stateFile = filepath.Join(t.TempDir(), "cast.json")
+	f := &Feature{state: saved{On: true}, launched: make(chan string, 1)}
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	done := make(chan struct{})
+	w := httptest.NewRecorder()
+	go func() { defer close(done); f.serve(w, httptest.NewRequest("POST", appPath, reader)) }()
+	if _, err := io.WriteString(writer, "pairingCode=old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Forget(); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.restart = false
+	f.mu.Unlock()
+	writer.Close()
+	<-done
+	if w.Code != 409 || len(f.launched) != 0 {
+		t.Fatal("stale launch accepted")
 	}
 }
 

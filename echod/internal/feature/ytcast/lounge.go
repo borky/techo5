@@ -32,17 +32,23 @@ var loungeURL = loungeBase
 
 var hc = &http.Client{Timeout: 30 * time.Second}
 
+// Neither the bind URL nor the registration form may follow a redirect.
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+var loungeClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: noRedirect}
+
 // pollClient has no timeout of its own: a long poll is held open by YouTube for minutes, and ends with
 // ctx or when YouTube closes it.
-var pollClient = &http.Client{}
+var pollClient = &http.Client{CheckRedirect: noRedirect}
 
 // session is one bind: its ids, and the counters both sides number messages by.
 type session struct {
-	f      *Feature
-	screen string
-	secret string
-	device string
-	token  string
+	f        *Feature
+	screen   string
+	secret   string
+	received bool // first message on the poll, not merely a successful bind
+	device   string
+	token    string
 
 	// ctx is the session's: what is sent on it ends with it.
 	ctx context.Context
@@ -100,13 +106,15 @@ func (f *Feature) lounge(ctx context.Context) {
 			}
 			continue
 		}
-		wait = 2 * time.Second
 		err = s.run(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		slog.Info("ytcast: lounge session ended, opening another", "stage", "poll", "reason", failure(err))
-		if !after(ctx, time.Second) {
+		if s.received {
+			wait = 2 * time.Second
+		}
+		slog.Info("ytcast: lounge session ended, opening another", "stage", "poll", "reason", failure(err), "again in", wait)
+		if !f.waitForRetry(ctx, wait, err) {
 			return
 		}
 	}
@@ -140,7 +148,7 @@ func (f *Feature) open(ctx context.Context) (*session, string, error) {
 // screenID asks YouTube for a new screen id.
 func screenID(ctx context.Context) (string, string, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, loungeURL+"/pairing/generate_screen_id?enable_screen_id_secret_generation=true", nil)
-	b, err := do(req)
+	b, err := request(loungeClient, req)
 	if err != nil {
 		return "", "", err
 	}
@@ -161,7 +169,7 @@ func loungeToken(ctx context.Context, screen string) (string, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/pairing/get_lounge_token_batch",
 		strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	b, err := do(req)
+	b, err := request(loungeClient, req)
 	if err != nil {
 		return "", err
 	}
@@ -196,12 +204,16 @@ func (s *session) register(ctx context.Context, code string) error {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/pairing/register_pairing_code",
 		strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	_, err := do(req)
+	_, err := request(loungeClient, req)
 	return err
 }
 
 func do(req *http.Request) ([]byte, error) {
-	resp, err := hc.Do(req)
+	return request(hc, req)
+}
+
+func request(client *http.Client, req *http.Request) ([]byte, error) {
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -322,7 +334,7 @@ func (s *session) bind(ctx context.Context) error {
 	s.mu.Unlock()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/bc/bind?"+q, strings.NewReader("count=0"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	b, err := do(req)
+	b, err := request(loungeClient, req)
 	if err != nil {
 		return err
 	}
@@ -411,6 +423,10 @@ func (s *session) poll(ctx context.Context) (int, error) {
 	}
 	n := 0
 	err = each(resp.Body, func(m message) {
+		if !s.received {
+			s.received = true
+			slog.Info("ytcast: lounge poll active")
+		}
 		idle.Reset(quiet)
 		n++
 		s.take([]message{m})
@@ -482,7 +498,7 @@ func (s *session) send(ctx context.Context, out ...outgoing) error {
 	s.mu.Unlock()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/bc/bind?"+q, strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if _, err := do(req); err != nil {
+	if _, err := request(loungeClient, req); err != nil {
 		return err
 	}
 	s.mu.Lock()

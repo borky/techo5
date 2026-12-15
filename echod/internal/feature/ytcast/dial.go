@@ -163,11 +163,19 @@ func (f *Feature) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
+		f.mu.Lock()
+		gen := f.generation
+		f.mu.Unlock()
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
 		q, _ := url.ParseQuery(string(body))
 		code := q.Get("pairingCode")
-		slog.Info("ytcast: launched from a phone")
 		f.mu.Lock()
+		if !f.state.On || f.generation != gen || f.restart {
+			f.mu.Unlock()
+			http.Error(w, "receiver changed", http.StatusConflict)
+			return
+		}
+		slog.Info("ytcast: launched from a phone")
 		f.running = true
 		if code != "" {
 			select {
