@@ -14,7 +14,7 @@ func TestSettingsOnlyChangeAfterSaving(t *testing.T) {
 	old := stateFile
 	t.Cleanup(func() { stateFile = old })
 	stateFile = filepath.Join(t.TempDir(), "receiver.json")
-	before := saved{ScreenID: "paired"}
+	before := saved{ScreenID: "paired", ScreenSecret: "example"}
 	f := &Feature{state: before, wake: make(chan struct{}, 1), sw: &esphome.Switch{}, stops: &esphome.Switch{}}
 	f.stops.Set(true)
 	// A directory in the file's place lets the write succeed but the rename fail.
@@ -44,10 +44,10 @@ func TestSettingsOnlyChangeAfterSaving(t *testing.T) {
 	if err := f.Forget(); err != nil {
 		t.Fatal(err)
 	}
-	if load().ScreenID != "" || !f.restart {
+	if load().ScreenID != "" || load().ScreenSecret != "" || !f.restart {
 		t.Fatal("forgotten screen survived the save")
 	}
-	if err := f.setScreenID("late"); err == nil || load().ScreenID != "" || f.state.ScreenID != "" {
+	if err := f.setScreenID("late", "late"); err == nil || load().ScreenID != "" || f.state.ScreenID != "" {
 		t.Fatal("a late response restored the screen after Forget")
 	}
 }
