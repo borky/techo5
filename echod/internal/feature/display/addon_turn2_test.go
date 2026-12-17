@@ -143,7 +143,7 @@ func TestAddonTurn2HeadingPositionAndPhaseName(t *testing.T) {
 // A turn2 pack styles word colors (dimmed to warm red at night), bold weight, letter spacing, and
 // vertical alignment beside the picture.
 func TestAddonTurn2WordsColorNightWeightSpacingAlign(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	now := time.Date(2026, 9, 16, 14, 7, 0, 0, time.Local)
 	wordsArea := image.Rect(showWide*42/100, 0, showWide, showHigh)
 
@@ -300,7 +300,7 @@ func TestAddonTurn2WordsNone(t *testing.T) {
 // An installed font named by a turn2 pack is used when present, and an unknown font name falls back
 // silently to the device's own font.
 func TestAddonTurn2FontInstalledAndFallback(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	ownFontDir(t)
 	now := time.Date(2026, 9, 16, 14, 7, 0, 0, time.Local)
 	r := newRenderer(image.NewRGBA(image.Rect(0, 0, showWide, showHigh)))
@@ -343,7 +343,7 @@ func TestAddonTurn2FontInstalledAndFallback(t *testing.T) {
 // Hebrew and Arabic replies ignore letter spacing so reordering and shaping are preserved, and in
 // the Show beside layout RTL lines are right-aligned against the right margin.
 func TestAddonTurn2RTLNoSpacingAndBesideRightAlign(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	now := time.Date(2026, 9, 16, 14, 7, 0, 0, time.Local)
 
 	makeView := func(spacing int) *turnPackView {
@@ -512,7 +512,7 @@ func TestAddonTurn2OverPageFailedNightAndChosenColor(t *testing.T) {
 // Removing an owner-installed font falls back to the screen's own font (baseKey) rather than
 // fonts.Go, and spaced width and wrapped lines follow the cached fast paths.
 func TestAddonTurn2FontRemovalFallbackAndSpacedCache(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	if err := config.Set().Screen().Font("inter"); err != nil {
 		t.Fatal(err)
 	}
@@ -614,7 +614,7 @@ func TestAddonTurn2PackAndPhaseFPS(t *testing.T) {
 // Renders golden preview screens of a turn2 look (heading above words, colored bold words) on Show 5
 // and Show 8 when SHOW_PREVIEW is set.
 func TestAddonTurn2Preview(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	previewFont(t)
 
 	tf := addonhost.TurnFrames{
@@ -682,6 +682,52 @@ func TestAddonTurn2Preview(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+}
+
+// A pack asks to be drawn as often as its fastest phase plays, up to the frame rate the format allows,
+// and not at the bars' pace at most.
+func TestTurnPackEveryFollowsTheFastestPhase(t *testing.T) {
+	for _, fps := range []int{10, 24, addonapi.MaxTurnFPS} {
+		h := useTurnHost(t, addonapi.TurnAbove)
+		h.has = true
+		h.frames.Pack.Phases = map[string]addonapi.TurnPhase{
+			addonapi.TurnListening: {Frames: []string{"red", "green"}, FPS: 2},
+			addonapi.TurnThinking:  {Frames: []string{"red", "green"}, FPS: fps},
+		}
+		setTurnStyle(nil, slices.Index(turnStyleOptions(), "Glow"))
+		decodeTurnPack("glow")
+		waitPack(t, "addon:glow", true)
+		every, ok := turnPackEvery("addon:glow")
+		if want := time.Second / time.Duration(fps); !ok || every != want {
+			t.Errorf("fps %d: turnPackEvery = %v (%v), want %v", fps, every, ok, want)
+		}
+	}
+}
+
+// A phase that follows the voice is drawn ten a second, or as often as its phase or the pack asks for.
+func TestTurnPackEveryFollowsTheVoiceAtTheRateAsked(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		fps  int
+		want time.Duration
+	}{
+		{"none asked", 0, 100 * time.Millisecond},
+		{"slower than ten", 4, 100 * time.Millisecond},
+		{"24", 24, time.Second / 24},
+		{"stray, past the most", 1_000_000_001, time.Second / addonapi.MaxTurnFPS}, // turn1 packs may carry one
+	} {
+		h := useTurnHost(t, addonapi.TurnAbove)
+		h.has = true
+		h.frames.Pack.Phases = map[string]addonapi.TurnPhase{
+			addonapi.TurnListening: {Loud: []string{"red", "green"}, FPS: c.fps},
+		}
+		setTurnStyle(nil, slices.Index(turnStyleOptions(), "Glow"))
+		decodeTurnPack("glow")
+		waitPack(t, "addon:glow", true)
+		if every, ok := turnPackEvery("addon:glow"); !ok || every != c.want {
+			t.Errorf("%s: turnPackEvery = %v (%v), want %v", c.name, every, ok, c.want)
 		}
 	}
 }

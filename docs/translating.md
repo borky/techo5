@@ -15,19 +15,19 @@ can be complete and still never have been looked at on a real screen.
 <!-- status:begin -->
 | Language | Strings | Coverage | Translated by | Tried on a device |
 |---|---:|---:|---|---|
-| English | 3088 | source | | |
-| Catalan (ca) | 3088 | 100% | adocampo | Echo Show 5 1st gen, v1.6.46 (local build) |
-| Dutch (nl) | 3088 | 100% | christianschmidt (#365) | Echo Show 5 1st gen, v1.6.36 (local build) |
-| French (fr) | 3088 | 100% | royto (#346) | Not yet |
-| Galician (gl) | 3088 | 100% | Xocko12 (#368) | Echo Show 5 2nd gen, v1.6.17 |
-| German (de) | 3088 | 100% | christianschmidt (#322) | Echo Show 5 1st gen, v1.6.12 (#322) |
-| Italian (it) | 3088 | 100% | angelor87 (#310, #353) | Echo Show 5 1st gen (#353) |
-| Japanese (ja) | 3088 | 100% | lem0njuice0 (#270) | Echo Show 5 2nd gen (#270) |
-| Polish (pl) | 3088 | 100% | Szaman | Echo Show 8 1st gen, v1.6.50 |
-| Romanian (ro) | 3088 | 100% |  | Echo Show 5 1st gen, v1.6.48 (local build) |
-| Spanish (es) | 3088 | 100% | KOPYk4T (#327), mactron254 (#608) | Echo Show 5 2nd gen, v1.6.12 (#327) |
-| Turkish (tr) | 3088 | 100% | senolsun (#349) | Not yet |
-| Valencian (ca-valencia) | 3088 | 100% | rubenzori86 | Echo Show 5 2nd gen, v1.6.47 (local build) |
+| English | 3189 | source | | |
+| Catalan (ca) | 3137 | 98% | adocampo | Echo Show 5 1st gen, v1.6.46 (local build) |
+| Dutch (nl) | 3137 | 98% | christianschmidt (#365) | Echo Show 5 1st gen, v1.6.36 (local build) |
+| French (fr) | 3137 | 98% | royto (#346) | Not yet |
+| Galician (gl) | 3137 | 98% | Xocko12 (#368) | Echo Show 5 2nd gen, v1.6.17 |
+| German (de) | 3189 | 100% | christianschmidt (#322) | Echo Show 5 1st gen, v1.6.12 (#322) |
+| Italian (it) | 3137 | 98% | angelor87 (#310, #353) | Echo Show 5 1st gen (#353) |
+| Japanese (ja) | 3137 | 98% | lem0njuice0 (#270) | Echo Show 5 2nd gen (#270) |
+| Polish (pl) | 3137 | 98% | Szaman | Echo Show 8 1st gen, v1.6.50 |
+| Romanian (ro) | 3137 | 98% |  | Echo Show 5 1st gen, v1.6.48 (local build) |
+| Spanish (es) | 3137 | 98% | KOPYk4T (#327), mactron254 (#608) | Echo Show 5 2nd gen, v1.6.12 (#327) |
+| Turkish (tr) | 3137 | 98% | senolsun (#349) | Not yet |
+| Valencian (ca-valencia) | 3137 | 98% | rubenzori86 | Echo Show 5 2nd gen, v1.6.47 (local build) |
 <!-- status:end -->
 
 The setup page's strings (the `web_` keys, new in #818) are a first pass in every language that has not
@@ -71,7 +71,8 @@ one) with, for each string:
 
 If you're comfortable with GitHub, a pull request that changes your language's block in `text.go`
 is welcome too; `echod/internal/lib/locale/README.md` says how the catalog works, and its "Adding a
-language" section lists everything a new language needs.
+language" section lists everything a new language needs. A key left empty (`""`) in your language's
+block is waiting for a translation, and shows in English until then: those are the ones to fill in.
 
 What not to change:
 

@@ -46,7 +46,9 @@ func main() {
 	var libs libraryFlags
 	flag.Var(&libs, "library", "serve a local folder as one of the add-on's libraries, as use=DIR (may be repeated)")
 	micWav := flag.String("mic", "", "loop a mono 16-bit WAV file into the add-on's mic.sock when it calls mic.start")
+	delay := flag.Int("audio-delay", int(fakeAudioDelay.Milliseconds()), "the delay_ms audio.state tells an audio.play add-on, in milliseconds (0 leaves it out)")
 	flag.Parse()
+	fakeAudioDelay = time.Duration(max(*delay, 0)) * time.Millisecond // a device never says a negative delay
 	if err := runFake(*manifest, *values, *socket, *family, flag.Args(), os.Stdin, os.Stdout, drawing{to: *pngTo, size: *size}, libs, *micWav); err != nil {
 		fmt.Fprintln(os.Stderr, "techo5-addon-fake:", err)
 		os.Exit(1)
@@ -143,6 +145,10 @@ func runFake(manifest, values, socket, family string, program []string, in io.Re
 	// sound.tone (sound1, #927) and mic.listen (mic1) are available on every device family, including dots.
 	s.SetTone(fakeTone{d: d})
 	s.SetVolume(fakeVolume{d: d})
+	// audio.play (audio1) and its audio.state, on every family.
+	d.audio = &fakeAudio{d: d}
+	s.Audio = d.audio.stream
+	s.AudioDelay = fakeAudioDelay
 	// The name bar says the name the add-on's catalog entry gives it; the fake has only its id.
 	// Assigned before s.Open starts accepting so request/draw goroutines never race on them.
 	d.id, d.name = m.ID, m.ID
@@ -163,7 +169,7 @@ func runFake(manifest, values, socket, family string, program []string, in io.Re
 	path, err := s.Open(serve.Grant{ID: m.ID, UID: uid, Caps: m.Capabilities, Commands: m.Commands, Entities: m.Entities,
 		Settings: m.Settings, Files: m.Files, BinDir: filepath.Dir(manifest), HARead: m.HARead, HACall: m.HACall,
 		Libraries: libUses, FaceTime: m.Face != nil && m.Face.Time, Looks: m.Looks, StandsIn: m.StandsIn,
-		Levels: []string{addonapi.LevelDevice1, addonapi.LevelSound1, addonapi.LevelVolume1, addonapi.LevelFace1, addonapi.LevelRadio1, addonapi.LevelLook1, addonapi.LevelMic1, addonapi.LevelWake1, addonapi.LevelAudio1}}) // as a listing that requires device1, sound1, volume1, face1, radio1, look1, mic1, wake1 and audio1 would be
+		Levels: []string{addonapi.LevelDevice1, addonapi.LevelSound1, addonapi.LevelVolume1, addonapi.LevelFace1, addonapi.LevelRadio1, addonapi.LevelLook1, addonapi.LevelMic1, addonapi.LevelWake1, addonapi.LevelAudio1, addonapi.LevelVideoStream1, addonapi.LevelCategory1}}) // as a listing that requires device1, sound1, volume1, face1, radio1, look1, mic1, wake1, audio1, videostream1 and category1 would be
 	if err != nil {
 		return err
 	}
@@ -178,6 +184,14 @@ func runFake(manifest, values, socket, family string, program []string, in io.Re
 		tmpDir = dir
 	}
 	fmt.Fprintf(out, "serving %s on %s\n", m.ID, path)
+	if m.Place != "" { // the page of the device in Home Assistant, when the catalog gives the same
+		fmt.Fprintf(out, "place is %s\n", m.Place)
+	}
+	for _, e := range m.Entities {
+		if e.Category != "" { // Home Assistant files it under "Configuration" or "Diagnostic"
+			fmt.Fprintf(out, "entity %s is %s\n", e.Ref(), e.Category)
+		}
+	}
 	if len(program) > 0 {
 		cmd := exec.Command(program[0], program[1:]...)
 		cmd.Env = append(os.Environ(), addonapi.EnvSocket+"="+path)
@@ -208,6 +222,7 @@ type fake struct {
 	draw     drawing
 	drawMu   sync.Mutex
 	ha       *fakeHA
+	audio    *fakeAudio
 
 	mu  sync.Mutex
 	out io.Writer
@@ -593,7 +608,7 @@ func (d *fake) voiceKeys(rest string) {
 const help = `the keyboard's commands:
   command NAME [JSON]   call a command from Home Assistant, as addon_command does, and wait for its answer
   press NAME            press a command's button, which waits for nothing
-  entity ID JSON        Home Assistant sets one of the add-on's entities (a switch, select or number)
+  entity ID JSON        Home Assistant sets one of the add-on's entities (a switch, select, number or text)
   push ID               Home Assistant presses one of the add-on's button entities
   settings JSON         the setup page saves these settings
   test [JSON]           the setup page's Test, with these values (or the ones saved)
@@ -603,6 +618,7 @@ const help = `the keyboard's commands:
   media REASON          the add-on's media ends: ended, device (the Stop button), replaced (other media), error
   radio list|play NAME|stop|pause|resume|title TEXT|artist TEXT
                         drive the fake built-in radio and send radio.state (radio.control)
+  audio hold|release    something else takes the speaker from the add-on's audio.play stream, or gives it back (audio.state)
   voice STATE           the device's voice is listening, thinking, replying or idle (listening starts a turn)
   voice audio           the reply's audio has reached the speaker (while replying; sends replying with audio: true)
   voice heard WORDS     the words heard in this turn, for an add-on granted voice.transcripts
@@ -671,7 +687,8 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 			}
 		case "entity", "push":
 			id, raw, _ := strings.Cut(rest, " ")
-			if _, ok := addonapi.FindEntity(m.Entities, id); !ok {
+			e, ok := addonapi.FindEntity(m.Entities, id)
+			if !ok {
 				d.say("the add-on declares no entity %q", id)
 				continue
 			}
@@ -680,6 +697,13 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 				if err := json.Unmarshal([]byte(raw), &ev.State); err != nil {
 					d.say("the state is JSON: %v", err)
 					continue
+				}
+				if e.Domain == addonapi.DomainText {
+					// As the daemon does: text the entity could not hold never reaches the add-on.
+					if err := e.CheckState(ev.State); err != nil {
+						d.say("%v", err)
+						continue
+					}
 				}
 			}
 			d.srv.EntityCommand(d.id, ev)
@@ -716,6 +740,8 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 			d.mediaKeys(rest)
 		case "radio":
 			d.radioKeys(rest)
+		case "audio":
+			d.audio.keys(rest)
 		case "voice":
 			d.voiceKeys(rest)
 		case "select", "unselect":

@@ -135,7 +135,10 @@ type Device interface {
 
 // Server serves every running add-on's socket.
 type Server struct {
-	libChangeMu sync.Mutex // serializes LibraryChanged
+	// browseWait, handover and seekHold, when set, shorten the browse and seek timings
+	// (browseTimes, seekHoldTime) for tests.
+	browseWait, handover, seekHold, waitLeave time.Duration
+	libChangeMu                               sync.Mutex // serializes LibraryChanged
 	// alarmsMu and alarmsLast are the alarms last sent (AlarmsChanged), so a change the device says
 	// twice (an alarm's and a timer's listeners both, say) is sent once.
 	alarmsMu   sync.Mutex
@@ -165,20 +168,25 @@ type Server struct {
 	// Audio plays an audio.play add-on's PCM, as Panel.AudioStream does; nil gives it no socket. held is
 	// called when the device holds the stream or gives it back, for audio.state.
 	Audio func(ctx context.Context, id string, r io.Reader, held func(bool))
+	// AudioDelay is how long what Audio has read takes to be heard, for audio.state.
+	AudioDelay time.Duration
 
 	mu                sync.Mutex
 	addons            map[string]*addon
-	holds             int    // keep-awake holds alive, every add-on's
-	screen            Screen // the display's side of the add-on screen; nil without one (SetScreen)
-	panel             Panel  // direct panel handoff; nil without one (SetPanel)
-	turn              Turn   // the display's side of add-on turn styles; nil without one (SetTurn)
-	skin              Skin   // the display's side of add-on skins; nil without one (SetSkin)
-	faceChosen        string // add-on id chosen on Clock style, "" for none
-	faceShown         bool   // whether the chosen face is on the screen now
-	faceReason        string // addonapi.FaceReason* for faceChosen
-	tone              Tone   // the speaker's side of add-on tone filters; nil without one (SetTone)
-	volume            Volume // the speaker's side of add-on volume; nil without one (SetVolume)
-	toneOwner         string // add-on id holding sound.tone, "" when none does
+	idLocks           map[string]*sync.Mutex // one lock per add-on id: see idLock
+	holds             int                    // keep-awake holds alive, every add-on's
+	screen            Screen                 // the display's side of the add-on screen; nil without one (SetScreen)
+	panel             Panel                  // direct panel handoff; nil without one (SetPanel)
+	videoStream       VideoStream            // hardware video stream offload; nil without one (SetVideoStream)
+	seatOps           seatDeviceOps          // device open/master ioctl hooks for seat.sock (tests override)
+	turn              Turn                   // the display's side of add-on turn styles; nil without one (SetTurn)
+	skin              Skin                   // the display's side of add-on skins; nil without one (SetSkin)
+	faceChosen        string                 // add-on id chosen on Clock style, "" for none
+	faceShown         bool                   // whether the chosen face is on the screen now
+	faceReason        string                 // addonapi.FaceReason* for faceChosen
+	tone              Tone                   // the speaker's side of add-on tone filters; nil without one (SetTone)
+	volume            Volume                 // the speaker's side of add-on volume; nil without one (SetVolume)
+	toneOwner         string                 // add-on id holding sound.tone, "" when none does
 	toneFilters       []addonapi.ToneFilter
 	panelTaking       string  // add-on id currently inside Panel.Take
 	panelReleasing    int     // count of Panel.Release calls currently in flight
@@ -251,13 +259,34 @@ type addon struct {
 
 	media mediaWatch
 
-	screen  screenState
-	panel   panelState
-	sceneMu sync.Mutex // held across reading a scene and keeping the next, so a patch cannot be lost
-	images  imageStore // under mu
-	turn    turnStore  // under mu
-	skin    skinStore  // under mu
-	face    faceState  // under mu
+	screen             screenState
+	panel              panelState
+	videoStream        *videoStreamSession // open video.stream session (at most one per add-on); under mu
+	videoStreamOpening bool                // true while video.stream.open is setting up video.sock; under mu
+	// videoSeekUntil is set when the device's controls sent a seek: the add-on's player then
+	// restarts its stream from the new place, and a stream it stops before this keeps the screen
+	// (videoHeld) for its next one instead of handing it back (videoStreamHoldForSeek). Under mu.
+	videoSeekUntil time.Time
+	videoSeekTo    time.Duration // where that seek goes; under mu
+	videoSeekPlay  uint64        // the playback the seek went to: only its stop is the restart; under mu
+	// videoHeldPlay and videoHeldStream are the playback and stream a seek hold keeps the place of
+	// (VideoStream.StopForSeek), for its hand-back and the controls meanwhile. Under mu.
+	videoHeldPlay   uint64
+	videoHeldStream string
+	// videoHeldLeaving is Back or Home sent meanwhile: no other control goes for that wait. Under mu.
+	videoHeldLeaving bool
+	videoHeld        *time.Timer
+	// videoHoldMu makes a held screen's hand-back (videoStreamReleaseHold) and a stream taking the
+	// screen (videoStreamShow's seat disable and panel suspend) one after the other: a hand-back
+	// that saw no stream coming can then never give the screen back under one that has begun.
+	videoHoldMu    sync.Mutex
+	videoHeldGen   uint64     // which hold videoHeld is, so a timer that ran out late does nothing
+	videoStreamSeq uint64     // monotonic id counter for video.stream.open; under mu
+	sceneMu        sync.Mutex // held across reading a scene and keeping the next, so a patch cannot be lost
+	images         imageStore // under mu
+	turn           turnStore  // under mu
+	skin           skinStore  // under mu
+	face           faceState  // under mu
 
 	ha  haWatch      // ha.state events waiting their turn, and calls waiting for Home Assistant; under mu
 	lib libraryState // open library handles and data socket; under mu
@@ -278,13 +307,53 @@ type pending struct {
 // could pose as it.
 var ErrRoot = errors.New("serve: an add-on that runs as root cannot use the API")
 
+// ErrNoID is a grant with no id: the id is what everything is filed under — the socket's folder, the
+// events, the entities — and a grant that names no add-on serves nothing. Open would make its
+// sockets in the API's own folder; ServePipe would register an add-on under the empty name.
+var ErrNoID = errors.New("serve: a grant with no id names no add-on")
+
+// ErrNotAllowed is a grant whose user is not an installed add-on that is switched on. The socket
+// path asks Allowed of every connection (admit); a stream is one connection that cannot be asked
+// once it is here, so ServePipe asks it at the door.
+var ErrNotAllowed = errors.New("serve: the add-on's user is not an installed add-on that is switched on")
+
+// idLock is the lock of one add-on id, made the first time it is asked for. The whole lifecycle of
+// one id — Open making its folder and binding its socket, closeAddon taking them away — is held
+// under it, so two starts of one add-on (Open and ServePipe, or two Opens) cannot interleave: no
+// start unlinks a socket another one has bound or is about to bind, and the last to finish is the
+// one whose socket answers a dial. The lock lives as long as the server's: an id is an installed
+// add-on's, a bounded set, and a lock is a word.
+func (s *Server) idLock(id string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.idLocks == nil {
+		s.idLocks = map[string]*sync.Mutex{}
+	}
+	l := s.idLocks[id]
+	if l == nil {
+		l = &sync.Mutex{}
+		s.idLocks[id] = l
+	}
+	return l
+}
+
 // Open makes the add-on's folder and socket and starts serving it, and answers the socket's path for
-// TECHO5_ADDON_API. An add-on already open is closed first, its connections with it.
+// TECHO5_ADDON_API. An add-on already open is closed first, its connections with it. The whole
+// lifecycle of one id — this folder and bind, and the cleanup that takes them away — is one start's
+// at a time under the id's lock (see idLock): two starts of one add-on queue rather than race, the
+// last to finish is the one serving, and a losing start never keeps serving a grant that has been
+// replaced, nor leaves a socket at the path that answers no dial.
 func (s *Server) Open(g Grant) (string, error) {
 	if g.UID == 0 {
 		return "", ErrRoot
 	}
-	s.Close(g.ID)
+	if g.ID == "" {
+		return "", ErrNoID
+	}
+	l := s.idLock(g.ID)
+	l.Lock()
+	defer l.Unlock()
+	s.closeIDLocked(g.ID)
 	s.wakeDropID(g.ID)
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return "", err
@@ -300,6 +369,8 @@ func (s *Server) Open(g Grant) (string, error) {
 	path := filepath.Join(dir, SocketName)
 	_ = os.Remove(path)
 	_ = os.Remove(filepath.Join(dir, AudioSocketName))
+	_ = os.Remove(filepath.Join(dir, SeatSocketName))
+	_ = os.Remove(filepath.Join(dir, addonapi.VideoStreamSocketName))
 	_ = os.Remove(filepath.Join(dir, addonapi.LibrarySocketName))
 	_ = os.Remove(filepath.Join(dir, addonapi.MicSocketName))
 	ln, err := net.Listen("unix", path)
@@ -343,27 +414,13 @@ func (s *Server) Open(g Grant) (string, error) {
 			return "", fmt.Errorf("serve: making the mic audio socket: %w", err)
 		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	a := &addon{grant: g, ln: ln, dir: dir, conns: map[*conn]bool{}, ctx: ctx, cancel: cancel,
-		events:     bucket{rate: addonapi.EventsPerSecond, burst: addonapi.EventsPerSecond},
-		states:     bucket{rate: addonapi.StatesPerSecond, burst: addonapi.StatesPerSecond},
-		timerOp:    bucket{rate: 1 / addonapi.TimerOpEvery.Seconds(), burst: addonapi.TimerOpBurst},
-		plays:      bucket{rate: 1 / addonapi.MediaPlayEvery.Seconds(), burst: addonapi.MediaPlayBurst},
-		radioPlays: bucket{rate: 1 / addonapi.RadioPlayEvery.Seconds(), burst: addonapi.RadioPlayBurst},
-		toneSets:   bucket{rate: addonapi.ToneSetsPerSecond, burst: addonapi.ToneSetBurst},
-		volumeSets: bucket{rate: addonapi.VolumeSetsPerSecond, burst: addonapi.VolumeSetBurst},
-		wakeReg:    bucket{rate: 1 / addonapi.WakeRegisterEvery.Seconds(), burst: addonapi.WakeRegisterBurst},
-		wakeRep:    bucket{rate: 1 / addonapi.WakeReportEvery.Seconds(), burst: addonapi.WakeReportBurst},
-		wakeStop:   bucket{rate: 1 / addonapi.WakeStopEvery.Seconds(), burst: addonapi.WakeStopBurst},
-		screen:     screenState{opens: bucket{rate: 1 / addonapi.ScreenOpenEvery.Seconds(), burst: addonapi.ScreenOpenBurst}},
-		ha:         haWatch{calls: bucket{rate: 1 / addonapi.HACallEvery.Seconds(), burst: addonapi.HACallBurst}},
-		lib:        libraryState{ln: libLn},
-		mic:        micState{ln: micLn},
-		sets:       map[string]*bucket{}, shown: map[string]string{}, holds: map[string]*hold{}, calls: map[uint64]*pending{}}
+	a := s.newAddon(g)
+	a.ln, a.dir = ln, dir
+	a.lib.ln, a.mic.ln = libLn, micLn
 	if g.Has(addonapi.CapAudioPlay) && s.Audio != nil {
 		aln, _, err := s.openPanelSocket(a)
 		if err != nil {
-			cancel()
+			a.cancel()
 			if micLn != nil {
 				micLn.Close()
 				_ = os.Remove(filepath.Join(dir, addonapi.MicSocketName))
@@ -386,6 +443,9 @@ func (s *Server) Open(g Grant) (string, error) {
 	if g.Has(addonapi.CapScreenFace) {
 		a.face.status = s.faceStatusForLocked(g.ID)
 	}
+	// The id's lock has been this start's since before closeIDLocked, and no other start of the
+	// id can register under it: what stood here when Open began is already ended, and nothing
+	// else can stand here now.
 	s.addons[g.ID] = a
 	s.mu.Unlock()
 	go s.accept(a)
@@ -398,27 +458,78 @@ func (s *Server) Open(g Grant) (string, error) {
 	return path, nil
 }
 
+// newAddon is one add-on's record as the server holds it: its grant and its buckets, with no socket
+// yet. Open gives it one; ServePipe serves it over a stream instead.
+func (s *Server) newAddon(g Grant) *addon {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &addon{grant: g, conns: map[*conn]bool{}, ctx: ctx, cancel: cancel,
+		events:     bucket{rate: addonapi.EventsPerSecond, burst: addonapi.EventsPerSecond},
+		states:     bucket{rate: addonapi.StatesPerSecond, burst: addonapi.StatesPerSecond},
+		timerOp:    bucket{rate: 1 / addonapi.TimerOpEvery.Seconds(), burst: addonapi.TimerOpBurst},
+		plays:      bucket{rate: 1 / addonapi.MediaPlayEvery.Seconds(), burst: addonapi.MediaPlayBurst},
+		radioPlays: bucket{rate: 1 / addonapi.RadioPlayEvery.Seconds(), burst: addonapi.RadioPlayBurst},
+		toneSets:   bucket{rate: addonapi.ToneSetsPerSecond, burst: addonapi.ToneSetBurst},
+		volumeSets: bucket{rate: addonapi.VolumeSetsPerSecond, burst: addonapi.VolumeSetBurst},
+		wakeReg:    bucket{rate: 1 / addonapi.WakeRegisterEvery.Seconds(), burst: addonapi.WakeRegisterBurst},
+		wakeRep:    bucket{rate: 1 / addonapi.WakeReportEvery.Seconds(), burst: addonapi.WakeReportBurst},
+		wakeStop:   bucket{rate: 1 / addonapi.WakeStopEvery.Seconds(), burst: addonapi.WakeStopBurst},
+		screen:     screenState{opens: bucket{rate: 1 / addonapi.ScreenOpenEvery.Seconds(), burst: addonapi.ScreenOpenBurst}},
+		ha:         haWatch{calls: bucket{rate: 1 / addonapi.HACallEvery.Seconds(), burst: addonapi.HACallBurst}},
+		sets:       map[string]*bucket{}, shown: map[string]string{}, holds: map[string]*hold{}, calls: map[uint64]*pending{}}
+}
+
+// newConn is one connection of a's, not yet started: the caller holds s.mu and starts its writer,
+// its worker and its reader.
+func (s *Server) newConn(a *addon, nc net.Conn) *conn {
+	a.nextID++
+	return &conn{s: s, a: a, nc: nc, id: a.nextID, out: make(chan []byte, outQueue),
+		work: make(chan job, addonapi.MaxOutstanding), gone: make(chan struct{}), big: make(chan struct{}, 1),
+		tokens: bucket{rate: addonapi.Rate, burst: addonapi.Burst}}
+}
+
 // Close stops serving an add-on: its socket and folder go, its connections are dropped, its keep-awake
 // holds end, its words not yet said are dropped, and its page and card go. Its timers are the device's
-// and stay.
+// and stay. It ends the id under the id's lock (see idLock), so a close never passes between another
+// start's bind and its registration.
 func (s *Server) Close(id string) {
+	l := s.idLock(id)
+	l.Lock()
+	defer l.Unlock()
+	s.closeIDLocked(id)
+}
+
+// closeIDLocked takes the id's record out of the map and ends it. The id's lock is held: Close calls
+// it under that lock, and Open calls it as its first word, so a start never binds a socket beside one
+// it is about to replace.
+func (s *Server) closeIDLocked(id string) {
 	s.mu.Lock()
 	a := s.addons[id]
 	delete(s.addons, id)
-	var conns []*conn
-	if a != nil {
-		for c := range a.conns {
-			conns = append(conns, c)
-		}
-		a.speech = nil
-	}
 	s.mu.Unlock()
+	s.closeAddon(a)
+}
+
+// closeAddon ends one add-on's record and everything it holds. The id's lock is held (see idLock):
+// the socket goes and the folder with it, and no bind of the same id is mid-flight beside this
+// cleanup. Close takes the record out of the map first; ServePipe's cleanup calls it under the same
+// check that the record is still the one that stream was serving, so a stream that outlived its
+// grant leaves the newer one alone.
+func (s *Server) closeAddon(a *addon) {
 	if a == nil {
 		return
 	}
+	s.mu.Lock()
+	var conns []*conn
+	for c := range a.conns {
+		conns = append(conns, c)
+	}
+	a.speech = nil
+	s.mu.Unlock()
 	a.cancel()
 	s.mediaClose(a)
-	a.ln.Close()
+	if a.ln != nil {
+		a.ln.Close()
+	}
 	for _, c := range conns {
 		c.close()
 	}
@@ -433,11 +544,23 @@ func (s *Server) Close(id string) {
 	s.radioClose()
 	s.wakeDrop(a, true)
 	s.micClose(a)
-	_ = os.Remove(filepath.Join(a.dir, SocketName))
-	_ = os.Remove(filepath.Join(a.dir, AudioSocketName))
-	_ = os.Remove(filepath.Join(a.dir, addonapi.LibrarySocketName))
-	_ = os.Remove(filepath.Join(a.dir, addonapi.MicSocketName))
-	_ = os.Remove(a.dir)
+	if a.dir != "" { // a stream-served add-on (ServePipe) has no folder of its own
+		s.mu.Lock()
+		// A newer socket start of the same id owns this very folder now — its sockets are in it,
+		// and taking it away would unlink a live add-on's socket. Close and ServePipe's cleanup
+		// take the record out of the map first, so the map says who, if anyone, replaced this one.
+		replaced := s.addons[a.grant.ID] != nil && s.addons[a.grant.ID].dir == a.dir
+		s.mu.Unlock()
+		if !replaced {
+			_ = os.Remove(filepath.Join(a.dir, SocketName))
+			_ = os.Remove(filepath.Join(a.dir, AudioSocketName))
+			_ = os.Remove(filepath.Join(a.dir, SeatSocketName))
+			_ = os.Remove(filepath.Join(a.dir, addonapi.VideoStreamSocketName))
+			_ = os.Remove(filepath.Join(a.dir, addonapi.LibrarySocketName))
+			_ = os.Remove(filepath.Join(a.dir, addonapi.MicSocketName))
+			_ = os.Remove(a.dir)
+		}
+	}
 }
 
 // Grant is what an open add-on was granted.
@@ -523,10 +646,7 @@ func (s *Server) admit(a *addon, nc net.Conn) string {
 	if len(a.conns) >= addonapi.MaxConns {
 		return quietly
 	}
-	a.nextID++
-	c := &conn{s: s, a: a, nc: nc, id: a.nextID, out: make(chan []byte, outQueue),
-		work: make(chan job, addonapi.MaxOutstanding), gone: make(chan struct{}), big: make(chan struct{}, 1),
-		tokens: bucket{rate: addonapi.Rate, burst: addonapi.Burst}}
+	c := s.newConn(a, nc)
 	a.conns[c] = true
 	go c.writer()
 	go c.worker()
@@ -790,7 +910,7 @@ func (c *conn) worker() {
 			c.send(resp)
 			if req.Op == addonapi.OpHello && c.a.grant.Has(addonapi.CapAudioPlay) && c.s.Audio != nil {
 				c.a.audioMu.Lock()
-				c.send(addonapi.Event{Event: addonapi.EventAudioState, Data: mustJSON(addonapi.AudioState{Held: c.a.audioHeld})})
+				c.send(addonapi.Event{Event: addonapi.EventAudioState, Data: mustJSON(c.s.audioState(c.a.audioHeld))})
 				c.a.audioMu.Unlock()
 			}
 		}

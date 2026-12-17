@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -462,6 +464,7 @@ func TestSettlingEndsTheSlotLink(t *testing.T) {
 	next := mkCronosImage(t, "6.18.b", cronos618Cmdline, true)
 	r := newCronosRig(t, old, nil)
 	calls := slotsRig(t, "618b")
+	storeRig(t, "618", next)
 	Prepare(r.p, slotWith(t, next), "618")
 	if err := Settled(r.p); err != nil {
 		t.Fatal(err)
@@ -473,7 +476,64 @@ func TestSettlingEndsTheSlotLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	if *calls != 0 {
-		t.Fatal("a restore after the trial reverted the slot; the init's fall-back does that")
+		t.Fatal("a restore after the trial reverted the slot to one that does not ship the kernel put back")
+	}
+}
+
+// storeRig is a slot store where slot name ships img (nil: no kernel in it).
+func storeRig(t *testing.T, name string, img []byte) {
+	t.Helper()
+	d := t.TempDir()
+	old := SlotStore
+	SlotStore = d
+	t.Cleanup(func() { SlotStore = old })
+	os.Rename(slotWith(t, img), filepath.Join(d, name))
+}
+
+// A kernel that settled, then is put back by hand, where both slots carry the same release and build id
+// (a change only in the DTB): the init would keep the newer slot, so the restore makes the other slot
+// active when it ships exactly the image put back, and only then.
+func TestARestoreAfterSettlingPutsBackTheSlotThatShipsTheKernel(t *testing.T) {
+	old := mkCronosImage(t, "6.18.a", cronos618Cmdline, true)
+	next := mkCronosImage(t, "6.18.b", cronos618Cmdline, true)
+	other := mkCronosImage(t, "6.18.c", cronos618Cmdline, true)
+	for _, c := range []struct {
+		name    string
+		booted  string
+		slot    string
+		ships   []byte
+		reverts int
+	}{
+		{"other slot ships the restored image", "618b", "618", old, 1},
+		{"from 618 to 618b", "618", "618b", old, 1},
+		{"other slot ships another image", "618b", "618", other, 0},
+		{"other slot ships the newer image", "618b", "618", next, 0},
+		{"other slot has no kernel", "618b", "618", nil, 0},
+		{"not on the 6.18 pair", "a", "618", old, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newCronosRig(t, old, nil)
+			calls := slotsRig(t, c.booted)
+			storeRig(t, c.slot, c.ships)
+			if ok, err := Prepare(r.p, slotWith(t, next), c.slot); err != nil || !ok {
+				t.Fatalf("%v, %v", ok, err)
+			}
+			if err := Settled(r.p); err != nil {
+				t.Fatal(err)
+			}
+			if err := Restore(r.p); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.HasPrefix(r.boot(), old) {
+				t.Fatal("the old kernel is not back")
+			}
+			if *calls != c.reverts {
+				t.Fatalf("slot reverted %d times, want %d", *calls, c.reverts)
+			}
+			if StateKind(r.p) != "" {
+				t.Fatalf("state %q after the restore", StateKind(r.p))
+			}
+		})
 	}
 }
 
@@ -551,5 +611,200 @@ func TestRestoreTo49RefusesWithoutAPinnedImage(t *testing.T) {
 	r3 := newCronosRig(t, mkCronosImage(t, "amazon", "console=ttyMT0 androidboot.selinux=permissive", true), old49)
 	if err := RestoreTo49(r3.p); err == nil {
 		t.Fatal("wrote over a foreign image")
+	}
+}
+
+// A write of ours that stopped part way (the "writing" mark left) does not block the way back: the
+// kept image goes over what it left, by restore and by RestoreTo49; anything unchecked still does not,
+// and without the mark the half-written partition is refused as before.
+func TestCronosWayBackOverAHalfWrite(t *testing.T) {
+	old49 := mkCronosImage(t, "4.9", cronos49Cmdline, false)
+	pin(t, old49)
+	running := mkCronosImage(t, "6.18", cronos618Cmdline, true)
+	next := mkCronosImage(t, "6.18next", cronos618Cmdline, true)
+	halfWrite := func(r *rig) {
+		t.Helper()
+		f, err := os.OpenFile(r.p.Boot, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The new header and part of its kernel: its id no longer matches what follows.
+		if _, err := f.WriteAt(next[:page+100], 0); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		if cronosMayOverwrite(r.boot()) == nil {
+			t.Fatal("the half write still passes the guard: the test proves nothing")
+		}
+	}
+
+	// The mark is there while writing and gone once the image reads back.
+	r := newCronosRig(t, running, nil)
+	if err := r.p.writeBoot(next); err != nil || !r.holds(next) {
+		t.Fatalf("writeBoot = %v", err)
+	}
+	if r.p.exists("writing") {
+		t.Fatal("the writing mark stayed after a whole write")
+	}
+
+	// Without the mark: refused, untouched.
+	r = newCronosRig(t, running, running)
+	halfWrite(r)
+	before := r.boot()
+	if err := r.p.restore(); err == nil {
+		t.Fatal("a partition no write of ours left half done was written over")
+	}
+	if !bytes.Equal(before, r.boot()) {
+		t.Fatal("the partition was touched")
+	}
+
+	// With the mark: restore puts the kept 6.18 image back.
+	r = newCronosRig(t, running, running)
+	halfWrite(r)
+	writeFile(r.p.file("writing"), []byte(sha(next)+"\n"))
+	if err := r.p.restore(); err != nil || !r.holds(running) {
+		t.Fatalf("restore over the half write = %v", err)
+	}
+	if r.p.exists("writing") {
+		t.Fatal("the writing mark stayed after the restore")
+	}
+
+	// With the mark: RestoreTo49 puts the pinned 4.9 image back.
+	r = newCronosRig(t, running, old49)
+	halfWrite(r)
+	writeFile(r.p.file("writing"), []byte(sha(next)+"\n"))
+	if err := RestoreTo49(r.p); err != nil || !r.holds(old49) {
+		t.Fatalf("RestoreTo49 over the half write = %v", err)
+	}
+
+	// With the mark: still never an unchecked image.
+	r = newCronosRig(t, running, nil)
+	halfWrite(r)
+	writeFile(r.p.file("writing"), []byte(sha(next)+"\n"))
+	before = r.boot()
+	if err := r.p.writeBoot(mkCronosImage(t, "x", "console=ttyS0 root=/dev/ram", true)); err == nil {
+		t.Fatal("a foreign image was written over the half write")
+	}
+	if !bytes.Equal(before, r.boot()) {
+		t.Fatal("the partition was touched")
+	}
+}
+
+// The writing mark is only for a write that reached the partition: a write refused before it (too big)
+// leaves none, and Clear drops one only over a known image.
+func TestCronosWritingMarkBounds(t *testing.T) {
+	running := mkCronosImage(t, "6.18", cronos618Cmdline, true)
+	r := newCronosRig(t, running, nil)
+	huge := mkCronosImage(t, "6.18huge", cronos618Cmdline+" "+strings.Repeat("x", 10), true)
+	huge = append(huge, make([]byte, len(r.boot()))...) // longer than the partition
+	if err := r.p.writeBoot(huge); err == nil {
+		t.Fatal("an image longer than the partition was written")
+	}
+	if r.p.exists("writing") {
+		t.Fatal("a write refused before the partition changed left the writing mark")
+	}
+	// Over a known image (the rescue wrote one), Clear drops the mark.
+	writeFile(r.p.file("writing"), []byte("x\n"))
+	if err := Clear(r.p); err != nil {
+		t.Fatal(err)
+	}
+	if r.p.exists("writing") {
+		t.Fatal("Clear left the writing mark over a known image")
+	}
+	// Over a partition still half written, it stays: the way back needs it.
+	f, err := os.OpenFile(r.p.Boot, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := mkCronosImage(t, "6.18next", cronos618Cmdline, true)
+	f.WriteAt(next[:page+100], 0)
+	f.Close()
+	writeFile(r.p.file("writing"), []byte("x\n"))
+	if err := Clear(r.p); err != nil {
+		t.Fatal(err)
+	}
+	if !r.p.exists("writing") {
+		t.Fatal("Clear dropped the writing mark over a half-written partition")
+	}
+	if err := r.p.writeBoot(running); err != nil || !r.holds(running) {
+		t.Fatalf("the way back after Clear = %v", err)
+	}
+}
+
+// A writing mark that cannot be removed after a whole write is said loudly, and the write still counts
+// as done: callers that took it for a failed write would put the previous kernel back over a good one.
+func TestCronosWritingMarkThatStaysIsSaid(t *testing.T) {
+	running := mkCronosImage(t, "6.18", cronos618Cmdline, true)
+	next := mkCronosImage(t, "6.18next", cronos618Cmdline, true)
+	r := newCronosRig(t, running, nil)
+	// A non-empty directory in the mark's place: it exists, and os.Remove fails on it.
+	if err := os.MkdirAll(filepath.Join(r.p.file("writing"), "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var said []string
+	old := Log
+	Log = func(format string, a ...any) { said = append(said, fmt.Sprintf(format, a...)) }
+	defer func() { Log = old }()
+	if err := r.p.writeBoot(next); err != nil || !r.holds(next) {
+		t.Fatalf("writeBoot with a mark that cannot be removed = %v", err)
+	}
+	if !strings.Contains(strings.Join(said, "\n"), "THE WRITING MARK COULD NOT BE REMOVED") {
+		t.Fatalf("the mark left behind was not said: %q", said)
+	}
+}
+
+// ShippedNow says which shipped image the state has in the partition, good or on trial; nothing else.
+func TestShippedNow(t *testing.T) {
+	sum := strings.Repeat("ab", 32)
+	other := strings.Repeat("cd", 32)
+	for _, c := range []struct{ state, want string }{
+		{"good " + other + " 100 " + sum + "\n", sum},
+		{"trial 2 " + other + " 100 " + sum + "\n", sum},
+		{"failed " + sum + "\n", ""},
+		{"", ""},
+		{"nonsense\n", ""},
+	} {
+		dir := t.TempDir()
+		if c.state != "" {
+			os.WriteFile(filepath.Join(dir, "state"), []byte(c.state), 0o644)
+		}
+		if got := ShippedNow(Paths{Board: Cronos, Dir: dir}); got != c.want {
+			t.Errorf("state %q: %q, want %q", c.state, got, c.want)
+		}
+	}
+}
+
+// A restore by hand whose slot switch fails (slotctl refuses a slot that is not good) puts the kernel
+// back and clears the trial, then returns the error naming the slot, so the CLI does not reboot into the
+// newer slot with the older kernel image. Both ways: settled (by the shipped sum) and on trial (prev-slot).
+func TestARestoreWhoseSlotSwitchFailsStopsBeforeTheReboot(t *testing.T) {
+	old := mkCronosImage(t, "6.18.a", cronos618Cmdline, true)
+	next := mkCronosImage(t, "6.18.b", cronos618Cmdline, true)
+	for _, settled := range []bool{true, false} {
+		r := newCronosRig(t, old, nil)
+		calls := slotsRig(t, "618b")
+		RevertSlot = func() error { *calls++; return errors.New("slotctl: slot 618 is bad") }
+		storeRig(t, "618", old)
+		if ok, err := Prepare(r.p, slotWith(t, next), "618"); err != nil || !ok {
+			t.Fatalf("%v, %v", ok, err)
+		}
+		if settled {
+			if err := Settled(r.p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := Restore(r.p)
+		if err == nil || !strings.Contains(err.Error(), "slotctl switch 618") {
+			t.Fatalf("settled %v: Restore = %v; want the slot error", settled, err)
+		}
+		if *calls != 1 {
+			t.Fatalf("settled %v: %d slot switches", settled, *calls)
+		}
+		if !bytes.HasPrefix(r.boot(), old) {
+			t.Fatalf("settled %v: the old kernel is not back", settled)
+		}
+		if StateKind(r.p) != "" || !r.p.bad()[sha(next)] {
+			t.Fatalf("settled %v: state %q, newer kernel bad %v", settled, StateKind(r.p), r.p.bad()[sha(next)])
+		}
 	}
 }

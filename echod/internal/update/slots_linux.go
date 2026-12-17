@@ -66,6 +66,19 @@ func roomHint(err error) error {
 // rootfsDir is where tarballs land: the data partition survives slot changes.
 var rootfsDir = "/data/techo5-linux"
 
+// tarballDir is where the rootfs tarball is downloaded. On the Echo Dot 4th and 5th gen it is a folder
+// inside the store itself, never rootfsDir: the store is a separate (bind) mount of the same userdata, a
+// rename between the two mounts fails with EXDEV, and slotctl inplace would have to copy the whole
+// tarball a second time, which the room check never counts. Inside the store, staging is a rename.
+func tarballDir() string {
+	if inPlaceBoard {
+		if root := storeRoot(); root != storeDir {
+			return filepath.Join(root, "incoming")
+		}
+	}
+	return rootfsDir
+}
+
 // slotSystem reports whether this daemon runs from a rootfs slot.
 func slotSystem() bool {
 	_, err := os.Stat(slotFile)
@@ -105,17 +118,48 @@ func installRootfs(ctx context.Context, m Manifest, progress func(float32), phas
 	if kernel.OnTrial(kernel.Default) {
 		return fmt.Errorf("update: a new kernel is on trial; %s waits until it is over", m.Version)
 	}
-	if err := os.MkdirAll(rootfsDir, 0o755); err != nil {
+	dir := tarballDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	to := filepath.Join(rootfsDir, "techo5-rootfs-"+m.Version+".tar.gz")
+	to := filepath.Join(dir, "techo5-rootfs-"+m.Version+".tar.gz")
+	if dir != rootfsDir {
+		// An earlier build downloaded here; its leftovers only take the room the store needs.
+		if old, _ := filepath.Glob(filepath.Join(rootfsDir, "techo5-rootfs-*")); len(old) > 0 {
+			for _, f := range old {
+				os.Remove(f)
+			}
+		}
+	}
 	sweepRootfs(to, b)
+	if inPlaceBoard {
+		sweepStaleInPlace()
+	}
 	// Before the fetch, not after it: a tarball this size arriving on a full data partition is how the
-	// device ends up with no room for its own state either.
-	if err := room(rootfsDir, b.Size-partial(to, b)); err != nil {
-		return roomHint(err)
+	// device ends up with no room for its own state either. On a one-store board (cannoli, brownie), a
+	// store holding two full slots may only lack room because the other slot has not been emptied yet:
+	// empty that spare slot first when doing so makes enough room for the download.
+	needBytes := b.Size - partial(to, b)
+	if err := room(dir, needBytes); err != nil {
+		if !inPlaceBoard || !makeRoomFromOtherSlot(ctx, dir, needBytes) {
+			return roomHint(err)
+		}
+		// Measured again, and with the margin: what UBIFS gives back can be less than the slot's size,
+		// and a store whose free space cannot be read is not assumed to have room.
+		if free := freeAt(dir); free < needBytes+slotMargin {
+			return roomHint(fmt.Errorf("update: %d bytes free on %s after emptying the other slot, need %d", free, dir, needBytes+slotMargin))
+		}
 	}
 	if err := download(ctx, b, to, progress); err != nil {
+		return err
+	}
+	// A store with room for one slot only (the Echo Dot 4th or 5th gen with Fire OS kept) cannot take a
+	// second: found out here, before slotctl unpacks anything, and the running slot is replaced at the reboot.
+	if plan, unpacked, _ := installPlan(to); plan == planInPlace {
+		err := installInPlace(ctx, to, unpacked, phase)
+		if err != nil {
+			os.Remove(to)
+		}
 		return err
 	}
 	slog.Info("update: installing the rootfs into the other slot", "version", m.Version, "file", to)
@@ -134,7 +178,7 @@ func installRootfs(ctx context.Context, m Manifest, progress func(float32), phas
 			// usual reason is a store that never grew past the size it was installed at (#192).
 			return fmt.Errorf("update: the store has no room for the new slot (%w). If it never grew after "+
 				"the install (STORE=/store slotctl status, /data/techo5-linux/grow.log), grow it as your device's "+
-				"install guide says (the Show 8 2nd gen's from TWRP: docs/install-athena.md, \"The store did not grow\")", err)
+				"install guide says (%s)", err, noRoomGuide())
 		}
 		return fmt.Errorf("update: slotctl install: %w: %s", err, out)
 	}
@@ -178,6 +222,22 @@ var runningBuild = func() string {
 	return string(bytes.TrimSpace(b))
 }
 
+// runningShipped is the sha256 of the shipped kernel image the kernel state says is in the boot
+// partition ("" when it does not say; a stand-in in tests).
+var runningShipped = func() string { return kernel.ShippedNow(kernel.CronosDefault) }
+
+// imageFits is whether slot name carries the kernel image in the partition now. Unknown on either side
+// (a slot from before it carried one, no kernel state) fits, as before.
+func imageFits(name string) bool {
+	cur := runningShipped()
+	b, err := os.ReadFile(filepath.Join(storeDir, "slots", name, strings.TrimPrefix(kernel.CronosDefault.ShippedSum, "/")))
+	if cur == "" || err != nil {
+		return true
+	}
+	f := strings.Fields(string(b))
+	return len(f) == 0 || strings.EqualFold(f[0], cur)
+}
+
 // isCronosMainline is whether this is the 2nd gen Show 5 on its 6.18 kernel (a stand-in in tests).
 var isCronosMainline = layout.CronosMainline
 
@@ -218,6 +278,15 @@ func pairInstallOK(booted, key string) error {
 		return fmt.Errorf("update: slot %s is active next boot, not the running %s; a switch is pending", bytes.TrimSpace(b), booted)
 	}
 	return nil
+}
+
+// noRoomGuide names the guide of this device for the store's room: the Echo Dot 4th or 5th gen's on an
+// in-place board, else the Show 8 2nd gen's.
+func noRoomGuide() string {
+	if inPlaceBoard {
+		return inPlaceGuide().volumes()
+	}
+	return "the Show 8 2nd gen's from TWRP: docs/install-athena.md, \"The store did not grow\""
 }
 
 // rebootIntoSlot restarts the device into the slot that was just installed. It is called with the
@@ -269,8 +338,11 @@ func RollBack(rolled func()) error {
 	}
 	// On the 6.18 pair the other slot boots only on the kernel its modules are for. When the last update
 	// changed the kernel too, a slot rollback would leave a slot the kernel cannot start: the kernel goes
-	// back first (techo5 tools kernel restore), and the init then boots the slot that fits it.
-	if pairSlot(booted) && (other.Kernel != runningKernel() || !buildFits(other.Build, runningBuild())) {
+	// back first (techo5 tools kernel restore), which also makes the slot that fits it active.
+	// The build id leaves out the device trees (they change only the DTB), so a kernel image that differs
+	// only there has the same release and build: the slot's own image is compared with the one in the
+	// partition too, or a rollback would keep the newer DTB.
+	if pairSlot(booted) && (other.Kernel != runningKernel() || !buildFits(other.Build, runningBuild()) || !imageFits(other.Name)) {
 		return fmt.Errorf("update: slot %s is for kernel %q build %q and this one runs %q build %q; put the previous kernel back first "+
 			"(techo5 tools kernel restore), which boots slot %s with it", other.Name, other.Kernel, other.Build,
 			runningKernel(), runningBuild(), other.Name)

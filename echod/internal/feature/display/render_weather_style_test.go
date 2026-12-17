@@ -20,7 +20,7 @@ import (
 // without it, and in German: the time, the date and the weather stay inside the screen and the weather
 // opens the forecast. With SHOW_PREVIEW set, each is written there to look at.
 func TestWeatherStyleDraws(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	previewFont(t)
 	t.Cleanup(func() {
 		_ = config.Set().Screen().ClockStyle("")
@@ -46,6 +46,7 @@ func TestWeatherStyleDraws(t *testing.T) {
 		{"-noweather", "", home.Weather{}, facts, []int{100, 125}, at},
 		{"-noforecast", "", sky, styleFacts{}, []int{100, 125}, at},
 		{"-notemp", "", home.Weather{Condition: "rainy"}, facts, []int{100}, at},
+		{"-nocond", "", home.Weather{Temp: "72°", Humidity: "64%"}, facts, []int{100, 125}, at},
 		{"-de", "de", sky, facts, []int{100, 125}, at},
 		{"-it", "it", sky, facts, []int{100, 125}, at},
 		{"-night", "", home.Weather{Condition: "clear-night", Temp: "45°", Humidity: "80%"}, facts, []int{125}, at.Add(6*time.Hour + 48*time.Minute)},
@@ -139,7 +140,7 @@ func TestWeatherRange24AndDigitSize(t *testing.T) {
 }
 
 // In a zone half an hour off UTC (India), the hour's entry that started at :00 local still counts at
-// :45: the window starts at the entry covering now, not at a UTC-rounded hour (a Gemini review finding).
+// :45: the window starts at the entry covering now, not at a UTC-rounded hour.
 func TestWeatherRange24InAHalfHourZone(t *testing.T) {
 	ist := time.FixedZone("IST", 5*3600+1800)
 	at := time.Date(2026, 12, 2, 14, 45, 0, 0, ist)

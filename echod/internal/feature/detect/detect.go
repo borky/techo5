@@ -135,6 +135,7 @@ type Detect struct {
 	addonRefractory  [wakeword.Slots]time.Time
 	addonLastEnd     map[string]uint64
 	addonLastWake    map[string]addonWake
+	vendorLastWake   map[string]time.Time
 	addonSettleUntil time.Time
 	// ownStopAt and addonStopAt are when TECHO5's stop word and an add-on's "<word>, stop" last
 	// interrupted, so one "stop" heard by both interrupts once (stopOverlap).
@@ -278,6 +279,11 @@ func newDetect() *Detect {
 	e.OnDetect = func(slot int) {
 		c := config.Get()
 		st := phone.Get().State()
+		heardAt := time.Now()
+		if st.Phase != phone.Idle && slot != StopSlot && slot != HangupSlot && !isCommandSlot(slot) {
+			// Tell the far end of an intercom call this room heard a wake word of its own (#948).
+			phone.NoteOwnWake()
+		}
 		var (
 			talking  bool
 			refLoud  bool
@@ -302,6 +308,30 @@ func newDetect() *Detect {
 			turnOpen: voice.Get().Busy(),
 			waiting:  st.Waiting,
 			takes:    takes.Get().Holding(),
+		}
+		openTurn := func(slot int, h heard, accepted []any) {
+			if accepted == nil && h.phase != phone.Idle {
+				attrs := []any{"slot", slot + 1, "far_end_talking", talking, "far_end_ref_loud", refLoud, "far_end_audible", audible, "erle_db", mic.Get().ERLE(), "near_over_echo", near}
+				attrs = append(attrs, nearInfo.LogAttrs()...)
+				if (talking || refLoud) && audible && near {
+					slog.Info("wake word during a call heard over the far end", attrs...)
+				} else {
+					slog.Info("wake word during a call", attrs...)
+				}
+			}
+			// Heard here while Home Assistant's engine is listening too (config.OnHA), it still wakes:
+			// the run there is closed and the turn opens here. The same word heard by both opens one
+			// turn, since a wake word while listening is ignored.
+			//
+			// The other devices that heard it may be asked first which of them heard it best
+			// (feature/nearest); with that off, or nobody to ask, the turn opens at once as it always
+			// has.
+			// Before the turn opens, so that whatever the turn sets off already reads where it came from
+			// and carries the score and cutoff the word crossed at.
+			d.direction.set()
+			prob, cutoff := d.engine.Detection(slot)
+			voice.Get().WakeCrossed(slot, prob, cutoff, time.Now())
+			d.wakeHeard(slot)
 		}
 		switch routeFor(slot, h) {
 		case routeHangUp:
@@ -329,35 +359,25 @@ func newDetect() *Detect {
 			if d.ownStop() {
 				voice.Get().Interrupt()
 			} else {
-				slog.Info("stop word heard just after an add-on's stop, already interrupted")
+				slog.Info("stop word heard just after a wake word's stop, already interrupted")
 			}
 		case routeFarEnd:
 			attrs := []any{"slot", slot + 1, "far_end_talking", talking, "far_end_ref_loud", refLoud, "far_end_audible", audible, "erle_db", mic.Get().ERLE(), "near_over_echo", near}
 			attrs = append(attrs, nearInfo.LogAttrs()...)
+			// On an intercom call whose far end reports its own wake words, one it did not report first is
+			// this room's, whatever the echo canceller could prove (phone/farwake.go).
+			word := ""
+			if m, ok := d.engine.Loaded(slot); ok {
+				word = callWord(m.ID)
+			}
+			if proven, ok := phone.OwnWake(heardAt, word); ok && proven {
+				slog.Info("wake word during a call heard here first, the far end did not hear it", attrs...)
+				openTurn(slot, h, attrs)
+				break
+			}
 			slog.Info("wake word during a call ignored, the far end was talking", attrs...)
 		case routeTurn:
-			if h.phase != phone.Idle {
-				attrs := []any{"slot", slot + 1, "far_end_talking", talking, "far_end_ref_loud", refLoud, "far_end_audible", audible, "erle_db", mic.Get().ERLE(), "near_over_echo", near}
-				attrs = append(attrs, nearInfo.LogAttrs()...)
-				if (talking || refLoud) && audible && near {
-					slog.Info("wake word during a call heard over the far end", attrs...)
-				} else {
-					slog.Info("wake word during a call", attrs...)
-				}
-			}
-			// Heard here while Home Assistant's engine is listening too (config.OnHA), it still wakes:
-			// the run there is closed and the turn opens here. The same word heard by both opens one
-			// turn, since a wake word while listening is ignored.
-			//
-			// The other devices that heard it may be asked first which of them heard it best
-			// (feature/nearest); with that off, or nobody to ask, the turn opens at once as it always
-			// has.
-			// Before the turn opens, so that whatever the turn sets off already reads where it came from
-			// and carries the score and cutoff the word crossed at.
-			d.direction.set()
-			prob, cutoff := d.engine.Detection(slot)
-			voice.Get().WakeCrossed(slot, prob, cutoff, time.Now())
-			d.wakeHeard(slot)
+			openTurn(slot, h, nil)
 		default:
 			slog.Debug("wake word ignored during a call or a talk through a camera", "slot", slot+1)
 		}
@@ -391,6 +411,7 @@ func newDetect() *Detect {
 
 	d = &Detect{engine: e, busy: newWakeBusy(led.Get().Busy(), e.Ready), base: base}
 	d.ducker = newDucker()
+	followCallWords(e)
 	d.ducker.watch(e)
 	d.stop = newStopEntity(d)
 	d.stopWord = newStopWord(d)
@@ -473,6 +494,20 @@ func newDetect() *Detect {
 	})
 	e.OnReady = d.busy.scored
 	e.OnDropped = d.dropped
+	e.OnVendorStop = func(id string) {
+		if slot, reason := d.reportVendorStop(id); slot == 0 {
+			slog.Debug("vendor stop ignored", "id", id, "reason", reason)
+		}
+	}
+
+	// Re-adopt and restart Amazon's wake-word engine when the device's configured language or
+	// region changes and resolves to a different keyword model set.
+	updateVendorLocale := func(string) {
+		d.engine.SetVendorLocale(vendorLocale())
+	}
+	config.OnScreenLanguage(updateVendorLocale)
+	config.OnBrainLanguage(updateVendorLocale)
+	config.OnPlaceCountry(updateVendorLocale)
 
 	// The engine loads on every start, including a restart. Home Assistant only pushes a selection when
 	// the user changes one, so an engine that came back empty would leave the device deaf while it went
@@ -501,6 +536,7 @@ func newDetect() *Detect {
 
 	voice.Get().OnWakeWord(d.load, d.selected)
 	wakeword.Refresh = d.refresh
+	wake.Lib().SetSwap(d.swap)
 	wakeword.Restore = d.restore
 	wakeword.ReadScores = d.Scores
 
@@ -660,18 +696,144 @@ func (d *Detect) refreshLocked() ([]string, bool) {
 	if len(fresh) == 0 {
 		return nil, false
 	}
-	for slot, id := range d.asked {
-		if slices.Contains(fresh, id) {
-			d.engine.Clear(slot)
-		}
-	}
-	accepted := d.loadLocked(d.asked)
+	accepted := d.reloadLocked(fresh)
 	for _, id := range fresh {
 		if !slices.Contains(accepted, id) {
 			slog.Error("a replaced wake word would not load; its slot is off until a word is chosen", "id", id)
 		}
 	}
 	return accepted, true
+}
+
+// reloadLocked has the slots running these ids load them again from disk, where a new model is now
+// under the same id, and reports what runs after it. The engine keeps a slot that already runs an id
+// as it is, so those slots are cleared first; the rest of the selection is loaded as it was. Held with
+// loading.
+func (d *Detect) reloadLocked(ids []string) []string {
+	for slot, id := range d.asked {
+		if slices.Contains(ids, id) {
+			d.engine.Clear(slot)
+		}
+	}
+	return d.loadLocked(d.asked)
+}
+
+// swap replaces a model sent from the setup page or the remote API under an id a slot may be running
+// (wake.Library.AddOwn, through SetSwap). Home Assistant has not changed its selection, so it is not
+// told; the library and the turn are, if what runs moved (a slot left off).
+func (d *Detect) swap(replace func() (string, func() error)) error {
+	d.loading.Lock()
+	defer d.loading.Unlock()
+
+	running, changed, err := d.swapLocked(replace)
+	if changed {
+		d.library().Loaded(running)
+		if turn := voice.Get(); !slices.Equal(running, turn.ActiveWakeWords()) {
+			turn.SetActiveWakeWords(running)
+		}
+	}
+	return err
+}
+
+// swapLocked is swap under the lock: replace writes the new files with no load running at the same
+// time, and the slots that are running the id now load the new model. Only those: a slot the engine
+// refused, or left empty, stays as it is, and nothing else of the selection is resolved or downloaded
+// again, so a replacement neither starts a word the device was not listening for nor waits on Home
+// Assistant. A new model the engine will not take is undone and the old one loaded again, so the
+// device goes on listening for the word it had; if the old one will not load either, or cannot be put
+// back, the slot is off and the error says so. It reports what runs after it, whether any slot moved
+// off, and the error (wake.ErrKeptOld, wake.ErrNeitherLoads or wake.UndoFailed) when the new model
+// was not taken.
+func (d *Detect) swapLocked(replace func() (string, func() error)) ([]string, bool, error) {
+	id, undo := replace()
+	if id == "" {
+		return nil, false, nil
+	}
+	slots := d.liveSlots(id)
+	if len(slots) == 0 {
+		// Nothing runs it: the next selection loads the new files as it finds them.
+		return nil, false, nil
+	}
+	err := d.useAgain(id, slots)
+	if err == nil {
+		slog.Info("a wake word sent from the setup page is listening in place of the one it replaced", "id", id, "slots", len(slots))
+		return nil, false, nil
+	}
+	slog.Error("a wake word sent from the setup page would not load; putting back the one it replaced", "id", id, "err", err)
+	if undo == nil {
+		d.clear(slots)
+		return d.running(), true, wake.ErrNeitherLoads
+	}
+	if uerr := undo(); uerr != nil {
+		// What is on disk is not the model the device had, and may not be whole: nothing runs it.
+		d.clear(slots)
+		slog.Error("putting back a wake word failed; its slot is off until a word is chosen", "id", id, "err", uerr)
+		return d.running(), true, wake.UndoFailed(uerr)
+	}
+	if err := d.useAgain(id, slots); err != nil {
+		d.clear(slots)
+		slog.Error("the wake word put back would not load either; its slot is off until a word is chosen", "id", id, "err", err)
+		return d.running(), true, wake.ErrNeitherLoads
+	}
+	return nil, false, wake.ErrKeptOld
+}
+
+// liveSlots is the wake word slots whose engine runs the id now. Held with loading, so no load moves
+// them meanwhile.
+func (d *Detect) liveSlots(id string) []int {
+	var slots []int
+	for slot := range wakeword.Slots {
+		if m, ok := d.engine.Loaded(slot); ok && m.ID == id {
+			slots = append(slots, slot)
+		}
+	}
+	return slots
+}
+
+// running is the ids the wake word slots run, in slot order, as loadFrom reports what it accepted: the
+// engine's and the add-ons'.
+func (d *Detect) running() []string {
+	d.addonMu.Lock()
+	addons := d.addonSlots
+	d.addonMu.Unlock()
+	var ids []string
+	for slot := range wakeword.Slots {
+		if m, ok := d.engine.Loaded(slot); ok {
+			ids = append(ids, m.ID)
+		} else if a := addons[slot]; a != nil {
+			ids = append(ids, a.ID)
+		}
+	}
+	return ids
+}
+
+// useAgain loads the id afresh into these slots from what is on disk now. They are all cleared first:
+// the engine keeps a slot that already runs the id, and a backend lets go of its copy of a model only
+// once no slot runs it. A slot that will not load it is left off, and the first error is reported.
+func (d *Detect) useAgain(id string, slots []int) error {
+	d.clear(slots)
+	m, ok := wake.Find(d.library().Ours(), id)
+	if !ok {
+		return fmt.Errorf("%s is not on the device", id)
+	}
+	var first error
+	for _, slot := range slots {
+		if err := d.engine.Use(slot, m); err != nil {
+			slog.Error("loading a replaced wake word failed", "slot", slot+1, "id", id, "err", err)
+			d.engine.Clear(slot)
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	return first
+}
+
+// clear switches these slots off.
+func (d *Detect) clear(slots []int) {
+	for _, slot := range slots {
+		d.engine.Clear(slot)
+	}
 }
 
 func (d *Detect) library() *wake.Library {

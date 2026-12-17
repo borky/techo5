@@ -211,6 +211,9 @@ const (
 // audio.sock meanwhile is thrown away.
 type AudioState struct {
 	Held bool `json:"held"`
+	// DelayMs is how long what the device has taken off audio.sock takes to be heard, the socket's own
+	// contents not counted; 0 where the device does not say.
+	DelayMs int `json:"delay_ms,omitempty"`
 }
 
 // MediaState is what media an add-on started is doing: a media.state event's data, and media.status's
@@ -284,7 +287,7 @@ type SettingsTest struct {
 }
 
 // EntityCommand is Home Assistant setting one of the add-on's entities: a switch turned, an option
-// picked, a number set (State), or a button pressed (Press).
+// picked, a number set, a text written (State), or a button pressed (Press).
 type EntityCommand struct {
 	ID    string `json:"id"`
 	State any    `json:"state,omitempty"`
@@ -447,6 +450,7 @@ type PanelLease struct {
 	AudioSocket string       `json:"audio_socket,omitempty"`
 	AudioRate   int          `json:"audio_rate,omitempty"`
 	AudioCh     int          `json:"audio_channels,omitempty"`
+	SeatSocket  string       `json:"seat_socket,omitempty"`
 	Inputs      []PanelInput `json:"inputs,omitempty"`
 }
 

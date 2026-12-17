@@ -8,9 +8,10 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` includes upstream through `b6a45732` (seven commits after v1.6.76). Stock volume curve,
-Residual echo suppressor and YouTube cast remain based on `243fb822`. Resources comes from upstream.
-The video stop and Resources reconnect fixes are picked from branches on v1.6.76.
+`develop` includes upstream through `8c58c1a1` (after v1.6.79). Stock volume curve,
+Residual echo suppressor and YouTube cast remain based on `243fb822` (with YouTube cast
+also updated on `develop`). Resources, the video stop fix and the Resources reconnect fix
+all come from upstream now.
 
 - **`main`**: a mirror of upstream's `main`, nothing else. Never commit to it. Bring it up to date with
   `git fetch upstream && git merge --ff-only upstream/main && git push origin main`.
@@ -29,14 +30,6 @@ Once upstream merges a pull request, `main` is fast-forwarded, the branch is del
 moves from "Waiting to go upstream" to "Merged upstream".
 
 ## Waiting to go upstream
-
-- **Stop only the video asked for** (`fix/video-stop-id`, not yet proposed). On the Show and Spot,
-  a controller's stop checks the id and takes that video out of the player under the same lock.
-  Stopping a pending DLNA request leaves a different video playing, and vice versa.
-
-- **Resources reconnects** (`fix/resources-refresh`, not yet proposed). The Status card keeps its
-  readings through a connection loss and tries again up to 30 seconds apart. It stops refreshing
-  and says why if the setup page closes or the browser is no longer let in.
 
 - **Stock volume curve** (`feat/stock-volume-curve`, not yet proposed). A switch, off by default, in
   Home Assistant and on the setup page, on the Echo Show 5 1st gen with its speaker tuning: each volume
@@ -116,6 +109,14 @@ files it touches, so it can be carried across upstream updates.
   curve, above: the Show's AFE.cfg bypasses AVL, so that stage was never the difference.)
 
 ## Merged upstream
+
+- **Resources reconnects** (`fix/resources-refresh`, upstream #1004, in v1.6.77). The Status card
+  keeps its readings through a connection loss and tries again up to 30 seconds apart. The branch
+  can be deleted.
+
+- **Stop only the video asked for** (`fix/video-stop-id`, upstream #1003, in v1.6.77). On the Show
+  and Spot, a controller's stop checks the id and takes that video out of the player under one lock.
+  Upstream later extended `Stop` and `StopID` for `video.stream`. The branch can be deleted.
 
 - **Resources on the setup page** (`feat/setup-resources`, upstream #950, in v1.6.74). The Status tab
   shows processor use, temperatures, memory, storage, flash wear and the busiest processes. Upstream

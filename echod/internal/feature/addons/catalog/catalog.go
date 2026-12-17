@@ -67,10 +67,12 @@ const (
 // docs/addon-wake-plan.md), on every device, "boards2", naming a board added to Boards
 // after the first list (newerBoards: the ThinkSmart View, the Dot 4 and the Dot 5), which an older
 // device would refuse the whole catalog for, and "audio1", an add-on's own audio (audio.play), on
-// every device. A version that
+// every device, and "category1", an entity's category (Entity.Category), which an older device would
+// refuse the manifest for, "text1", a text entity, a domain an older device does not know, and
+// "place1", the page of the device the entities are on (Version.Place). A version that
 // requires anything else is for a newer TECHO5, and is skipped. Each feature here is a field a version may use only when it requires the
 // feature: a device before stage 2 does not know the screen capability, and would refuse the catalog.
-var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelTmp1, addonapi.LevelTurn1, addonapi.LevelTurn2, addonapi.LevelSkin1, addonapi.LevelFace1, addonapi.LevelStandin1, addonapi.LevelLibrary1, addonapi.LevelDevice1, addonapi.LevelPage1, addonapi.LevelCard1, addonapi.LevelSound1, addonapi.LevelVolume1, addonapi.LevelRadio1, addonapi.LevelLook1, addonapi.LevelMic1, addonapi.LevelWake1, addonapi.LevelAudio1, featureBoards2}
+var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelVideoStream1, addonapi.LevelTmp1, addonapi.LevelTurn1, addonapi.LevelTurn2, addonapi.LevelSkin1, addonapi.LevelFace1, addonapi.LevelStandin1, addonapi.LevelLibrary1, addonapi.LevelDevice1, addonapi.LevelPage1, addonapi.LevelCard1, addonapi.LevelSound1, addonapi.LevelVolume1, addonapi.LevelRadio1, addonapi.LevelLook1, addonapi.LevelMic1, addonapi.LevelWake1, addonapi.LevelAudio1, addonapi.LevelCategory1, addonapi.LevelText1, addonapi.LevelPlace1, featureBoards2}
 
 // Catalog is the whole file.
 type Catalog struct {
@@ -169,6 +171,11 @@ type Version struct {
 	// version lets Version.uses infer "look1" directly so older firmware skips the version rather
 	// than refusing its canvas scenes at runtime.
 	Looks bool `json:"looks,omitempty"`
+
+	// Place ("place1") is the page of the device in Home Assistant the add-on's entities go on
+	// (addonapi.Pages), as its addon.json says (Manifest.Place). The signed catalog gives it, so which
+	// add-ons are on a page of the device's own is decided where they are listed.
+	Place string `json:"place,omitempty"`
 
 	// StandsIn names the device's pages the add-on can stand in for, as its addon.json says
 	// (Manifest.StandsIn; requires "standin1"): for now only "weather", the forecast page. The
@@ -457,8 +464,9 @@ func dropUnknown(b []byte, skip bool) ([]byte, map[int][]string, error) {
 		seen := map[string]bool{}
 		for _, v := range versions {
 			var peek struct {
-				Version  string   `json:"version"`
-				Requires []string `json:"requires"`
+				Version  string          `json:"version"`
+				Requires []string        `json:"requires"`
+				Place    json.RawMessage `json:"place"`
 			}
 			if err := json.Unmarshal(v, &peek); err != nil {
 				return nil, nil, fmt.Errorf("catalog: add-on %d's versions: %w", i+1, err)
@@ -471,6 +479,10 @@ func dropUnknown(b []byte, skip bool) ([]byte, map[int][]string, error) {
 			seen[peek.Version] = true
 			unknown := slices.DeleteFunc(slices.Clone(peek.Requires), func(f string) bool { return slices.Contains(Features, f) })
 			if len(unknown) == 0 {
+				// A device without place1 refuses the whole catalog for the key, whatever it holds.
+				if emptyValue(peek.Place) {
+					return nil, nil, fmt.Errorf(`catalog: %s %s has an empty "place"; leave the key out`, id, peek.Version)
+				}
 				kept = append(kept, v)
 				continue
 			}
@@ -674,6 +686,10 @@ func (v Version) valid(id string, format int) error {
 		return fmt.Errorf("catalog: %s runs as root and sets tmp_mb", what)
 	case Hidden(v.Drawer) && !slices.Contains(v.Capabilities, addonapi.CapScreen):
 		return fmt.Errorf(`catalog: %s says "drawer": false, and has no page (the screen capability)`, what)
+	case v.Place != "" && !slices.Contains(addonapi.Pages, v.Place):
+		return fmt.Errorf("catalog: %s places the add-on on %q, which is not one of %s", what, v.Place, strings.Join(addonapi.Pages, ", "))
+	case v.Place != "" && len(v.Entities) == 0 && len(v.Commands) == 0:
+		return fmt.Errorf(`catalog: %s sets "place" and lists no entities or commands`, what)
 	case v.Looks && !slices.Contains(v.Capabilities, addonapi.CapScreenFace) && !slices.Contains(v.Capabilities, addonapi.CapScreenFull):
 		return fmt.Errorf(`catalog: %s says "looks": true, which needs %s or %s`, what, addonapi.CapScreenFace, addonapi.CapScreenFull)
 	case slices.Contains(v.Capabilities, addonapi.CapScreenStandIn) && len(v.StandsIn) == 0:
@@ -712,6 +728,9 @@ func (v Version) uses() []string {
 	if slices.Contains(v.Capabilities, addonapi.CapPanel) {
 		f = append(f, addonapi.LevelPanel1)
 	}
+	if slices.Contains(v.Capabilities, addonapi.CapVideoStream) {
+		f = append(f, addonapi.LevelVideoStream1)
+	}
 	if v.TmpMB > 0 {
 		f = append(f, addonapi.LevelTmp1)
 	}
@@ -733,6 +752,9 @@ func (v Version) uses() []string {
 	if slices.Contains(v.Capabilities, addonapi.CapAudioPlay) {
 		f = append(f, addonapi.LevelAudio1)
 	}
+	if slices.ContainsFunc(v.Entities, func(e string) bool { return strings.HasPrefix(e, addonapi.DomainText+".") }) {
+		f = append(f, addonapi.LevelText1)
+	}
 	if slices.Contains(v.Capabilities, addonapi.CapScreenSkin) {
 		f = append(f, addonapi.LevelSkin1)
 	}
@@ -747,6 +769,9 @@ func (v Version) uses() []string {
 	}
 	if slices.Contains(v.Capabilities, addonapi.CapScreenFull) || Hidden(v.Drawer) {
 		f = append(f, addonapi.LevelPage1)
+	}
+	if v.Place != "" {
+		f = append(f, addonapi.LevelPlace1)
 	}
 	if v.Looks {
 		f = append(f, addonapi.LevelLook1)
@@ -780,6 +805,10 @@ func (v Version) mayRequire(f string) bool {
 		return slices.Contains(v.Capabilities, addonapi.CapTurnStyle)
 	case addonapi.LevelCard1:
 		return slices.Contains(v.Capabilities, addonapi.CapScreen)
+	case addonapi.LevelCategory1:
+		// Only the manifest lists categories, so the catalog cannot infer it; Manifest.Matches holds
+		// the manifest to it.
+		return len(v.Entities) > 0
 	}
 	return false
 }

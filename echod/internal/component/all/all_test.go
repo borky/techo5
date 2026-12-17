@@ -220,6 +220,7 @@ var registered = []string{
 	"screen_ignores_room_lights",
 	"screen_language",
 	"screen_light_theme",
+	"screen_night_clock_digits",
 	"screen_night_clock_style",
 	"screen_night_end",
 	"screen_night_hours",
@@ -241,6 +242,7 @@ var registered = []string{
 	"screen_turn_style",
 	"screen_weather_animation",
 	"screen_web_access",
+	"security_check",
 	"segment_1",
 	"segment_10",
 	"segment_11",
@@ -280,7 +282,7 @@ var registered = []string{
 	"slideshow_screensaver_weather",
 	"slideshow_shuffle",
 	"slideshow_subfolders",
-	"slideshow_weather_art",
+	"slideshow_weather_art_mode",
 	"slideshow_whole_photo",
 	"slideshow_caption",
 	"cast",
@@ -341,8 +343,10 @@ var registered = []string{
 	"wake_tone_2",
 	"wake_word_on_home_assistant",
 	"wall_clock",
+	"wall_clock_last_sync",
 	"wall_clock_pair",
 	"wall_clock_status",
+	"wall_clock_sync",
 	"weather_alerts",
 	"weather_source",
 	"wifi_prefer_5ghz",
@@ -382,10 +386,12 @@ func TestEveryComponentStillRegisters(t *testing.T) {
 	for _, e := range component.Default().Entities() {
 		got = append(got, objectID(e))
 	}
+	got = slices.DeleteFunc(got, func(id string) bool { return slices.Contains(ifTabletReads, id) })
 	slices.Sort(got)
 
 	want := slices.DeleteFunc(slices.Clone(registered), func(id string) bool { return slices.Contains(notOnThisDevice, id) })
 	want = append(want, deviceSpecific...)
+	want = slices.DeleteFunc(want, func(id string) bool { return slices.Contains(ifTabletReads, id) })
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Errorf("registered entities changed\n got: %s\nwant: %s",

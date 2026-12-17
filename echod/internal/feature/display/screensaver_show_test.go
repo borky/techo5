@@ -16,7 +16,7 @@ import (
 func slideshowFor(t *testing.T, mode string) {
 	t.Helper()
 	// A store of the test's own, so these run alone (-run) as well as after a test that set one.
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	was := config.Get().Home.Slideshow
 	t.Cleanup(func() { _ = config.Set().Home().Slideshow(was) })
 	s := was
@@ -143,5 +143,31 @@ func TestHideScreensaverDoesNothingWithNoneUp(t *testing.T) {
 			default:
 			}
 		})
+	}
+}
+
+func TestScreensaverToShowWeatherArtModes(t *testing.T) {
+	t.Cleanup(config.UseWithRestore(filepath.Join(t.TempDir(), "state.json")))
+
+	// Instead of photos shows the screensaver even with no photo fetched.
+	if err := config.Set().Home().Slideshow(config.Slideshow{
+		Mode:    config.SlideshowScreensaver,
+		ArtMode: config.SlideshowArtInstead,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !screensaverToShow() {
+		t.Error("screensaverToShow() = false for Instead of photos")
+	}
+
+	// Between photos needs either a fetched photo or an active art turn.
+	if err := config.Set().Home().Slideshow(config.Slideshow{
+		Mode:    config.SlideshowScreensaver,
+		ArtMode: config.SlideshowArtBetween,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if home.Get().SlideshowScreensaverPhoto() == nil && screensaverToShow() {
+		t.Error("screensaverToShow() = true for Between photos with no photo and no active art turn")
 	}
 }

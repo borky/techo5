@@ -27,7 +27,7 @@ jobs:
       - name: Build and vet
         working-directory: echod
         run: |
-          for tags in "" dot dot,donut dot,cannoli spot panel; do
+          for tags in "" dot dot,donut dot,cannoli dot,cannoli,brownie spot panel; do
             echo "== tags: ${tags:-show}"
             go build -tags "$tags" ./...
             go vet -tags "$tags" ./...
@@ -59,3 +59,6 @@ jobs:
           python3 tools/test_thinksmart_firmware.py
           python3 tools/test_install_thinksmart.py
           python3 tools/test_thinksmart_release.py
+
+      - name: Lenovo Smart Clock store tools tests
+        run: python3 tools/test_sparrow.py

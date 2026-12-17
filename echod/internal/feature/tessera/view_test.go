@@ -2,12 +2,14 @@ package tessera
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/mdi"
 )
 
@@ -114,7 +116,7 @@ func TestTilesInWords(t *testing.T) {
 	} {
 		var o options
 		_ = json.Unmarshal([]byte(c.options), &o)
-		p := describe(Tile{Entity: c.entity, Name: "N", State: c.state, A: json.RawMessage(c.attrs)}, o)
+		p := describe(Tile{Entity: c.entity, Name: "N", State: c.state, A: json.RawMessage(c.attrs)}, o, "")
 		if p.Value != c.value || p.Icon != c.icon || p.On != c.on || p.Gone != c.gone || p.Taps != c.taps || (p.Level != nil) != c.level {
 			t.Errorf("%s %s: %q %q on=%v gone=%v taps=%v level=%v; want %q %q on=%v gone=%v taps=%v level=%v",
 				c.entity, c.state, p.Value, p.Icon, p.On, p.Gone, p.Taps, p.Level != nil, c.value, c.icon, c.on, c.gone, c.taps, c.level)
@@ -126,7 +128,7 @@ func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
 
 func TestTheStatesIconWinsOverTheTiles(t *testing.T) {
 	off, _ := mdi.Rune("lightbulb-outline")
-	p := describe(Tile{Entity: "light.a", State: "off", Icon: json.RawMessage(itoa(int(off)))}, options{Icon: json.RawMessage(`"F0335"`)})
+	p := describe(Tile{Entity: "light.a", State: "off", Icon: json.RawMessage(itoa(int(off)))}, options{Icon: json.RawMessage(`"F0335"`)}, "")
 	if p.Icon != "lightbulb-outline" {
 		t.Errorf("icon %q, want the state's", p.Icon)
 	}
@@ -636,6 +638,34 @@ func TestCameraPictureOptions(t *testing.T) {
 	}
 }
 
+// A sensor tile set to display graph has its history as points, NaN where a value is missing; one not
+// set so, or with fewer than two numbers, has none, and so has any other kind of tile.
+func TestAGraphTileHasItsHistory(t *testing.T) {
+	slot := func(n int) *int { return &n }
+	history := json.RawMessage(`{"hours":24,"values":[null,20.5,"x",21,22.25]}`)
+	l := &Layout{
+		Rev:   "graph0123456789a",
+		Begin: Begin{Pages: 1, Tiles: 4, Home: 0},
+		Pages: []Page{{P: 0, Title: "Home", Items: json.RawMessage(`[]`)}},
+		Tiles: []Tile{
+			{I: 0, Slot: slot(0), Entity: "sensor.office", Name: "Office", State: "22.25", O: json.RawMessage(`{"display":"graph"}`), History: history},
+			{I: 1, Slot: slot(1), Entity: "sensor.hall", Name: "Hall", State: "19", O: json.RawMessage(`{}`), History: history},
+			{I: 2, Slot: slot(2), Entity: "sensor.attic", Name: "Attic", State: "9", O: json.RawMessage(`{"display":"graph"}`), History: json.RawMessage(`{"hours":24,"values":[null,null,9]}`)},
+			{I: 3, Slot: slot(3), Entity: "light.desk", Name: "Desk", State: "on", O: json.RawMessage(`{"display":"graph"}`), History: history},
+		},
+	}
+	tiles := Place(l, 4, 3).Pages[0].Tiles
+	g := tiles[0].Graph
+	if len(g) != 5 || !math.IsNaN(g[0]) || g[1] != 20.5 || !math.IsNaN(g[2]) || g[3] != 21 || g[4] != 22.25 {
+		t.Errorf("graph tile's points %v", g)
+	}
+	for _, p := range tiles[1:] {
+		if p.Graph != nil {
+			t.Errorf("%s has points %v", p.Entity, p.Graph)
+		}
+	}
+}
+
 // screen.page_N is page N counted from 1; anything else is no page (#376).
 func TestPageOf(t *testing.T) {
 	for entity, want := range map[string]int{"screen.page_1": 0, "screen.page_2": 1, "screen.page_12": 11} {
@@ -667,6 +697,53 @@ func TestAnAlarmPanelsTapOpensItsCard(t *testing.T) {
 	}
 	if p := s.View(now).Pages[0].Tiles[0]; !p.Taps || !p.Detail {
 		t.Errorf("taps %v detail %v", p.Taps, p.Detail)
+	}
+}
+
+// A vacuum's tap opens its card, which has its start and dock keys, and calls nothing; one told to do
+// nothing does nothing, and one that is gone opens nothing.
+func TestAVacuumsTapOpensItsCard(t *testing.T) {
+	got := calls(t)
+	s := screenOf(t,
+		[5]string{"vacuum.robot", "docked", `{"supported_features":31676}`, `{}`, ""},
+		[5]string{"vacuum.shed", "docked", `{}`, `{"tap":"none"}`, ""},
+		[5]string{"vacuum.gone", "unavailable", `{}`, `{}`, ""},
+	)
+	now := time.Now()
+	if !s.Tap(0, "vacuum.robot", now) || s.Tap(1, "vacuum.shed", now) || s.Tap(2, "vacuum.gone", now) {
+		t.Error("the vacuum's tap did not open its card, or another's did")
+	}
+	if c := got(); len(c) != 0 {
+		t.Errorf("taps called %+v", c)
+	}
+	if p := s.View(now).Pages[0].Tiles[0]; !p.Taps || !p.Detail {
+		t.Errorf("taps %v detail %v", p.Taps, p.Detail)
+	}
+}
+
+// A player that is on names its cover by the extras' mark, or without one by its picture's address
+// without the access token that Home Assistant changes while the picture stays; a player that is off,
+// in standby or gone, or one without a picture, names none.
+func TestAPlayersCover(t *testing.T) {
+	for _, c := range []struct {
+		state, a, x, want string
+	}{
+		{"playing", `{}`, `{"pic":"0a1b2c3d4e"}`, "0a1b2c3d4e"},
+		{"paused", `{"entity_picture":"/api/media_player_proxy/media_player.k?token=abc&cache=f00"}`, `{}`, "/api/media_player_proxy/media_player.k?cache=f00"},
+		{"playing", `{"entity_picture_local":"/api/media_player_proxy/media_player.k?token=abc&cache=f01","entity_picture":"https://example.com/c.jpg"}`, `{}`, "/api/media_player_proxy/media_player.k?cache=f01"},
+		{"off", `{}`, `{"pic":"0a1b2c3d4e"}`, ""},
+		{"idle", `{}`, `{"pic":"0a1b2c3d4e"}`, "0a1b2c3d4e"},
+		{"standby", `{}`, `{"pic":"0a1b2c3d4e"}`, ""},
+		{"unavailable", `{}`, `{"pic":"0a1b2c3d4e"}`, ""},
+		{"playing", `{}`, `{}`, ""},
+	} {
+		p := describe(Tile{Entity: "media_player.k", State: c.state, A: json.RawMessage(c.a), X: json.RawMessage(c.x)}, options{}, "")
+		if p.Cover != c.want {
+			t.Errorf("%s %s %s: cover %q, want %q", c.state, c.a, c.x, p.Cover, c.want)
+		}
+	}
+	if p := describe(Tile{Entity: "light.k", State: "on", X: json.RawMessage(`{"pic":"0a1b2c3d4e"}`)}, options{}, ""); p.Cover != "" {
+		t.Errorf("a light names a cover: %q", p.Cover)
 	}
 }
 
@@ -744,5 +821,81 @@ func TestAnAlarmTileGivesTheEntryDelayAndTheWakeOption(t *testing.T) {
 	}
 	if got := Entities("alarm_control_panel"); len(got) != 2 || got[0] != "alarm_control_panel.a" || got[1] != "alarm_control_panel.b" {
 		t.Errorf("entities %v", got)
+	}
+}
+
+// A tile's words are in the screen's language (#1008), and a state the catalog has no word for keeps
+// Home Assistant's own.
+func TestTilesInTheScreensLanguage(t *testing.T) {
+	for _, c := range []struct{ entity, state, attrs, want string }{
+		{"binary_sensor.d", "off", `{"device_class":"door"}`, "Geschlossen"},
+		{"scene.m", "2026-10-19T17:00:00+00:00", `{}`, "Zum Ausführen tippen"},
+		{"cover.g", "open", `{"current_position":40}`, "Offen · 40%"},
+		{"weather.home", "partlycloudy", `{"temperature":5,"temperature_unit":"°C"}`, "5°C · " + locale.Sky("partlycloudy", "de")},
+		{"vacuum.r", "docked", `{}`, "In der Station"},
+		{"climate.l", "heat", `{"temperature":21,"current_temperature":20.5}`, "20.5° · Heizen · 21°"},
+		{"person.a", "not_home", `{}`, "Abwesend"},
+		{"light.p", "unavailable", `{}`, "Nicht verfügbar"},
+		{"select.mode", "eco_plus", `{}`, "Eco plus"},
+		{"climate.l", "dry", `{}`, "Trocknen"},
+		{"climate.l", "fan_only", `{}`, "Lüfter"},
+		{"timer.tea", "active", `{}`, "Aktiv"},
+	} {
+		p := describe(Tile{Entity: c.entity, Name: "N", State: c.state, A: json.RawMessage(c.attrs)}, options{}, "de")
+		if p.Value != c.want {
+			t.Errorf("%s %s: %q, want %q", c.entity, c.state, p.Value, c.want)
+		}
+	}
+}
+
+// A state's word belongs to its domain (#1031): a select's option, or a line of text, is made readable
+// but not translated, whatever a thermostat's mode or a person's whereabouts is spelled like; a
+// thermostat's mode is the word its sheet's button says; an integration's own weather condition is
+// in words.
+func TestAStatesWordsAreItsDomains(t *testing.T) {
+	for _, c := range []struct{ lang, entity, state, want string }{
+		{"de", "select.dehumidifier", "dry", "Dry"},
+		{"de", "input_select.mode", "not_home", "Not home"},
+		{"de", "input_select.mode", "heat", "Heat"},
+		{"de", "input_text.note", "on", "On"},
+		{"de", "vacuum.r", "home", "Home"},
+		{"de", "person.a", "home", "Zu Hause"},
+		{"de", "device_tracker.phone", "not_home", "Abwesend"},
+		{"", "device_tracker.phone", "not_home", "Away"},
+		{"", "climate.l", "heat_cool", "Heat/Cool"},
+		{"", "climate.l", "fan_only", "Fan"},
+		{"", "climate.l", "eco_boost", "Eco boost"},
+		{"", "weather.home", "heavy_rain", "Heavy rain"},
+		{"", "weather.home", "lightning-rainy", "Thunderstorms"},
+		{"", "timer.tea", "active", "Active"},
+		{"", "timer.tea", "idle", "Idle"},
+	} {
+		p := describe(Tile{Entity: c.entity, Name: "N", State: c.state, A: json.RawMessage(`{}`)}, options{}, c.lang)
+		if p.Value != c.want {
+			t.Errorf("%s %s %s: %q, want %q", c.lang, c.entity, c.state, p.Value, c.want)
+		}
+	}
+}
+
+// Every key a tile's words are looked up by is in the English catalog: a key that is not is drawn as
+// it is written.
+func TestTileWordKeysAreInTheCatalog(t *testing.T) {
+	keys := []string{"tessera_running", "tessera_tap_to_run", "tessera_tap_to_press", "tessera_unavailable",
+		"tessera_tap_again_to_unlock", "tessera_tap_again_to_open"}
+	for _, k := range stateKeys {
+		keys = append(keys, k)
+	}
+	for _, m := range domainStateKeys {
+		for _, k := range m {
+			keys = append(keys, k)
+		}
+	}
+	for _, class := range []string{"door", "motion", "moisture", "lock", "battery", "connectivity", "problem", "smoke", ""} {
+		keys = append(keys, binaryKey(class, true), binaryKey(class, false))
+	}
+	for _, k := range keys {
+		if locale.Text("", k) == k {
+			t.Errorf("%s is not in the catalog", k)
+		}
 	}
 }
