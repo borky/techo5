@@ -381,6 +381,22 @@ func (f *Feature) Home() {}
 func (f *Feature) Pause()  { panelctl.Tell("video pause") }
 func (f *Feature) Resume() { panelctl.Tell("video resume") }
 
+// PauseID and ResumeID are Pause and Resume for video id only, if it is still the one up.
+func (f *Feature) PauseID(id uint64)  { f.tellID(id, "video pause") }
+func (f *Feature) ResumeID(id uint64) { f.tellID(id, "video resume") }
+
+// tellID sends the app line if video id is up, in order with the plays and stops (order).
+func (f *Feature) tellID(id uint64, line string) {
+	f.order.Lock()
+	defer f.order.Unlock()
+	f.mu.Lock()
+	up := f.cur != nil && f.cur.ID == id
+	f.mu.Unlock()
+	if up {
+		panelctl.Tell(line)
+	}
+}
+
 // Seek asks the app to jump to a point in the video: the app is the one decoding, so the app is
 // the one that moves. It answers with the new pos, which is what carries the seek home.
 func (f *Feature) Seek(id uint64, to time.Duration) error {

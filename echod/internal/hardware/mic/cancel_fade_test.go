@@ -241,3 +241,49 @@ func TestSuppressorTurnedOnAsARunEndsDoesNotFadeFromZeros(t *testing.T) {
 		t.Errorf("the run's last block starts at %d and the microphone at %d: faded from nothing", out[0], mic[0])
 	}
 }
+
+// Turned on and off again in a run before a block passed, the suppressor was never heard: the next
+// block is the filter's own, with no fade out of its zeros.
+func TestSuppressorTurnedOnAndOffInARunDoesNotFadeFromZeros(t *testing.T) {
+	src := &Source{cancel: newCanceller()}
+	c, plain := src.cancel, newCanceller()
+	mic := sine300()
+	for n := 0; n < 10; n++ {
+		c.apply(rawFrame(n, true), mic)
+		plain.apply(rawFrame(n, true), mic)
+	}
+	src.SetSuppressing(true)
+	src.SetSuppressing(false)
+	if c.stopping {
+		t.Error("a fade out was left waiting for a suppressor that never ran")
+	}
+	got, want := c.apply(rawFrame(10, true), mic), plain.apply(rawFrame(10, true), mic)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("sample %d is %d, the filter alone gives %d", i, got[i], want[i])
+		}
+	}
+}
+
+// The same on the hold tail's final block: the run ends without a block faded from zeros.
+func TestSuppressorTurnedOnAndOffAsARunEndsDoesNotFadeFromZeros(t *testing.T) {
+	src := &Source{cancel: newCanceller()}
+	c := src.cancel
+	mic := sine300()
+	n := 0
+	for ; n < 20; n++ {
+		c.apply(rawFrame(n, true), mic)
+	}
+	for ; c.hold > 0; n++ {
+		c.apply(rawFrame(n, false), mic)
+	}
+	src.SetSuppressing(true)
+	src.SetSuppressing(false)
+	out := c.apply(rawFrame(n, false), mic)
+	if c.active.Load() {
+		t.Fatal("the run did not end on the block expected")
+	}
+	if out != nil {
+		t.Errorf("the run's last block starts at %d and the microphone at %d: faded from nothing", out[0], mic[0])
+	}
+}

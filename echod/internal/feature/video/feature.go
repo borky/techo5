@@ -819,12 +819,12 @@ func (f *Feature) Toggle() {
 // setPaused pauses or carries on video id, or whatever is up with id 0.
 func (f *Feature) setPaused(id uint64, on bool) {
 	f.mu.Lock()
-	s := f.cur
-	if id != 0 && (s == nil || s.id != id) {
+	s, w := f.cur, f.wait
+	if (s != nil && id != 0 && s.id != id) || (s == nil && (w == nil || (id != 0 && w.id != id))) {
 		f.mu.Unlock()
 		return
 	}
-	if w := f.wait; s == nil && w != nil {
+	if s == nil {
 		// Waiting for the stream after a seek: the add-on's player pauses or plays on where it is going.
 		f.mu.Unlock()
 		action := StreamPlay
@@ -841,7 +841,7 @@ func (f *Feature) setPaused(id uint64, on bool) {
 		}
 		return
 	}
-	if s != nil && s.stream {
+	if s.stream {
 		f.mu.Unlock()
 		action := StreamPlay
 		if on {
@@ -856,9 +856,7 @@ func (f *Feature) setPaused(id uint64, on bool) {
 	}
 	f.heldByUs = false
 	f.mu.Unlock()
-	if s != nil {
-		s.setPaused(on)
-	}
+	s.setPaused(on)
 }
 
 // Covered is the display saying something is over the video (a call, a ring, a turn, a camera): the

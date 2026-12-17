@@ -135,6 +135,9 @@ func (f *Feature) updatePlaylist(fl map[string]string) {
 	f.pb.queue, f.pb.list = queue, fl["listId"]
 	if i := indexOf(queue, f.pb.id); i >= 0 {
 		f.pb.index = i
+	} else if f.pb.ended {
+		// The ended video was taken off the queue: there is nothing left to play again.
+		f.stopped()
 	}
 	f.tell(f.navMessage())
 }
@@ -198,6 +201,7 @@ func (f *Feature) playIndex(index int, start time.Duration) {
 			return
 		}
 		f.pb.vid = vid
+		f.pb.dur = s.dur
 		// What the player said before the video was known as the phones' (a start that failed at
 		// once) is looked at now.
 		f.videoChangedLocked()
@@ -212,6 +216,8 @@ func (f *Feature) stopped() {
 	}
 	f.pb.id, f.pb.vid = "", 0
 	f.pb.dur = 0
+	f.pb.ended = false
+	f.pb.lastPhase = ""
 	f.pb.gen++
 	f.tell(outgoing{"nowPlaying", map[string]string{}})
 }
@@ -236,15 +242,22 @@ func (f *Feature) videoChangedLocked() {
 		return
 	}
 	st := f.pb.player.State()
-	if st.Dur > 0 {
+	// Another video's length says nothing of this one's.
+	if st.ID == vid && st.Dur > 0 {
 		f.pb.dur = st.Dur
 	}
 	switch {
 	case st.Ended == vid && !f.pb.ended:
+		dur := f.pb.dur
+		if st.ID != vid && st.Active() {
+			// Another video already has the screen: nothing is held or played over it.
+			f.tell(f.stateMsg(stEnded, dur, dur))
+			f.stopped()
+			return
+		}
 		f.pb.ended = true
 		next := f.pb.index + 1
 		hasNext := next < len(f.pb.queue)
-		dur := max(st.Dur, f.pb.dur)
 		out := []outgoing{f.stateMsg(stEnded, dur, dur)}
 		if !hasNext {
 			// The phone stays connected to a video that has ended, not to one at 0 of 0.
@@ -378,7 +391,7 @@ func (f *Feature) command(m message) {
 	case "play":
 		if st, ok := f.ours(); ok {
 			f.pb.player.ResumeID(st.ID)
-		} else if f.pb.ended && f.pb.id != "" {
+		} else if f.pb.ended && f.upInQueue() {
 			f.playIndex(f.pb.index, 0)
 		}
 	case "pause":
@@ -388,6 +401,9 @@ func (f *Feature) command(m message) {
 	case "seekTo":
 		st, ok := f.ours()
 		if !ok {
+			if f.pb.ended && f.upInQueue() {
+				f.playIndex(f.pb.index, seconds(fl["newTime"]))
+			}
 			return
 		}
 		to := seconds(fl["newTime"])
@@ -418,6 +434,11 @@ func (f *Feature) command(m message) {
 	default:
 		slog.Debug("ytcast: lounge command ignored", "message", m.name)
 	}
+}
+
+// upInQueue is whether the video up is still the one at its place in the queue.
+func (f *Feature) upInQueue() bool {
+	return f.pb.id != "" && f.pb.index >= 0 && f.pb.index < len(f.pb.queue) && f.pb.queue[f.pb.index] == f.pb.id
 }
 
 func splitIDs(s string) []string {

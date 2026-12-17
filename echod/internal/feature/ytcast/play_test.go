@@ -4,6 +4,7 @@ package ytcast
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -20,6 +21,7 @@ type testScreen struct {
 	state           video.State
 	played          []string
 	playErr         error
+	start           time.Duration // where the last Play began
 	paused, resumed []uint64
 }
 
@@ -30,6 +32,7 @@ func (s *testScreen) Play(req video.Request) (uint64, error) {
 		return 0, s.playErr
 	}
 	s.played = append(s.played, req.Title)
+	s.start = req.Start
 	s.state = video.State{ID: uint64(len(s.played)), Phase: video.Playing}
 	return s.state.ID, nil
 }
@@ -255,5 +258,101 @@ func TestFailureDoesNotDescribeTheVideo(t *testing.T) {
 		if strings.Contains(failure(err), private) {
 			t.Fatal("raw lookup details reached the log")
 		}
+	}
+}
+
+func TestAnotherVideosLengthIsNotTaken(t *testing.T) {
+	for _, ended := range []bool{true, false} {
+		t.Run(fmt.Sprintf("ended %v", ended), func(t *testing.T) {
+			screen := &testScreen{}
+			f, s := telling(t, screen)
+			start(f, "first", "second")
+			screen.state.Dur = 90 * time.Second
+			f.videoChanged()
+			told(s)
+
+			screen.state = video.State{ID: 7, Phase: video.Playing, Dur: time.Hour}
+			if ended {
+				screen.state.Ended = 1
+			}
+			f.videoChanged()
+			f.pb.lookups.Wait()
+			if f.pb.id != "" || f.pb.vid != 0 || f.pb.dur != 0 || len(screen.played) != 1 || screen.state.ID != 7 {
+				t.Fatalf("current %q (%d), dur %s, played %v, screen %d", f.pb.id, f.pb.vid, f.pb.dur, screen.played, screen.state.ID)
+			}
+			out := told(s)
+			if len(out) == 0 || out[len(out)-1].name != "nowPlaying" || len(out[len(out)-1].fields) != 0 {
+				t.Fatalf("told %v", out)
+			}
+			if ended && (len(out) != 2 || out[0].fields["state"] != strconv.Itoa(stEnded) || out[0].fields["duration"] != "90.000") {
+				t.Fatalf("told %v", out)
+			}
+		})
+	}
+}
+
+func TestTheLookupsLengthIsReportedAtTheEnd(t *testing.T) {
+	screen := &testScreen{}
+	f, s := telling(t, screen)
+	f.pb.resolve = func(_ context.Context, id string) (stream, error) {
+		return stream{title: id, dur: 4 * time.Second}, nil
+	}
+	start(f, "short")
+	told(s)
+	screen.state = video.State{Ended: 1} // over before the player ever said how long it was
+	f.videoChanged()
+	out := told(s)
+	if len(out) != 2 || out[0].fields["duration"] != "4.000" || out[1].fields["duration"] != "4.000" {
+		t.Fatalf("told %v", out)
+	}
+}
+
+// ended is a receiver whose only video has played to its end.
+func ended(t *testing.T) (*testScreen, *Feature, *session) {
+	screen := &testScreen{}
+	f, s := telling(t, screen)
+	start(f, "only")
+	screen.state = video.State{Ended: 1}
+	f.videoChanged()
+	if !f.pb.ended {
+		t.Fatal("the video did not end")
+	}
+	told(s)
+	return screen, f, s
+}
+
+func TestAnEndedVideoTakenOffTheQueueIsGone(t *testing.T) {
+	screen, f, s := ended(t)
+	s.handle(message{name: "updatePlaylist", args: []json.RawMessage{json.RawMessage(`{"videoIds":"another-vid"}`)}})
+	if f.pb.id != "" || f.pb.ended {
+		t.Fatalf("still up: %q, ended %v", f.pb.id, f.pb.ended)
+	}
+	s.handle(message{name: "play"})
+	f.pb.lookups.Wait()
+	if len(screen.played) != 1 {
+		t.Fatalf("played %v", screen.played)
+	}
+}
+
+func TestASeekPlaysAnEndedVideoFromThere(t *testing.T) {
+	screen, f, s := ended(t)
+	s.handle(message{name: "seekTo", args: []json.RawMessage{json.RawMessage(`{"newTime":"12.5"}`)}})
+	f.pb.lookups.Wait()
+	if len(screen.played) != 2 || screen.played[1] != "only" || f.pb.ended {
+		t.Fatalf("played %v, ended %v", screen.played, f.pb.ended)
+	}
+	if screen.start != 12500*time.Millisecond {
+		t.Fatalf("played from %s", screen.start)
+	}
+}
+
+func TestStoppedForgetsTheEnd(t *testing.T) {
+	_, f, _ := ended(t)
+	f.pb.mu.Lock()
+	defer f.pb.mu.Unlock()
+	f.pb.lastPhase = video.Playing
+	f.stopped()
+	if f.pb.ended || f.pb.lastPhase != "" {
+		t.Fatalf("ended %v, phase %q", f.pb.ended, f.pb.lastPhase)
 	}
 }

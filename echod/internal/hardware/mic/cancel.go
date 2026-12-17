@@ -1209,7 +1209,7 @@ func (s *Source) SetSuppressing(on bool) {
 		c.restartSup()
 	case !on && c.suppressing:
 		// Only where the suppressor was in the path: in a run, on the built-in canceller.
-		c.stopping = c.active.Load() && c.ext == nil
+		c.stopping = c.active.Load() && c.ext == nil && !c.starting
 	}
 	c.suppressing = on
 }
