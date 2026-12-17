@@ -218,3 +218,26 @@ func TestCancelingTurnedOffInARunLeavesNoStaleFade(t *testing.T) {
 		t.Error("with nothing playing, turning canceling back on handed back a faded block")
 	}
 }
+
+// Turned on just before the hold tail ends, the suppressor has held nothing yet: the run ends without
+// a block faded from its zeros.
+func TestSuppressorTurnedOnAsARunEndsDoesNotFadeFromZeros(t *testing.T) {
+	src := &Source{cancel: newCanceller()}
+	c := src.cancel
+	mic := sine300()
+	n := 0
+	for ; n < 20; n++ {
+		c.apply(rawFrame(n, true), mic)
+	}
+	for ; c.hold > 0; n++ {
+		c.apply(rawFrame(n, false), mic)
+	}
+	src.SetSuppressing(true)
+	out := c.apply(rawFrame(n, false), mic)
+	if c.active.Load() {
+		t.Fatal("the run did not end on the block expected")
+	}
+	if out != nil {
+		t.Errorf("the run's last block starts at %d and the microphone at %d: faded from nothing", out[0], mic[0])
+	}
+}

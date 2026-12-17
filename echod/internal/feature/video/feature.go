@@ -791,8 +791,22 @@ func (f *Feature) Home() {
 }
 
 // Pause and Resume hold the video where it is and carry it on; Toggle does whichever it is not doing.
-func (f *Feature) Pause()  { f.setPaused(true) }
-func (f *Feature) Resume() { f.setPaused(false) }
+func (f *Feature) Pause()  { f.setPaused(0, true) }
+func (f *Feature) Resume() { f.setPaused(0, false) }
+
+// PauseID and ResumeID are Pause and Resume for video id only, if it is still the one up: a controller
+// holding its own video does not hold the next one somebody else started.
+func (f *Feature) PauseID(id uint64) {
+	if id != 0 {
+		f.setPaused(id, true)
+	}
+}
+
+func (f *Feature) ResumeID(id uint64) {
+	if id != 0 {
+		f.setPaused(id, false)
+	}
+}
 
 func (f *Feature) Toggle() {
 	if st := f.State(); st.Phase == Paused {
@@ -802,9 +816,14 @@ func (f *Feature) Toggle() {
 	}
 }
 
-func (f *Feature) setPaused(on bool) {
+// setPaused pauses or carries on video id, or whatever is up with id 0.
+func (f *Feature) setPaused(id uint64, on bool) {
 	f.mu.Lock()
 	s := f.cur
+	if id != 0 && (s == nil || s.id != id) {
+		f.mu.Unlock()
+		return
+	}
 	if w := f.wait; s == nil && w != nil {
 		// Waiting for the stream after a seek: the add-on's player pauses or plays on where it is going.
 		f.mu.Unlock()

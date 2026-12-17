@@ -38,6 +38,8 @@ type playback struct {
 	player interface {
 		Play(video.Request) (uint64, error)
 		StopID(uint64)
+		PauseID(uint64)
+		ResumeID(uint64)
 		State() video.State
 	}
 	resolve func(context.Context, string) (stream, error)
@@ -51,6 +53,8 @@ type playback struct {
 	cpn     string   // a nonce the phones tell one playing from another by
 	gen     int      // each video asked for counts one: a resolve finished for an older one is dropped
 	ended   bool     // the video up played to its end
+	// dur is the video up's length as the player last said it: at its end the player no longer does.
+	dur time.Duration
 	// lastSent is what the phones were last told, so a change is told once.
 	lastPhase video.Phase
 	// phones is how many phones the last loungeStatus listed, -1 before one did.
@@ -159,6 +163,7 @@ func (f *Feature) playIndex(index int, start time.Duration) {
 	f.pb.id = f.pb.queue[index]
 	f.pb.vid = 0
 	f.pb.ended = false
+	f.pb.dur = 0
 	f.pb.lastPhase = ""
 	f.pb.cpn = nonce()
 	f.pb.gen++
@@ -206,6 +211,7 @@ func (f *Feature) stopped() {
 		f.pb.cancel = nil
 	}
 	f.pb.id, f.pb.vid = "", 0
+	f.pb.dur = 0
 	f.pb.gen++
 	f.tell(outgoing{"nowPlaying", map[string]string{}})
 }
@@ -230,12 +236,21 @@ func (f *Feature) videoChangedLocked() {
 		return
 	}
 	st := f.pb.player.State()
+	if st.Dur > 0 {
+		f.pb.dur = st.Dur
+	}
 	switch {
 	case st.Ended == vid && !f.pb.ended:
 		f.pb.ended = true
 		next := f.pb.index + 1
 		hasNext := next < len(f.pb.queue)
-		f.tell(f.stateMsg(stEnded, st.Dur, st.Dur))
+		dur := max(st.Dur, f.pb.dur)
+		out := []outgoing{f.stateMsg(stEnded, dur, dur)}
+		if !hasNext {
+			// The phone stays connected to a video that has ended, not to one at 0 of 0.
+			out = append(out, f.nowPlaying(stEnded, dur, dur))
+		}
+		f.tell(out...)
 		if hasNext {
 			f.playIndex(next, 0)
 		}
@@ -323,6 +338,9 @@ func (f *Feature) nowPlayingNow() outgoing {
 	st, ok := f.ours()
 	if !ok {
 		if f.pb.id != "" {
+			if f.pb.ended {
+				return f.nowPlaying(stEnded, f.pb.dur, f.pb.dur)
+			}
 			return f.nowPlaying(stLoading, 0, 0)
 		}
 		return f.nowPlaying(stIdle, 0, 0)
@@ -358,12 +376,14 @@ func (f *Feature) command(m message) {
 	case "updatePlaylist":
 		f.updatePlaylist(fl)
 	case "play":
-		if _, ok := f.ours(); ok {
-			video.Resume()
+		if st, ok := f.ours(); ok {
+			f.pb.player.ResumeID(st.ID)
+		} else if f.pb.ended && f.pb.id != "" {
+			f.playIndex(f.pb.index, 0)
 		}
 	case "pause":
-		if _, ok := f.ours(); ok {
-			video.Pause()
+		if st, ok := f.ours(); ok {
+			f.pb.player.PauseID(st.ID)
 		}
 	case "seekTo":
 		st, ok := f.ours()
@@ -395,6 +415,8 @@ func (f *Feature) command(m message) {
 		f.tell(volumeMessage())
 	case "getNowPlaying":
 		f.tell(f.nowPlayingNow())
+	default:
+		slog.Debug("ytcast: lounge command ignored", "message", m.name)
 	}
 }
 

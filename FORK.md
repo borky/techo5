@@ -50,7 +50,7 @@ moves from "Waiting to go upstream" to "Merged upstream".
   filter upstream now keeps behind `filterSlot` (the Echo Dot 5th gen's cascade); the switch is also
   listed in `docs/setup.md`'s Microphone settings. A second review there: a new filter length (speaker
   to jack) starts the suppressor's learning over, and canceling turned off ends a run, so turning it
-  back on fades from nothing stale. The suppressor restarts with `resetStats`. Upstream's new
+  back on fades from nothing stale. Callers restart the suppressor alongside `resetStats`. Upstream's new
   near-voice levels for the Echo Dot 2 (#948) apply to the call's voice check. The check measures
   the filter's output before suppression or a fade, so it stays in time with the microphone and
   reference. When a call uses WebRTC the suppressor is bypassed.
@@ -94,7 +94,8 @@ files it touches, so it can be carried across upstream updates.
   - *Files:* `echod/internal/feature/ytcast/` (new; its switch and ids in its own file,
     `ytcast.json` in the state folder), `echod/internal/component/all/fork.go` and `fork_test.go`
     (new), and in `echod/internal/feature/video/` a second address for the sound (`Request.Audio`,
-    `Decoding.Audio`: `api.go`, `args.go`, `feature.go`, `session.go`, plus `args_audio_test.go`) and
+    `Decoding.Audio`: `api.go`, `args.go`, `feature.go`, `session.go`, `hw.go`, plus `args_audio_test.go` and
+    `hw_test.go`) and
     YouTube's stream addresses logged as their host alone and its files asked for in 4 MB parts
     (`url.go`, `args.go`, plus `url_youtube_test.go`); the setup page's card in
     `echod/internal/feature/setup/ytcast_show.go` and `ytcast_other.go` (new) and one line in

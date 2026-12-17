@@ -655,7 +655,7 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 			slog.Info("echo cancellation idle",
 				"best_db", float64(c.best.Load())/1000, "last_db", float64(c.erle.Load())/1000)
 			c.resetStats()
-			if c.ext == nil && (c.suppressing || c.stopping) {
+			if c.ext == nil && ((c.suppressing && !c.starting) || c.stopping) {
 				// The first block back on the plain path fades in from what the suppressor still
 				// held, rather than stepping from 40 ms ago to now.
 				c.mono = append(c.mono[:0], mic...)
@@ -1182,23 +1182,15 @@ func nearEval(lv nearLevels, outMS, outWin, denomWin, refMS, refWin float64, ext
 func (s *Source) SetCanceling(on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !on && s.canceling && s.cancel != nil {
+	s.canceling = on
+	if !on && s.cancel != nil {
 		// apply is not called while canceling is off, so a run going now would otherwise still be
 		// running when it is turned back on, and its end would fade from audio held since.
 		c := s.cancel
-		if c.active.Swap(false) {
-			c.erle.Store(0)
-			c.best.Store(0)
-		}
+		c.active.Store(false)
 		c.hold = 0
-		c.stopping = false
-		c.restartSup()
-	}
-	s.canceling = on
-	if !on && s.cancel != nil {
-		s.cancel.active.Store(false)
-		s.cancel.hold = 0
-		s.cancel.resetStats()
+		c.resetStats()
+		c.restartSup() // after active: nothing is left to fade from
 	}
 }
 

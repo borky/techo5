@@ -6,25 +6,36 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
 )
 
 type testScreen struct {
-	state  video.State
-	played []string
+	state           video.State
+	played          []string
+	playErr         error
+	paused, resumed []uint64
 }
 
 func (s *testScreen) State() video.State { return s.state }
 
 func (s *testScreen) Play(req video.Request) (uint64, error) {
+	if s.playErr != nil {
+		return 0, s.playErr
+	}
 	s.played = append(s.played, req.Title)
 	s.state = video.State{ID: uint64(len(s.played)), Phase: video.Playing}
 	return s.state.ID, nil
 }
+
+func (s *testScreen) PauseID(id uint64)  { s.paused = append(s.paused, id) }
+func (s *testScreen) ResumeID(id uint64) { s.resumed = append(s.resumed, id) }
 
 func (s *testScreen) StopID(id uint64) {
 	if s.state.ID == id {
@@ -139,6 +150,102 @@ func TestCastAdvancesOnlyAtNaturalEnd(t *testing.T) {
 	f.pb.lookups.Wait()
 	if f.pb.id != "" || len(screen.played) != 2 {
 		t.Fatal("an outside stop should clear the video without advancing")
+	}
+}
+
+// telling is a receiver over screen, with a session that keeps what the phones are told.
+func telling(t *testing.T, screen *testScreen) (*Feature, *session) {
+	f := &Feature{runCtx: t.Context()}
+	s := &session{f: f, out: make(chan []outgoing, 32)}
+	f.sess = s
+	f.pb.player = screen
+	f.pb.resolve = func(_ context.Context, id string) (stream, error) {
+		return stream{title: id}, nil
+	}
+	return f, s
+}
+
+// told takes what was queued for the phones.
+func told(s *session) []outgoing {
+	var all []outgoing
+	for {
+		select {
+		case out := <-s.out:
+			all = append(all, out...)
+		default:
+			return all
+		}
+	}
+}
+
+func start(f *Feature, queue ...string) {
+	f.pb.mu.Lock()
+	f.pb.queue = queue
+	f.playIndex(0, 0)
+	f.pb.mu.Unlock()
+	f.pb.lookups.Wait()
+}
+
+func TestTheLastVideoStaysEndedAndPlaysAgain(t *testing.T) {
+	screen := &testScreen{}
+	f, s := telling(t, screen)
+	start(f, "only")
+	screen.state.Dur = 90 * time.Second
+	f.videoChanged()
+	told(s)
+
+	screen.state = video.State{Ended: 1} // the player no longer says how long it was
+	f.videoChanged()
+	out := told(s)
+	if len(out) != 2 || out[0].name != "onStateChange" || out[1].name != "nowPlaying" {
+		t.Fatalf("told %v", out)
+	}
+	f.pb.mu.Lock()
+	now := f.nowPlayingNow()
+	f.pb.mu.Unlock()
+	for _, m := range append(out, now) {
+		if m.fields["state"] != strconv.Itoa(stEnded) || m.fields["duration"] != "90.000" || m.fields["currentTime"] != "90.000" {
+			t.Errorf("%s: %v", m.name, m.fields)
+		}
+	}
+	if now.fields["videoId"] != "only" {
+		t.Errorf("now playing: %v", now.fields)
+	}
+
+	s.handle(message{name: "play"})
+	f.pb.lookups.Wait()
+	if len(screen.played) != 2 || screen.played[1] != "only" || f.pb.vid != 2 || f.pb.ended || f.pb.dur != 0 {
+		t.Fatalf("replay: played %v, vid %d, ended %v, dur %s", screen.played, f.pb.vid, f.pb.ended, f.pb.dur)
+	}
+}
+
+func TestABusyPlayerClearsTheVideo(t *testing.T) {
+	screen := &testScreen{playErr: video.ErrBusy}
+	f, s := telling(t, screen)
+	start(f, "refused")
+	if f.pb.id != "" || f.pb.vid != 0 {
+		t.Fatalf("still up: %q (%d)", f.pb.id, f.pb.vid)
+	}
+	out := told(s)
+	if len(out) == 0 || out[len(out)-1].name != "nowPlaying" || len(out[len(out)-1].fields) != 0 {
+		t.Fatalf("told %v", out)
+	}
+}
+
+func TestPauseAndPlayHoldOwnVideoOnly(t *testing.T) {
+	screen := &testScreen{}
+	f, s := telling(t, screen)
+	start(f, "only")
+	s.handle(message{name: "pause"})
+	s.handle(message{name: "play"})
+	if !slices.Equal(screen.paused, []uint64{1}) || !slices.Equal(screen.resumed, []uint64{1}) {
+		t.Fatalf("paused %v, resumed %v", screen.paused, screen.resumed)
+	}
+	screen.state = video.State{ID: 7, Phase: video.Playing} // somebody else's
+	s.handle(message{name: "pause"})
+	s.handle(message{name: "play"})
+	if len(screen.paused) != 1 || len(screen.resumed) != 1 {
+		t.Fatalf("another video was touched: paused %v, resumed %v", screen.paused, screen.resumed)
 	}
 }
 

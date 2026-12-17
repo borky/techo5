@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/netguard"
 )
 
 // The test binary stands in for ffmpeg: run with TECHO5_FAKE_FFMPEG set, it answers a probe the way
@@ -630,4 +632,48 @@ func fakeMKV(n int) []byte {
 		blocks = append(blocks, el(idSimpleBlock, body)...)
 	}
 	return syntheticAt([]byte{0}, false, blocks)
+}
+
+// The separate sound's address is held to what the picture's is.
+func TestPlayRefusesABadAudioAddress(t *testing.T) {
+	f := fake(t, 10, false)
+	for _, audio := range []string{"file:///etc/passwd", "not an address", "http://127.0.0.1/a.m4a", "http://[::1]/a.m4a"} {
+		if _, err := f.Play(Request{URL: "http://198.51.100.20/a.mp4", Audio: audio}); err == nil {
+			t.Errorf("played with sound from %q", audio)
+		}
+	}
+	saved := netguard.OwnIP
+	t.Cleanup(func() { netguard.OwnIP = saved })
+	netguard.OwnIP = func(ip net.IP) bool { return ip.String() == "192.0.2.9" }
+	_, err := f.Play(Request{URL: "http://198.51.100.20/a.mp4", Audio: "http://192.0.2.9/a.m4a"})
+	if err == nil || !strings.Contains(err.Error(), "from itself") {
+		t.Errorf("sound from the device itself: %v", err)
+	}
+	if f.State().Active() {
+		t.Error("a refused video is up")
+	}
+}
+
+// PauseID and ResumeID hold and carry on their own video only.
+func TestPauseIDAndResumeIDLeaveOtherVideosAlone(t *testing.T) {
+	f := fake(t, 100000, true)
+	id, err := f.Play(Request{URL: "http://198.51.100.20/a.mp4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	until(t, f, Playing)
+	f.PauseID(0)
+	f.PauseID(id + 1)
+	if p := f.State().Phase; p != Playing {
+		t.Fatalf("another video's pause: %s", p)
+	}
+	f.PauseID(id)
+	until(t, f, Paused)
+	f.ResumeID(0)
+	f.ResumeID(id + 1)
+	if p := f.State().Phase; p != Paused {
+		t.Fatalf("another video's resume: %s", p)
+	}
+	f.ResumeID(id)
+	until(t, f, Playing)
 }
