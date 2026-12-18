@@ -504,10 +504,18 @@ func connectionRows(sv sheetView) []settingRow {
 	if st.wifiOK {
 		wifiRow.id, wifiRow.kind, wifiRow.button = "wifi", ctlButton, tr("ui_change")
 	}
+	v6row := st.ipv6 != ""
 	if st.address == "-" {
 		wifiRow.sub = tr("ui_no_address_yet")
+		// No IPv4 address but an IPv6 one (#1063): that is the address, in the Wi-Fi row itself.
+		if v6row {
+			wifiRow.sub, v6row = st.ipv6, false
+		}
 	}
 	rows := []settingRow{wifiRow}
+	if v6row {
+		rows = append(rows, settingRow{label: tr("ipv6_address"), sub: st.ipv6, kind: ctlValue})
+	}
 	if st.addressSet != "" {
 		rows = append(rows, settingRow{id: "address", label: tr("network_address"), sub: st.addressSet, kind: ctlButton, button: tr("ui_change")})
 	}
@@ -1561,6 +1569,12 @@ func (d *Display) rowTap(id string, p part, opt int) {
 		"timezone", "wakeword", "waketone", "ttsvoice", "quiet", "output", "clocktap", "callscreen", "musiclayout":
 		d.openPicker(id)
 	default:
+		// Any other row with a list of choices opens it: a row added without its id in the list above
+		// used to do nothing when tapped (Night clock digits, #1037).
+		if _, ok := pickerFor(id, sheetView{}); ok {
+			d.openPicker(id)
+			return
+		}
 		if addr, ok := strings.CutPrefix(id, "btinforget:"); ok && addr != "" {
 			d.mu.Lock()
 			armed := strings.EqualFold(d.forgetInAddr, addr) && !d.forgetInArm.IsZero() && time.Since(d.forgetInArm) < restartWindow

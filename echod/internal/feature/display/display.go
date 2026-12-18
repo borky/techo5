@@ -743,11 +743,11 @@ func build() *Display {
 	// An add-on starting or stopping room audio (mic1) updates the header pill at once.
 	addonhost.MicListeningChanged.Listen(func(struct{}) { d.wake() })
 	// A device with no address a while after boot gets the Wi-Fi page without being asked: a
-	// fresh unit, or one carried to another house. The page ends the splash (frame), which would
+	// fresh unit, or one carried to another house (noAddress: an IPv6-only network is an address). The page ends the splash (frame), which would
 	// otherwise wait for Home Assistant forever on a device that cannot reach it.
 	go func() {
 		time.Sleep(noAddressWait)
-		if wifi.Available() && wifi.Current(context.Background()).Address == "" {
+		if wifi.Available() && noAddress(wifi.Current(context.Background())) {
 			d.mu.Lock()
 			open := d.wifiOpen
 			d.mu.Unlock()
@@ -3594,6 +3594,9 @@ func (d *Display) frame() (next time.Duration) {
 		d.mu.Unlock()
 		if demo {
 			s.sheet.name, s.sheet.wifi, s.sheet.address = "Kitchen", "HomeWiFi  ·  192.168.1.50", "192.168.1.50"
+			if s.sheet.ipv6 != "" {
+				s.sheet.ipv6 = "fd00::50"
+			}
 			s.sheet.wifiName, s.sheet.weather, s.sheet.demo = "HomeWiFi", "Home", true
 			for i := range s.security.Keys {
 				s.security.Keys[i] = "laptop"

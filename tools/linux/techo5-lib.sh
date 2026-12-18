@@ -298,36 +298,80 @@ t5_wifi_watch() {
 	) &
 }
 
-# t5_ipv6_private <interface>: keep this device's IPv6 addresses from spelling out its MAC.
+# t5_ipv6_private <interface>: keep this device's IPv6 addresses from spelling out its MAC, and keep
+# its own address the same from one boot to the next.
 #
 # Linux builds an interface identifier out of the hardware address by default, so a global address
 # reads as the prefix the ISP handed out followed by the device's own MAC (EUI-64: the first octet's
 # universal bit flipped and ff:fe pushed through the middle). That address names the hardware, and
 # goes on naming it through every prefix the ISP ever changes - a satellite in somebody's house
-# should not be announcing which one it is. A random identifier says nothing and costs nothing:
-# nothing here is reached over IPv6, the daemon is found over IPv4 and mDNS.
+# should not be announcing which one it is.
 #
-# addr_gen_mode 3 is the random one and wants Linux 4.5; the Dot's 3.18 kernel has no addr_gen_mode
-# at all, so temporary addresses (RFC 4941) are set either way for anything the device itself starts,
-# and the kernel that can do no better says so in the log rather than quietly differing.
+# Stable privacy addresses (RFC 7217, addr_gen_mode 2) take the identifier from a hash of the prefix,
+# the interface and a secret of the device's own instead: nothing in it names the hardware, it changes
+# with every prefix, and on one network it stays the same across reboots, so Home Assistant set up
+# with the device's IPv6 address finds it again (#1063). The secret is made once, 16 random bytes,
+# and kept at /data/misc/techo5/ipv6-secret (T5_IPV6_SECRET), root's alone; a wiped /data makes a
+# new one. Without it, addr_gen_mode 3 makes up a new secret at every boot, and the "stable"
+# address with it. Temporary addresses (RFC 4941, use_tempaddr 2) stay on either way, for the
+# connections the device itself starts.
 #
-# Before the link comes up, because the identifier is chosen when the address is generated and an
-# address already there does not change.
+# The secret wants Linux 4.0 and addr_gen_mode 4.5 (an earlier kernel that has the secret uses it as
+# soon as it is written); where the secret cannot be kept, mode 3 as before, and a kernel that can
+# do neither says so in the log rather than quietly differing.
+#
+# On "default" as well as the interface, so an interface the driver makes again later (the sign-in
+# hotspot reloads it, wifi-ap.sh) takes the same secret. Before the link comes up, because the
+# identifier is chosen when the address is generated and an address already there does not change.
 t5_ipv6_private() {
-	ifc=$1; mode=
+	ifc=$1; mode=; want=3
+	# T5_IPV6_CONF: the tests' stand-in for the kernel's tree (tools/test_ipv6_private.py).
+	c=${T5_IPV6_CONF:-/proc/sys/net/ipv6/conf}
+	secret=
+	[ -e "$c/default/stable_secret" ] && t5_ipv6_secret "${T5_IPV6_SECRET:-/data/misc/techo5/ipv6-secret}"
 	for w in default "$ifc"; do
-		d=/proc/sys/net/ipv6/conf/$w
+		d=$c/$w
 		[ -d "$d" ] || continue
 		[ -e "$d/use_tempaddr" ] && echo 2 > "$d/use_tempaddr" 2>/dev/null
+		# The secret first: the kernel refuses mode 2 while there is none.
+		if [ -n "$secret" ] && echo "$secret" > "$d/stable_secret" 2>/dev/null; then
+			want=2
+			mode=2
+		fi
 		[ -e "$d/addr_gen_mode" ] || continue
-		echo 3 > "$d/addr_gen_mode" 2>/dev/null
+		echo $want > "$d/addr_gen_mode" 2>/dev/null
 		mode=$(cat "$d/addr_gen_mode" 2>/dev/null)
 	done
 	case "$mode" in
-	3) log "ipv6: addresses take a random identifier, not this device's MAC" ;;
+	2) log "ipv6: stable private addresses, from this device's own secret, not its MAC" ;;
+	3) log "ipv6: addresses take a random identifier, not this device's MAC; a new one each boot" ;;
 	"") log "ipv6: this kernel has no addr_gen_mode; addresses carry this device's MAC" ;;
 	*) log "ipv6: addr_gen_mode stayed $mode; addresses may still carry this device's MAC" ;;
 	esac
+}
+
+# t5_ipv6_secret <file>: set secret to the device's IPv6 stable secret (t5_ipv6_private), making it the first
+# time: 16 bytes from the kernel's random source, written as an IPv6 address, which is how the kernel
+# takes it. One small file, written once, 0600; written beside itself and moved into place, so a
+# power cut leaves either no secret or a whole one. Returns non-zero, secret empty, when there is
+# no secret and none can be kept. A variable, not printed: a caller's log() may print.
+t5_ipv6_secret() {
+	_t5_f=$1; secret=
+	_t5_s=$(cat "$_t5_f" 2>/dev/null)
+	_t5_re='^[0-9a-f]{4}(:[0-9a-f]{4}){7}$'
+	if ! printf '%s\n' "$_t5_s" | grep -qE "$_t5_re"; then
+		_t5_d=${_t5_f%/*}
+		[ -d "$_t5_d" ] || mkdir -p -m 0700 "$_t5_d" 2>/dev/null || return 1
+		_t5_s=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' | sed 's/..../&:/g; s/:$//')
+		printf '%s\n' "$_t5_s" | grep -qE "$_t5_re" || return 1
+		rm -f "$_t5_f.new"
+		if ! (umask 077; printf '%s\n' "$_t5_s" > "$_t5_f.new") || ! mv -f "$_t5_f.new" "$_t5_f"; then
+			rm -f "$_t5_f.new"
+			return 1
+		fi
+		log "ipv6: a stable secret made for this device's addresses"
+	fi
+	secret=$_t5_s
 }
 
 # t5_wifi_mac <iface>: the Echo Spot's bcmdhd comes up with Broadcom's placeholder address
@@ -617,18 +661,38 @@ t5_wifi_up() {
 	[ "$mod" = builtin ] && t5_wifi_country
 	# The address: fixed when the setting says so (techo5-net, which falls back to DHCP if the fixed
 	# one does not work), else a lease.
-	if [ -x /usr/local/sbin/techo5-net ]; then
-		/usr/local/sbin/techo5-net up
+	# The lease client starts beside the wait below rather than before it (T5_DHCP_BG, #1063): run in the
+	# foreground it held this until a lease or its 10 tries of 3 s, and only then did the wait start.
+	# The wait is longer by those 30 s (T5_DHCP_TRIES_S), so no lease is waited for less than before.
+	if [ -x "${T5_NET:-/usr/local/sbin/techo5-net}" ]; then
+		T5_DHCP_BG=1 "${T5_NET:-/usr/local/sbin/techo5-net}" up
 	elif ! pidof udhcpc >/dev/null; then
-		udhcpc -i wlan0 -B -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > $(t5_tmp)/udhcpc.log 2>&1
+		(udhcpc -i wlan0 -B -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}") < /dev/null > $(t5_tmp)/udhcpc.log 2>&1 &
 	fi
-	n=0; while [ $n -lt ${WIFI_LEASE_WAIT:-30} ]; do
+	t5_lease_wait $(( ${WIFI_LEASE_WAIT:-30} + ${T5_DHCP_TRIES_S:-30} ))
+	case $? in
+	2) log "wifi: no IPv4 lease after ${T5_V6_GRACE:-5}s, but on IPv6; not waiting longer"; return 1 ;;
+	1) log "wifi: associated but no lease"; return 1 ;;
+	esac
+	log "wifi: $IP on wlan0"
+}
+
+# t5_lease_wait <seconds>: wait up to that long for an IPv4 address on wlan0, left in IP. Returns 0 with
+# one, 1 without. Only when the caller asks for it (T5_V6_EARLY=1, the normal boot in boot.sh), a
+# network with no IPv4 at all (#1063) ends the wait early, returning 2, once it is plainly IPv6 only:
+# an address and a route of its own (t5_ipv6_up), and still no lease after T5_V6_GRACE seconds (5),
+# which a router that hands out both has long answered by. The rescue initramfs and the keeper's
+# restarts wait for IPv4 as long as before. The lease client goes on in the background for a lease
+# that comes later.
+t5_lease_wait() {
+	IP=
+	n=0; while [ $n -lt "$1" ]; do
 		IP=$(ip -4 addr show wlan0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)
-		[ -n "$IP" ] && break
+		[ -n "$IP" ] && return 0
+		[ "${T5_V6_EARLY:-0}" = 1 ] && [ $n -ge ${T5_V6_GRACE:-5} ] && t5_ipv6_up wlan0 && return 2
 		sleep 1; n=$((n+1))
 	done
-	[ -n "$IP" ] || { log "wifi: associated but no lease"; return 1; }
-	log "wifi: $IP on wlan0"
+	return 1
 }
 
 # t5_wifi_load <module.ko>: load the Wi-Fi driver and wait for its wlan0.
@@ -670,6 +734,31 @@ t5_wifi_reset() {
 
 # t5_ip: the current IPv4 address on wlan0, empty if none.
 t5_ip() { ip -4 addr show wlan0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1; }
+
+# t5_ipv6_up [interface]: whether the interface is on an IPv6 network on its own: a global address (a
+# unique local one counts) that is in use - not temporary, deprecated, still being checked or failed -
+# and a default route out of it, as a router's advertisement gives. Read from the kernel's own lists
+# (/proc/net/if_inet6 and ipv6_route) rather than from ip's words, which busybox and iproute2 spell
+# differently. Only for a network with no IPv4 at all (#1063): see t5_ipv6_only.
+t5_ipv6_up() {
+	_t5_i=${1:-wlan0}
+	_t5_p=${T5_PROC_NET:-/proc/net}
+	awk -v i="$_t5_i" '
+	function hx(s,  n, k) { n = 0; s = tolower(s); for (k = 1; k <= length(s); k++) n = n * 16 + index("0123456789abcdef", substr(s, k, 1)) - 1; return n }
+	# Scope 00 is global; flags 01 temporary, 08 failed, 20 deprecated, 40 tentative.
+	$6 == i && $4 == "00" { f = hx($5); if (f % 2 == 0 && int(f / 8) % 2 == 0 && int(f / 32) % 2 == 0 && int(f / 64) % 2 == 0) ok = 1 }
+	END { exit !ok }' "$_t5_p/if_inet6" 2>/dev/null || return 1
+	awk -v i="$_t5_i" '$1 == "00000000000000000000000000000000" && $2 == "00" && $10 == i { ok = 1 } END { exit !ok }' \
+		"$_t5_p/ipv6_route" 2>/dev/null
+}
+
+# t5_ipv6_only [interface]: no IPv4 address on wlan0, but on IPv6 (t5_ipv6_up). A network that gives a
+# device no IPv4 lease at all is one it can still be reached on over IPv6 (#1063); the boot's lease wait
+# and the network keeper take this as a network, where they took any device without IPv4 as offline.
+# Anything with an IPv4 address never gets here.
+t5_ipv6_only() {
+	[ -z "$(t5_ip)" ] && t5_ipv6_up "${1:-wlan0}"
+}
 
 # t5_wifi_joined: whether the supplicant is associated. An address alone does not say so: a lease
 # stays on wlan0 after the link is lost, until it runs out.
@@ -858,8 +947,35 @@ t5_ntp() {
 		hwclock -w -u 2>/dev/null
 	fi
 	# Tells echod NTP has set the clock, so Home Assistant's time leaves it alone (feature/timezone).
-	: > /run/techo5/ntp-set 2>/dev/null
+	: > "${T5_RUN:-/run/techo5}/ntp-set" 2>/dev/null
 	log "clock: $(date)"
+}
+
+# t5_clock_start: the boot's clock, once there is a network (boot.sh): one bounded try, 15 s, not the 40
+# later tries get - a network that wants a sign-in on a web page lets no time server through until
+# somebody signs in - and then ntpd, which sets the clock when it can.
+t5_clock_start() {
+	NTP_WAIT=15
+	t5_ntp
+	unset NTP_WAIT
+	ntpd -S /etc/techo5/ntp-event.sh $(t5_ntp_peers) > /dev/null 2>&1
+}
+
+# t5_clock_keep: the network keeper's minute for the clock, on any network it takes as up (an IPv4
+# address, or IPv6 alone, #1063). When Wi-Fi takes longer than the boot script to come up, the clock is
+# set here: without it the clock stays years behind, and the update check, like anything that checks a
+# certificate, needs it right. A clock still before 2020 is one the running ntpd has never set: its
+# servers are not answering, so it is started again, and asks them afresh (#77). Each try is bounded
+# by t5_ntp's 40 s, once a minute at most.
+t5_clock_keep() {
+	if [ "$(date +%Y)" -lt 2020 ] && pidof ntpd >/dev/null; then
+		killall ntpd 2>/dev/null
+		sleep 1
+	fi
+	if ! pidof ntpd >/dev/null; then
+		t5_ntp
+		ntpd -S /etc/techo5/ntp-event.sh $(t5_ntp_peers) > /dev/null 2>&1
+	fi
 }
 
 # t5_dropbear <keydir> [extra args]: SSH on port 22 with host keys kept in

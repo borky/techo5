@@ -81,7 +81,8 @@ type extractSyscallEntry struct {
 // extractARM64AllowedSyscalls is the unconditional allow-list for the confined
 // Go parser child on ARM64 (Echo Show/Spot). No filesystem open, socket, exec,
 // ptrace, mount, or ioctl syscalls are permitted. mmap, mprotect, tgkill,
-// clone, and fcntl are restricted by conditional argument filters below.
+// clone, and fcntl are restricted by conditional argument filters below. prctl
+// is left out, as on 32-bit ARM (see extractARMAllowedSyscalls).
 var extractARM64AllowedSyscalls = []extractSyscallEntry{
 	{"read", arm64SysRead},
 	{"write", arm64SysWrite},
@@ -120,6 +121,9 @@ var extractARM64AllowedSyscalls = []extractSyscallEntry{
 // parser child on 32-bit ARM EABI (Echo Dots). No filesystem open, socket,
 // exec, ptrace, mount, or ioctl syscalls are permitted. mmap2, mprotect, tgkill,
 // clone, and fcntl/fcntl64 are restricted by conditional argument filters below.
+// prctl is left out: vendorwake-exec is built with the Go runtime's naming of
+// memory mappings off (cmd/vendorwake-exec/godebug.go), its only prctl after
+// confinement.
 var extractARMAllowedSyscalls = []extractSyscallEntry{
 	{"read", armSysRead},
 	{"write", armSysWrite},
@@ -130,6 +134,9 @@ var extractARMAllowedSyscalls = []extractSyscallEntry{
 	{"madvise", armSysMadvise},
 	{"brk", armSysBrk},
 	{"futex", armSysFutex},
+	// The Go runtime uses futex_time64 instead on kernels 5.1 and later (Show 8 2nd gen on 6.18); without
+	// it the child was killed on its first wait and the setup page said it could not read the file.
+	{"futex_time64", armSysFutexTime64},
 	{"rt_sigaction", armSysRtSigaction},
 	{"rt_sigprocmask", armSysRtSigprocmask},
 	{"rt_sigreturn", armSysRtSigreturn},

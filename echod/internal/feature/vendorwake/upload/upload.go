@@ -43,7 +43,6 @@ var (
 	helperPath   = sandbox.DefaultHelperPath
 	execPath     = sandbox.DefaultExecPath
 	currentBoard = func() string { return layout.Board }
-	storeDir     = vendorwake.StoreDir
 
 	// extractStartConfigOverride, when non-nil (tests only), customizes how
 	// StartExtractProcess launches the child subprocess.
@@ -107,6 +106,9 @@ var (
 	// ErrNoEngine is returned when the supplied image is for this board but does
 	// not contain Amazon's Pryon wake-word engine.
 	ErrNoEngine = errors.New("upload: no Amazon wake engine found in this file")
+	// ErrStoreNotReady is returned when the target device store directory is not
+	// mounted or ready for adoption on this board.
+	ErrStoreNotReady = errors.New("upload: device store is not ready")
 )
 
 // WrongBoardError wraps extract.ErrWrongBoard with the sanitized device name
@@ -193,17 +195,16 @@ func BoardFor(layoutBoard string) (string, bool) {
 // Offerable reports whether the setup page should offer browser-based Fire OS
 // wake-engine adoption on this unit.
 //
-// It is true when both the sandboxed helper and its launcher binary are present
-// on a supported Echo board. Unlike vendorwake.Offerable, it does not require
-// the Dot-only Fire OS adopt script: Shows and Spot use this path once the
-// helper ships, and Dots whose Fire OS partition was wiped also have it.
-//
-// The device store must be there too, as the Dot adopt script requires: a real
-// directory (not a symlink) holding the .techo5-store marker. On a unit whose
-// store did not mount, the owner is not asked for a gigabyte file that could
-// only fail at the end, or be adopted onto the bare mountpoint and lost at the
-// next reboot.
+// It is false on the Panel. On Echo builds it is true when both the sandboxed
+// helper and its launcher binary are present on a supported Echo board and the
+// board's device store is ready (on Dots, a real directory holding the
+// .techo5-store marker; on Shows and Spot, a writable /data store whose parent
+// directory exists). Unlike vendorwake.Offerable, it does not require the
+// Dot-only Fire OS adopt script or an already-adopted copy.
 func Offerable() bool {
+	if isPanel {
+		return false
+	}
 	if _, ok := BoardFor(currentBoard()); !ok {
 		return false
 	}
@@ -213,22 +214,7 @@ func Offerable() bool {
 			return false
 		}
 	}
-	return storeReady(storeDir)
-}
-
-// storeMarker is the file a TECHO5 store holds at its top (boot.sh, the Dot
-// adopt script).
-const storeMarker = ".techo5-store"
-
-// storeReady is whether dir is a real directory holding the store marker as a
-// regular file, neither of them a symlink.
-func storeReady(dir string) bool {
-	st, err := os.Lstat(dir)
-	if err != nil || !st.IsDir() {
-		return false
-	}
-	m, err := os.Lstat(filepath.Join(dir, storeMarker))
-	return err == nil && m.Mode().IsRegular()
+	return storeReady(vendorwake.StoreDir)
 }
 
 // activeJob enforces at most one upload adoption job at a time per unit.
@@ -280,6 +266,9 @@ func RunWithHooks(ctx context.Context, job *rangefeed.Job, board, store string, 
 	canonicalBoard, ok := BoardFor(board)
 	if !ok {
 		return vendorwake.Result{}, fmt.Errorf("%w: unsupported board %q", extract.ErrUnsupported, sanitizeLabel(board))
+	}
+	if !storeReady(store) {
+		return vendorwake.Result{}, fmt.Errorf("%w: %q", ErrStoreNotReady, store)
 	}
 
 	budget := DeviceBudget()
@@ -457,7 +446,7 @@ func DefaultFormatProgress(ev ProgressEvent) string {
 		}
 		return fmt.Sprintf("This is for %s.", ev.Device)
 	case StageReading:
-		return fmt.Sprintf("Reading %s of %s MB…", FormatMB(ev.Read), FormatMB(ev.Total))
+		return fmt.Sprintf("%s MB read so far…", FormatMB(ev.Read))
 	case StageCopying:
 		return "Copying the engine files…"
 	case StageVerifying:
@@ -721,7 +710,7 @@ func runSubprocessExtract(
 	budget MemoryBudget,
 	emit func(ProgressEvent),
 	fetched func() int64,
-) (string, string, error) {
+) (dev string, build string, err error) {
 	var startCfg sandbox.ExtractStartConfig
 	if extractStartConfigOverride != nil {
 		startCfg = extractStartConfigOverride()
@@ -771,6 +760,19 @@ func runSubprocessExtract(
 		proc.Kill()
 	})
 	defer stopKill()
+
+	// Watch the child's memory while it runs (memwatch.go); when the watch ends
+	// the job, its reason is what the job failed with.
+	mw := startMemWatch(extCtx, proc.PID(), budget.ChildMemoryBytes, func() {
+		extCancel()
+		proc.Kill()
+	})
+	defer func() {
+		mw.Stop()
+		if mwErr := mw.Err(); mwErr != nil && ctx.Err() == nil {
+			dev, build, err = "", "", mwErr
+		}
+	}()
 
 	memLimit := budget.ChildMemoryBytes
 	if memLimit <= 0 {

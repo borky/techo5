@@ -20,6 +20,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/vendorwake/upload"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/web"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
 
 func init() {
@@ -29,7 +30,6 @@ func init() {
 // Package hooks overridden in tests.
 var (
 	vendorWakeOfferable = upload.Offerable
-	vendorWakeStoreDir  = vendorwake.StoreDir
 	vendorWakeBoard     = func() string { return layout.Board }
 
 	vwTokenOnce sync.Once
@@ -211,7 +211,7 @@ func (f *Feature) vendorWakeUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	board := vendorWakeBoard()
-	store := vendorWakeStoreDir
+	store := vendorwake.StoreDir
 	locales := vendorWakeLocales()
 
 	srcOpts := upload.SourceOptions()
@@ -237,6 +237,15 @@ func (f *Feature) vendorWakeUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		adopted = res
 		touchSession()
+		// Register Amazon's wake word in the live library before asking Home Assistant
+		// to refresh, so a Show or Spot that booted without an adopted copy offers it
+		// right away without a reboot.
+		models().SetVendorWords([]wake.Model{{
+			ID:        vendorwake.WordID,
+			Phrase:    vendorwake.WordPhrase,
+			Languages: []string{"en"},
+			Kind:      wake.KindVendor,
+		}})
 		whenIdle.ask() // let Home Assistant refresh what wake words the device can hear
 		dev, _ := upload.BoardFor(board)
 		return rangefeed.Done{
@@ -270,7 +279,7 @@ func formatVendorWakeProgress(ev upload.ProgressEvent) string {
 		}
 		return trf("web_vw_identified_s", ev.Device)
 	case upload.StageReading:
-		return trf("web_vw_reading_s_s", upload.FormatMB(ev.Read), upload.FormatMB(ev.Total))
+		return trf("web_vw_read_s", upload.FormatMB(ev.Read))
 	case upload.StageCopying:
 		return tr("web_vw_copying")
 	case upload.StageVerifying:

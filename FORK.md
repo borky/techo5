@@ -8,10 +8,11 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` includes upstream through `8c58c1a1` (after v1.6.79). Stock volume curve,
-Residual echo suppressor and YouTube cast remain based on `243fb822` (with YouTube cast
-also updated on `develop`). Resources, the video stop fix and the Resources reconnect fix
-all come from upstream now.
+`develop` includes upstream through `34ffddbb` (after v1.6.80: the release's vendor wake work on
+the Echo Shows and the Spot, plus the stable IPv6 address and network keeper commits that
+followed). Stock volume curve, Residual echo suppressor and YouTube cast remain based on
+`243fb822` (with YouTube cast also updated on `develop`). Resources, the video stop fix and
+the Resources reconnect fix all come from upstream now.
 
 - **`main`**: a mirror of upstream's `main`, nothing else. Never commit to it. Bring it up to date with
   `git fetch upstream && git merge --ff-only upstream/main && git push origin main`.

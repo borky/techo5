@@ -24,11 +24,12 @@ const (
 	smallCacheBytes           int64 = 16 << 20  // 16 MiB
 	smallMaxOutstanding             = 4         // 4 concurrent range requests
 	smallMaxRangeRequestBytes       = 1 << 20   // 1 MiB per range request
-	smallChildMemoryBytes     int64 = 192 << 20 // 192 MiB child memory cap
+	smallChildMemoryBytes     int64 = 192 << 20 // 192 MiB child memory cap (see ChildMemoryBytes)
 
 	// Minimum headroom above staged tmpfs files, block cache, and child memory
-	// cap required in MemAvailable (and above staged tmpfs files in the staging
-	// filesystem, typically /run tmpfs).
+	// cap required in MemAvailable when a job starts (and above staged tmpfs
+	// files in the staging filesystem, typically /run tmpfs). While the job runs,
+	// it is ended if MemAvailable falls under half of this (memwatch.go).
 	resourceHeadroomBytes int64 = 64 << 20
 )
 
@@ -42,9 +43,13 @@ type MemoryBudget struct {
 	CacheBytes           int64
 	MaxOutstanding       int
 	MaxRangeRequestBytes int
-	ChildMemoryBytes     int64
-	MinFreeBytes         int64 // required MemAvailable: staging (tmpfs) + cache + child cap + headroom
-	MinStagingFreeBytes  int64 // required free space on stagingRoot: staging cap + headroom
+	// ChildMemoryBytes is the extractor child's memory cap: enforced by a memory
+	// cgroup where one is mounted, else by echod ending the job when the child's
+	// resident size passes it (memwatch.go). RLIMIT_AS, the fallback in the child,
+	// caps only address space (sandbox.ExtractAddressSpaceFactor times this).
+	ChildMemoryBytes    int64
+	MinFreeBytes        int64 // required MemAvailable at the start: staging (tmpfs) + cache + child cap + headroom
+	MinStagingFreeBytes int64 // required free space on stagingRoot: staging cap + headroom
 }
 
 // Package hooks overridden in tests.
@@ -60,7 +65,9 @@ var (
 // RAM is unknown (0), use the conservative small-RAM budget: 16 MiB cache, at
 // most 4 x 1 MiB in-flight range requests, and a 192 MiB child memory cap.
 // Larger units keep the default budgets. MinFreeBytes includes ChildMemoryBytes
-// alongside the unreclaimable tmpfs staging cap, block cache, and headroom.
+// alongside the unreclaimable tmpfs staging cap, block cache, and headroom; it is
+// checked once, when the job starts (CheckResources), and memwatch.go keeps the
+// child to its cap and the unit above half the headroom while the job runs.
 func BudgetForRAM(totalBytes, availBytes uint64) MemoryBudget {
 	stagingFree := extractproto.MaxTotalBytes + resourceHeadroomBytes
 	if totalBytes == 0 || totalBytes < smallRAMThreshold {
@@ -159,11 +166,37 @@ func readProcMemInfo() (totalBytes, availBytes uint64, ok bool) {
 }
 
 func parseProcMemInfo(r io.Reader) (totalBytes, availBytes uint64, ok bool) {
+	totalBytes, availBytes, hasTotal, hasAvail := parseMemInfoFields(r)
+	if !hasTotal && !hasAvail {
+		return 0, 0, false
+	}
+	return totalBytes, availBytes, true
+}
+
+// readProcMemAvailable is MemAvailable (or MemFree where the kernel has no
+// MemAvailable) alone, for the watch during a job: a meminfo that says neither
+// is no reading at all, never an available of zero.
+func readProcMemAvailable() (uint64, bool) {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	return parseProcMemAvailable(f)
+}
+
+func parseProcMemAvailable(r io.Reader) (uint64, bool) {
+	_, availBytes, _, hasAvail := parseMemInfoFields(r)
+	return availBytes, hasAvail
+}
+
+// parseMemInfoFields reads MemTotal and MemAvailable from /proc/meminfo, with
+// MemFree standing in for MemAvailable on kernels without it, and says which
+// of the two it found.
+func parseMemInfoFields(r io.Reader) (totalBytes, availBytes uint64, hasTotal, hasAvail bool) {
 	var (
-		hasTotal bool
-		hasAvail bool
-		memFree  uint64
-		hasFree  bool
+		memFree uint64
+		hasFree bool
 	)
 	sc := bufio.NewScanner(io.LimitReader(r, 64<<10))
 	for lines := 0; lines < 256 && sc.Scan(); lines++ {
@@ -188,10 +221,7 @@ func parseProcMemInfo(r io.Reader) (totalBytes, availBytes uint64, ok bool) {
 	if !hasAvail && hasFree {
 		availBytes, hasAvail = memFree, true
 	}
-	if !hasTotal && !hasAvail {
-		return 0, 0, false
-	}
-	return totalBytes, availBytes, true
+	return totalBytes, availBytes, hasTotal, hasAvail
 }
 
 func parseMemInfoKB(s string) (uint64, bool) {
