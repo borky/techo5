@@ -39,7 +39,8 @@ moves from "Waiting to go upstream" to "Merged upstream".
   about where Fire OS's step 15 is, so the same loudness needed a higher step and a flatter EQ bucket.
   Reviewed once; listened to on a device: as loud and full as Fire OS at the same step. Its setup page
   line is translated in every catalog (`web_speaker_stock_curve`), and the docs say Louder top volume
-  does nothing while it is on. Only the translation table needed recounting on the new base.
+  does nothing while it is on. Across upstream updates, only the translation table typically needs
+  recounting.
 
 - **Residual echo suppressor** (`feat/residual-echo-suppressor`, not yet proposed). After the
   built-in echo canceller, each frequency is turned down by the echo the filter predicted there times
@@ -51,10 +52,11 @@ moves from "Waiting to go upstream" to "Merged upstream".
   filter upstream now keeps behind `filterSlot` (the Echo Dot 5th gen's cascade); the switch is also
   listed in `docs/setup.md`'s Microphone settings. A second review there: a new filter length (speaker
   to jack) starts the suppressor's learning over, and canceling turned off ends a run, so turning it
-  back on fades from nothing stale. Run-ending and engine-change callers restart the suppressor alongside `resetStats`. Upstream's new
-  near-voice levels for the Echo Dot 2 (#948) apply to the call's voice check. The check measures
-  the filter's output before suppression or a fade, so it stays in time with the microphone and
-  reference. When a call uses WebRTC the suppressor is bypassed.
+  back on fades from nothing stale. Run-ending and engine-change callers restart the suppressor
+  alongside `resetStats`. Upstream's new near-voice levels for the Echo Dot 2 (#948) apply to the
+  call's voice check. The check measures the filter's output before suppression or a fade, so it
+  stays in time with the microphone and reference. When a call uses WebRTC the suppressor is
+  bypassed.
 
 ## Fork-only features
 
@@ -104,7 +106,8 @@ files it touches, so it can be carried across upstream updates.
     `page.go`, its words in `echod/internal/lib/locale/text_fork.go` (new, every language).
     Reviewed; the findings fixed in a separate commit.
   - *Limits:* "made for kids" and age-restricted videos are not handed out to that client; a phone
-    that cast once stays paired through YouTube. Tried on an Echo Show 5 1st gen (v1.6.70).
+    that cast once stays paired through YouTube. The phone discovers it over IPv4 SSDP only, so an
+    IPv6-only Wi-Fi never finds it. Tried on an Echo Show 5 1st gen (v1.6.70).
 
 ## Planned
 
