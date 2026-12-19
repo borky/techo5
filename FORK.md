@@ -75,13 +75,19 @@ files it touches, so it can be carried across upstream updates.
     pairing and on the session requests. A Show with an old id but no secret gets a new pair
     the first time Cast runs after the update. Select it again in the phone's Cast list.
     A phone launch can shorten the wait after a connection failure, but not a rate limit
-    or an authentication refusal. The video is resolved on the
-    Show as YouTube's `IOS_PRODUCER` client. The player takes separate MP4 picture and sound files
-    first, then HLS if no pair is offered. Separate picture and sound use software decoding
-    (`video/session.go`, `video/hw.go`); the hardware path takes one input. A new request cancels
-    the last lookup; its late answer
-    cannot replace or stop the new video. The receiver logs a local request number rather than
-    the video's id or title.
+    or an authentication refusal. Video resolution runs on an isolated `resolveClient`
+    (`DisableKeepAlives: true`, separate from Lounge's persistent connection) across a 4-client
+    fallback (`IOS_PRODUCER`, `IOS`, `ANDROID`, `ANDROID_VR`), caching `visitorData` only on
+    `OK` responses and clearing it on `LOGIN_REQUIRED`. The player takes separate MP4 picture and
+    sound files first, then progressive muxed H.264/AAC MP4, then HLS if none are offered.
+    Separate picture and sound use software decoding (`video/session.go`, `video/hw.go`); the
+    hardware path takes one input. A new request cancels the last lookup; its late answer
+    cannot replace or stop the new video. DIAL responses include `<link rel="run" href="run"/>`
+    while running and `<additionalData><screenId>`, and Lounge handles queue updates (`addVideo`,
+    `insertVideo`, `removeVideo`, `clearPlaylist`, `updatePlaylist`), `getPartyGamesMode`,
+    `setAutoplayMode`, `setPlaylistMode`, `setSubtitlesTrack` and `nowPlaying` progress updates.
+    The receiver logs only a local request number and fixed playability category codes rather
+    than video ids, titles or raw reasons.
   - *Why fork-only:* the stream resolving is what yt-dlp does, and YouTube changes it: it needs
     fixing when it breaks (`resolve.go` names where to look), which upstream may not want to carry.
   - *Turn it on:* on the setup page, **Screen → YouTube cast** (or the **YouTube cast** switch in
@@ -135,13 +141,25 @@ files it touches, so it can be carried across upstream updates.
       mid-gesture (~60 px travel) without waiting for finger lift, swallowing all remaining
       gestures (including follow-mode `Hold`/`Drag`/`Release`) from that contact until a fresh
       first-finger contact down.
-    - *GPU Dashboard, Cue light, Glow/Flip clocks & Weather:* 60 fps Drawn Dashboard scrolling
-      with tile press feedback (`dashVisMode` layout without mutating `r.h`, `onBackdrop` for
-      `card.glow` skins, live dimmers kept on CPU + `card_keep`); 60 fps Cue listening/thinking
-      light band (Rainbow and moving pages kept on CPU); GPU Glow clock (exact float64-modulo-2π
-      phases, per-minute foreground cache, alert badge preserved) and 60 fps Flip clock (blocked
-      under all overlays/drawers/style-name-tags, atlas reclaimed after flip); 30 fps weather
-      particles and glass droplets via `OP_FX_ITEMS`.
+    - *GPU Dashboard, Cue/EQ/Orb/Face/Rainbow, Camera, Pickers/Library, Volume, Controls, Media,
+      Glow/Flip clocks & Weather:* 60 fps Drawn Dashboard scrolling with tile press feedback
+      (`dashVisMode` layout without mutating `r.h`, `onBackdrop` for `card.glow` skins, live
+      dimmers kept on CPU + `card_keep`, bounded handle/header `t2` sampling); 60 fps voice-turn
+      Cue band, 32-band EQ & Orb (`gpu_turn_fork.go`), SDF Face visualizer (`gpu_face_fork.go`)
+      and settled Rainbow perimeter aura (`lib/rainbow/gpu_fork.go`, CPU entry/exit wave);
+      direct-frame GPU Live Camera view (`gpu_camera_fork.go`, 1-fps cached premultiplied chrome
+      overlay); 60 fps Settings/Drawer dropdown pickers & Music Library scrolling over the real
+      dimmed dashboard (`gpu_picker_fork.go`); 60 fps Volume HUD/slider (`gpu_volume_fork.go`),
+      Light Color / Fan speed sheets and Now Playing seekbar drags (`gpu_controls_fork.go`);
+      60 fps Slideshow photo crossfades, 30 fps weather-art screensaver particles and ping-pong
+      GPU Radar loop (`gpu_media_fork.go`, `home/slideshow_fork.go`); GPU Glow clock (exact
+      float64-modulo-2π phases, per-minute foreground cache, alert badge preserved) and 60 fps
+      Flip clock (blocked under all overlays/drawers/style-name-tags, atlas reclaimed after flip);
+      30 fps weather particles and glass droplets via `OP_FX_ITEMS`; toggleable live frame
+      profiler (`gpu_prof_fork.go`, off unless `/tmp/techo5-gpu-prof` exists).
+      `PresentFX` skips redundant pre-present `OP_SYNC`, and drawer/settings/dashboard shaders
+      skip background texture reads behind opaque pixels (`alpha >= 0.996`) with `GL_NEAREST`
+      for 1:1 panel overlays.
     - *Pipelined Adaptive Backlight:* on `kbase`+`fbdev` GPU helpers (`PresentsAhead()`), steady
       backlight-lift frames measure brightness in Go (`brightestRGB`) and use `PresentAhead`, while
       stepping frames remain synchronous before writing the backlight and DRM helpers keep
@@ -158,12 +176,16 @@ files it touches, so it can be carried across upstream updates.
   - *Files:* new `echod/internal/hardware/gpu/fx_fork.go`,
     `echod/internal/hardware/screen/fx_fork.go`, `fx_other_fork.go`,
     `echod/internal/feature/display/gpu_ui_fork.go`, `gpu_turn_fork.go`, `gpu_dash_fork.go`,
-    `gpu_clock_fork.go`, `gpu_edge_fork.go`, `perf_drawer_test.go`; minimal hooks and rendering
+    `gpu_clock_fork.go`, `gpu_edge_fork.go`, `gpu_picker_fork.go`, `gpu_volume_fork.go`,
+    `gpu_media_fork.go`, `gpu_controls_fork.go`, `gpu_camera_fork.go`, `gpu_face_fork.go`,
+    `gpu_prof_fork.go`, `perf_drawer_test.go`, `echod/internal/feature/home/slideshow_fork.go`,
+    `echod/internal/lib/rainbow/gpu_fork.go`, `gpu_fork_test.go`; minimal hooks and rendering
     speedups in `gpu.go`, `lift.go`, `screen_gpu.go`, `screen_gpu_test.go`, `display.go`,
     `drawn_cards.go`, `glass_fill.go`, `press.go`, `press_draw.go`, `press_page.go`, `render.go`,
-    `render_drawer.go`, `render_faces.go`, `render_night.go`, `render_sheet.go`, `sheet_widgets.go`,
-    `skin_cards.go`, `skin_frost.go`, `under_drawer.go`. Reviewed by Claude Opus across every
-    round; all must-fix findings addressed. Tried on an Echo Show 8 1st gen.
+    `render_camera.go`, `render_drawer.go`, `render_faces.go`, `render_night.go`,
+    `render_rainbow.go`, `render_sheet.go`, `render_slideshow.go`, `sheet_widgets.go`,
+    `skin_cards.go`, `skin_frost.go`, `under_drawer.go`. Reviewed across every round; all
+    must-fix findings addressed. Tried on an Echo Show 8 1st gen.
 
 ## Planned
 

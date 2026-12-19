@@ -14,33 +14,147 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 // Resolving: from a video's id to an address the player plays. The Show asks YouTube's player API
-// itself, as YouTube's iOS production app (IOS_PRODUCER) does: that client is answered with an HLS
-// manifest of H.264 renditions with no signature to work out and no token to show, so neither
-// JavaScript nor anything on another machine is needed. Each rendition is picture alone; the AAC sound
-// it is meant for is a stream of its own, the one its AUDIO group names (variants). It is
-// the part YouTube changes most: when it stops working, this is where to look first (the clients
-// yt-dlp keeps in yt_dlp/extractor/youtube/_base.py say what YouTube answers now).
+// itself, trying mobile/VR InnerTube clients in order (IOS_PRODUCER, IOS, ANDROID_VR) with a fresh
+// visitorData token and natural IP geolocation (no forced gl=US) so videos playable on a local phone
+// resolve without JS signature decryption or external helpers. Each adaptive rendition is picture
+// alone paired with its AAC audio stream; HLS manifests and muxed H.264/AAC progressive MP4 formats
+// serve as fallbacks.
 
-// client is the YouTube client the Show asks as.
-var client = struct {
+type ytClient struct {
 	name, version, num, ua string
 	ctx                    map[string]any
-}{
-	name: "IOS_PRODUCER", version: "0.147.945", num: "92",
-	ua: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-	ctx: map[string]any{
-		"clientName": "IOS_PRODUCER", "clientVersion": "0.147.945", "deviceMake": "Apple",
-		"deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "US",
-		"userAgent": "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+}
+
+// clients is the fallback order of InnerTube clients the Show asks as.
+var clients = []ytClient{
+	{
+		name: "IOS_PRODUCER", version: "0.147.945", num: "92",
+		ua: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+		ctx: map[string]any{
+			"clientName": "IOS_PRODUCER", "clientVersion": "0.147.945", "deviceMake": "Apple",
+			"deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en",
+			"userAgent": "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+		},
+	},
+	{
+		name: "IOS", version: "20.10.4", num: "5",
+		ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+		ctx: map[string]any{
+			"clientName": "IOS", "clientVersion": "20.10.4", "deviceMake": "Apple",
+			"deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en",
+			"userAgent": "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+		},
+	},
+	{
+		name: "ANDROID", version: "20.10.38", num: "3",
+		ua: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+		ctx: map[string]any{
+			"clientName": "ANDROID", "clientVersion": "20.10.38",
+			"androidSdkVersion": 34, "osName": "Android", "osVersion": "14", "hl": "en",
+			"userAgent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+		},
+	},
+	{
+		name: "ANDROID_VR", version: "1.65.10", num: "28",
+		ua: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+		ctx: map[string]any{
+			"clientName": "ANDROID_VR", "clientVersion": "1.65.10", "deviceMake": "Oculus",
+			"deviceModel": "Quest 3", "androidSdkVersion": 32, "osName": "Android", "osVersion": "12L", "hl": "en",
+			"userAgent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+		},
 	},
 }
 
-// playerURL is YouTube's player API; a variable for the tests.
-var playerURL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+// resolveClient uses isolated, non-keep-alive connections so video lookups never share Lounge's
+// persistent HTTP/2 connection to www.youtube.com and each fallback attempt lands on a fresh edge
+// connection instead of sticking to a bot-flagged one.
+var resolveClient = &http.Client{
+	Timeout: 30 * time.Second,
+	Transport: &http.Transport{
+		DisableKeepAlives: true,
+	},
+}
+
+const defaultPlayerURL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+
+// playerURL and visitorURL are YouTube's InnerTube endpoints; variables for tests.
+var (
+	playerURL  = defaultPlayerURL
+	visitorURL = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false"
+)
+
+var visitorCache struct {
+	mu sync.Mutex
+	id string
+	at time.Time
+}
+
+const visitorTTL = 30 * time.Minute
+
+func fetchFreshVisitorData(ctx context.Context) string {
+	if playerURL != defaultPlayerURL {
+		return ""
+	}
+	body := []byte(`{"context":{"client":{"clientName":"IOS","clientVersion":"20.10.4"}}}`)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, visitorURL, bytes.NewReader(body))
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Youtube-Client-Name", "5")
+	req.Header.Set("X-Youtube-Client-Version", "20.10.4")
+	b, err := request(resolveClient, req)
+	if err != nil {
+		return ""
+	}
+	var resp struct {
+		Context struct {
+			VisitorData string `json:"visitorData"`
+		} `json:"responseContext"`
+	}
+	if json.Unmarshal(b, &resp) != nil || resp.Context.VisitorData == "" {
+		return ""
+	}
+	return resp.Context.VisitorData
+}
+
+func getVisitorData(ctx context.Context) string {
+	if playerURL != defaultPlayerURL {
+		return ""
+	}
+	visitorCache.mu.Lock()
+	if visitorCache.id != "" && time.Since(visitorCache.at) < visitorTTL {
+		id := visitorCache.id
+		visitorCache.mu.Unlock()
+		return id
+	}
+	visitorCache.mu.Unlock()
+	id := fetchFreshVisitorData(ctx)
+	saveVisitorData(id)
+	return id
+}
+
+func saveVisitorData(id string) {
+	if id == "" {
+		return
+	}
+	visitorCache.mu.Lock()
+	visitorCache.id = id
+	visitorCache.at = time.Now()
+	visitorCache.mu.Unlock()
+}
+
+func clearVisitorData() {
+	visitorCache.mu.Lock()
+	visitorCache.id = ""
+	visitorCache.at = time.Time{}
+	visitorCache.mu.Unlock()
+}
 
 // stream is what the player is given: the address of the one rendition chosen, what the video is
 // called, and how long it runs.
@@ -70,33 +184,124 @@ type variant struct {
 var videoIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
 
 // errNotPlayable is a video YouTube will not hand this client (made for kids, age-restricted, private,
-// live only to signed-in viewers): its reason is said with it.
+// live only to signed-in viewers): its safe status category is carried in playabilityErr.
 var errNotPlayable = errors.New("ytcast: YouTube will not play this video here")
 
-// resolve is the rendition of the video id to play.
+// playabilityErr wraps errNotPlayable with a safe, fixed diagnostic code (never video IDs, titles,
+// URLs, or free-form server strings) so logs show why playback was refused without leaking data.
+type playabilityErr struct {
+	code string
+}
+
+func (e playabilityErr) Error() string { return errNotPlayable.Error() + ": " + e.code }
+func (e playabilityErr) Unwrap() error { return errNotPlayable }
+
+func safePlayabilityCode(status string) string {
+	switch status {
+	case "LOGIN_REQUIRED":
+		return "login_required"
+	case "UNPLAYABLE":
+		return "unplayable"
+	case "AGE_CHECK_REQUIRED", "AGE_VERIFICATION_REQUIRED":
+		return "age_restricted"
+	case "LIVE_STREAM_OFFLINE":
+		return "live_offline"
+	case "CONTENT_CHECK_REQUIRED":
+		return "content_check"
+	case "ERROR":
+		return "error"
+	default:
+		return "refused"
+	}
+}
+
+// resolve is the rendition of the video id to play, trying each configured InnerTube client in turn
+// on isolated connections so an intermittent bot-flagged edge or visitor token never poisons retries.
 func resolve(ctx context.Context, id string) (stream, error) {
 	if !videoIDRe.MatchString(id) {
 		return stream{}, fmt.Errorf("ytcast: not a video id: %q", id)
 	}
-	body, _ := json.Marshal(map[string]any{"context": map[string]any{"client": client.ctx}, "videoId": id,
+	var lastErr error
+	try := func(cl ytClient, vd string) (stream, bool, error) {
+		st, err := resolveWith(ctx, id, cl, vd)
+		if err == nil {
+			return st, true, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return stream{}, false, err
+		}
+		var pe playabilityErr
+		if errors.As(err, &pe) && pe.code == "login_required" {
+			clearVisitorData()
+		}
+		var hf *httpFailure
+		if !errors.Is(err, errNotPlayable) && !(errors.As(err, &hf) && (hf.code == http.StatusForbidden || hf.code == http.StatusBadRequest)) {
+			return stream{}, false, err
+		}
+		return stream{}, false, nil
+	}
+
+	// First try IOS_PRODUCER cleanly without visitorData (fast, no extra round-trip).
+	if st, ok, fatal := try(clients[0], ""); ok {
+		return st, nil
+	} else if fatal != nil {
+		return stream{}, fatal
+	}
+	// On refusal (including intermittent LOGIN_REQUIRED), retry on fresh connections with a fresh
+	// visitorData token across all configured clients (IOS_PRODUCER, IOS, ANDROID, ANDROID_VR).
+	vd := getVisitorData(ctx)
+	for i, cl := range clients {
+		if i == 0 && vd == "" {
+			// Already tried clients[0] without visitorData above (e.g. in tests with overridden playerURL).
+			continue
+		}
+		if st, ok, fatal := try(cl, vd); ok {
+			return st, nil
+		} else if fatal != nil {
+			return stream{}, fatal
+		}
+		// Refresh visitorData if the previous attempt got LOGIN_REQUIRED and cleared the cache.
+		if vd != "" {
+			vd = getVisitorData(ctx)
+		}
+	}
+	return stream{}, lastErr
+}
+
+func resolveWith(ctx context.Context, id string, cl ytClient, vd string) (stream, error) {
+	cctx := make(map[string]any, len(cl.ctx)+1)
+	for k, v := range cl.ctx {
+		cctx[k] = v
+	}
+	if vd != "" {
+		cctx["visitorData"] = vd
+	}
+	body, _ := json.Marshal(map[string]any{"context": map[string]any{"client": cctx}, "videoId": id,
 		"contentCheckOk": true, "racyCheckOk": true})
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, playerURL, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", client.ua)
-	req.Header.Set("X-Youtube-Client-Name", client.num)
-	req.Header.Set("X-Youtube-Client-Version", client.version)
+	req.Header.Set("User-Agent", cl.ua)
+	req.Header.Set("X-Youtube-Client-Name", cl.num)
+	req.Header.Set("X-Youtube-Client-Version", cl.version)
 	req.Header.Set("Origin", "https://www.youtube.com")
-	b, err := do(req)
+	if vd != "" {
+		req.Header.Set("X-Goog-Visitor-Id", vd)
+	}
+	b, err := request(resolveClient, req)
 	if err != nil {
 		return stream{}, err
 	}
 	var p struct {
+		Context struct {
+			VisitorData string `json:"visitorData"`
+		} `json:"responseContext"`
 		Playability struct {
 			Status string `json:"status"`
-			Reason string `json:"reason"`
 		} `json:"playabilityStatus"`
 		Streaming struct {
 			HLS      string     `json:"hlsManifestUrl"`
+			Formats  []mp4Track `json:"formats"`
 			Adaptive []mp4Track `json:"adaptiveFormats"`
 		} `json:"streamingData"`
 		Details struct {
@@ -108,29 +313,58 @@ func resolve(ctx context.Context, id string) (stream, error) {
 		return stream{}, err
 	}
 	if p.Playability.Status != "OK" {
-		return stream{}, fmt.Errorf("%w: %s %s", errNotPlayable, p.Playability.Status, p.Playability.Reason)
+		return stream{}, playabilityErr{code: safePlayabilityCode(p.Playability.Status)}
+	}
+	if p.Context.VisitorData != "" {
+		saveVisitorData(p.Context.VisitorData)
 	}
 	secs, _ := strconv.Atoi(p.Details.Length)
 	dur := time.Duration(secs) * time.Second
-	// The files first: one for the picture and one for the sound, which the player moves through by
-	// asking for parts of them. YouTube's HLS playlists are the second choice: for some videos the
-	// renditions they list answer 404.
+	// Adaptive MP4 files first: one for picture and one for sound.
 	if v, a, ok := chooseFiles(p.Streaming.Adaptive); ok {
 		return stream{url: v.URL, audio: a.URL, title: p.Details.Title, dur: dur,
 			pick: variant{height: v.Height, fps: float64(v.FPS), codecs: v.MimeType}}, nil
 	}
-	if p.Streaming.HLS == "" {
-		return stream{}, fmt.Errorf("%w: no stream offered", errNotPlayable)
+	// HLS master playlist second (common for live streams and some iOS responses).
+	if p.Streaming.HLS != "" {
+		vs, err := manifest(ctx, p.Streaming.HLS, cl.ua)
+		if err == nil {
+			if v, ok := choose(vs); ok {
+				return stream{url: v.url, audio: v.audio, title: p.Details.Title, dur: dur, pick: v}, nil
+			}
+		} else if ctx.Err() != nil {
+			return stream{}, err
+		}
 	}
-	vs, err := manifest(ctx, p.Streaming.HLS)
-	if err != nil {
-		return stream{}, err
+	// Muxed progressive H.264/AAC MP4 (e.g. format 18) as a final fallback.
+	if v, ok := chooseMuxed(p.Streaming.Formats); ok {
+		return stream{url: v.URL, title: p.Details.Title, dur: dur,
+			pick: variant{height: v.Height, fps: float64(v.FPS), codecs: v.MimeType}}, nil
 	}
-	v, ok := choose(vs)
+	if p.Streaming.HLS == "" && len(p.Streaming.Adaptive) == 0 && len(p.Streaming.Formats) == 0 {
+		return stream{}, playabilityErr{code: "no_stream"}
+	}
+	return stream{}, playabilityErr{code: "no_h264"}
+}
+
+// chooseMuxed picks the best progressive H.264+AAC MP4 stream (contains both video and audio).
+func chooseMuxed(ts []mp4Track) (mp4Track, bool) {
+	var pics []variant
+	byURL := map[string]mp4Track{}
+	for _, t := range ts {
+		if t.URL == "" {
+			continue
+		}
+		if strings.HasPrefix(t.MimeType, "video/mp4") && strings.Contains(t.MimeType, "avc1") && strings.Contains(t.MimeType, "mp4a") {
+			pics = append(pics, variant{url: t.URL, height: t.Height, fps: float64(t.FPS), bw: t.Bitrate, codecs: "avc1,mp4a"})
+			byURL[t.URL] = t
+		}
+	}
+	v, ok := choose(pics)
 	if !ok {
-		return stream{}, fmt.Errorf("%w: no H.264 rendition", errNotPlayable)
+		return mp4Track{}, false
 	}
-	return stream{url: v.url, audio: v.audio, title: p.Details.Title, dur: dur, pick: v}, nil
+	return byURL[v.url], true
 }
 
 // mp4Track is one of the player API's adaptive formats: a file of picture alone or sound alone.
@@ -171,9 +405,9 @@ func chooseFiles(ts []mp4Track) (video, sound mp4Track, ok bool) {
 }
 
 // manifest is the renditions an HLS master playlist lists.
-func manifest(ctx context.Context, u string) ([]variant, error) {
+func manifest(ctx context.Context, u, ua string) ([]variant, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	req.Header.Set("User-Agent", client.ua)
+	req.Header.Set("User-Agent", ua)
 	b, err := do(req)
 	if err != nil {
 		return nil, err

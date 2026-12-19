@@ -48,6 +48,8 @@ type playback struct {
 	queue   []string // the videos' ids, in the phones' order
 	index   int      // which of them is up
 	list    string   // the phones' id for the queue
+	ctt     string   // click-tracking token echoed in nowPlaying when sent by the phone
+	params  string   // playlist params echoed in nowPlaying when sent by the phone
 	id      string   // the video up, by YouTube's id; "" for none
 	vid     uint64   // the player's id for it, once the player has it
 	cpn     string   // a nonce the phones tell one playing from another by
@@ -113,8 +115,12 @@ func (f *Feature) stopOwn() {
 func (f *Feature) setPlaylist(fl map[string]string) {
 	id := fl["videoId"]
 	queue := splitIDs(fl["videoIds"])
-	index, _ := strconv.Atoi(fl["currentIndex"])
-	if len(queue) == 0 && id != "" {
+	idxStr := fl["currentIndex"]
+	if idxStr == "" {
+		idxStr = fl["index"]
+	}
+	index, _ := strconv.Atoi(idxStr)
+	if len(queue) == 0 && id != "" && videoIDRe.MatchString(id) {
 		queue, index = []string{id}, 0
 	}
 	if index < 0 || index >= len(queue) || (id != "" && queue[index] != id) {
@@ -122,6 +128,7 @@ func (f *Feature) setPlaylist(fl map[string]string) {
 	}
 	start := seconds(fl["currentTime"])
 	f.pb.queue, f.pb.index, f.pb.list = queue, index, fl["listId"]
+	f.pb.ctt, f.pb.params = fl["ctt"], fl["params"]
 	if len(queue) == 0 {
 		f.stopOwn()
 		return
@@ -129,15 +136,76 @@ func (f *Feature) setPlaylist(fl map[string]string) {
 	f.playIndex(index, start)
 }
 
-// updatePlaylist is the queue changed on a phone: what plays plays on.
+// updatePlaylist is the queue changed on a phone: what plays plays on unless the phone named a new
+// video to switch to.
 func (f *Feature) updatePlaylist(fl map[string]string) {
 	queue := splitIDs(fl["videoIds"])
 	f.pb.queue, f.pb.list = queue, fl["listId"]
+	if v, ok := fl["params"]; ok {
+		f.pb.params = v
+	}
+	if v, ok := fl["ctt"]; ok {
+		f.pb.ctt = v
+	}
+	if id := strings.TrimSpace(fl["videoId"]); videoIDRe.MatchString(id) && id != f.pb.id {
+		if i := indexOf(queue, id); i >= 0 {
+			f.playIndex(i, seconds(fl["currentTime"]))
+			return
+		}
+	}
 	if i := indexOf(queue, f.pb.id); i >= 0 {
 		f.pb.index = i
 	} else if f.pb.ended {
 		// The ended video was taken off the queue: there is nothing left to play again.
 		f.stopped()
+	}
+	f.tell(f.navMessage())
+}
+
+// addVideo appends a video to the queue (or inserts it right after the current video when next is
+// true), starting playback if nothing is currently playing.
+func (f *Feature) addVideo(id string, next bool) {
+	id = strings.TrimSpace(id)
+	if !videoIDRe.MatchString(id) {
+		return
+	}
+	if len(f.pb.queue) == 0 || f.pb.id == "" || f.pb.ended {
+		f.pb.queue = append(f.pb.queue, id)
+		f.playIndex(len(f.pb.queue)-1, 0)
+		return
+	}
+	if next && f.pb.index >= 0 && f.pb.index < len(f.pb.queue) {
+		at := f.pb.index + 1
+		f.pb.queue = append(f.pb.queue, "")
+		copy(f.pb.queue[at+1:], f.pb.queue[at:])
+		f.pb.queue[at] = id
+	} else {
+		f.pb.queue = append(f.pb.queue, id)
+	}
+	f.tell(f.navMessage())
+}
+
+// removeVideo drops id from the queue, keeping index pointed at the video still playing.
+func (f *Feature) removeVideo(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	out := f.pb.queue[:0]
+	for _, x := range f.pb.queue {
+		if x != id {
+			out = append(out, x)
+		}
+	}
+	f.pb.queue = out
+	if i := indexOf(f.pb.queue, f.pb.id); i >= 0 {
+		f.pb.index = i
+	} else if f.pb.ended {
+		f.stopped()
+	} else {
+		// Active video removed from queue while still playing: step index back one slot so
+		// "next" advances to the item that shifted into its place.
+		f.pb.index = max(-1, min(f.pb.index-1, len(f.pb.queue)-1))
 	}
 	f.tell(f.navMessage())
 }
@@ -215,6 +283,7 @@ func (f *Feature) stopped() {
 		f.pb.cancel = nil
 	}
 	f.pb.id, f.pb.vid = "", 0
+	f.pb.ctt, f.pb.params = "", ""
 	f.pb.dur = 0
 	f.pb.ended = false
 	f.pb.lastPhase = ""
@@ -265,6 +334,7 @@ func (f *Feature) videoChangedLocked() {
 		}
 		f.tell(out...)
 		if hasNext {
+			f.pb.ctt, f.pb.params = "", ""
 			f.playIndex(next, 0)
 		}
 		return
@@ -283,7 +353,12 @@ func (f *Feature) videoChangedLocked() {
 	changed := st.Phase != f.pb.lastPhase
 	f.pb.lastPhase = st.Phase
 	if changed {
-		f.tell(f.stateMsg(phaseState(st.Phase), st.Pos, st.Dur))
+		pstate := phaseState(st.Phase)
+		if st.Phase == video.Playing {
+			f.tell(f.nowPlaying(pstate, st.Pos, st.Dur), f.stateMsg(pstate, st.Pos, st.Dur))
+		} else {
+			f.tell(f.stateMsg(pstate, st.Pos, st.Dur))
+		}
 	}
 }
 
@@ -292,7 +367,7 @@ func (f *Feature) keepTelling(ctx context.Context) {
 	for after(ctx, tellEvery) {
 		f.pb.mu.Lock()
 		if st, ok := f.ours(); ok && st.Phase == video.Playing {
-			f.tell(f.stateMsg(stPlaying, st.Pos, st.Dur))
+			f.tell(f.nowPlaying(stPlaying, st.Pos, st.Dur), f.stateMsg(stPlaying, st.Pos, st.Dur))
 		}
 		f.pb.mu.Unlock()
 	}
@@ -313,7 +388,7 @@ func phaseState(p video.Phase) int {
 // stateMsg is onStateChange: where the video is.
 func (f *Feature) stateMsg(state int, pos, dur time.Duration) outgoing {
 	cpn := f.pb.cpn
-	return outgoing{"onStateChange", map[string]string{
+	fl := map[string]string{
 		"state":             strconv.Itoa(state),
 		"currentTime":       secs(pos),
 		"duration":          secs(dur),
@@ -321,7 +396,11 @@ func (f *Feature) stateMsg(state int, pos, dur time.Duration) outgoing {
 		"seekableStartTime": "0",
 		"seekableEndTime":   secs(dur),
 		"cpn":               cpn,
-	}}
+	}
+	if state == stPlaying || state == stPaused {
+		fl["playabilityStatus"] = "OK"
+	}
+	return outgoing{"onStateChange", fl}
 }
 
 // nowPlaying is what is up and where it is, or nothing.
@@ -343,6 +422,22 @@ func (f *Feature) nowPlaying(state int, pos, dur time.Duration) outgoing {
 	if f.pb.list != "" {
 		fl["listId"] = f.pb.list
 	}
+	if f.pb.ctt != "" {
+		fl["ctt"] = f.pb.ctt
+	}
+	if f.pb.params != "" {
+		fl["params"] = f.pb.params
+	}
+	if state == stPlaying || state == stPaused {
+		fl["playabilityStatus"] = "OK"
+	}
+	fl["allowLike"] = "true"
+	fl["allowDislike"] = "true"
+	if len(f.pb.queue) > 0 {
+		fl["mdxExpandedReceiverVideoIdList"] = strings.Join(f.pb.queue, ",")
+	} else {
+		fl["mdxExpandedReceiverVideoIdList"] = f.pb.id
+	}
 	return outgoing{"nowPlaying", fl}
 }
 
@@ -359,6 +454,21 @@ func (f *Feature) nowPlayingNow() outgoing {
 		return f.nowPlaying(stIdle, 0, 0)
 	}
 	return f.nowPlaying(phaseState(st.Phase), st.Pos, st.Dur)
+}
+
+// autoplayMessage reports that TV-side autoplay is unsupported (matches yt-cast-receiver).
+func (f *Feature) autoplayMessage() outgoing {
+	return outgoing{"onAutoplayModeChanged", map[string]string{"autoplayMode": "UNSUPPORTED"}}
+}
+
+// playlistModeMessage reports shuffle/loop disabled (matches TVHTML5).
+func (f *Feature) playlistModeMessage() outgoing {
+	return outgoing{"onPlaylistModeChanged", map[string]string{"shuffleEnabled": "false", "loopEnabled": "false"}}
+}
+
+// playbackSpeedMessage reports normal 1x speed (matches TVHTML5).
+func (f *Feature) playbackSpeedMessage() outgoing {
+	return outgoing{"onPlaybackSpeedChanged", map[string]string{"playbackSpeed": "1"}}
 }
 
 // navMessage is whether the queue has a video before and after the one up.
@@ -388,6 +498,18 @@ func (f *Feature) command(m message) {
 		f.setPlaylist(fl)
 	case "updatePlaylist":
 		f.updatePlaylist(fl)
+	case "addVideo":
+		f.addVideo(fl["videoId"], false)
+	case "insertVideo":
+		f.addVideo(fl["videoId"], true)
+	case "removeVideo":
+		f.removeVideo(fl["videoId"])
+	case "clearPlaylist":
+		f.pb.queue, f.pb.index = nil, 0
+		if f.pb.ended {
+			f.stopped()
+		}
+		f.tell(f.navMessage())
 	case "play":
 		if st, ok := f.ours(); ok {
 			f.pb.player.ResumeID(st.ID)
@@ -411,6 +533,7 @@ func (f *Feature) command(m message) {
 			slog.Info("ytcast: a seek was not made", "reason", failure(err))
 			return
 		}
+		f.pb.lastPhase = video.Loading
 		f.tell(f.stateMsg(stLoading, to, st.Dur))
 	case "stopVideo":
 		f.stopOwn()
@@ -419,6 +542,7 @@ func (f *Feature) command(m message) {
 		if m.name == "previous" {
 			i = f.pb.index - 1
 		}
+		f.pb.ctt, f.pb.params = "", ""
 		f.playIndex(i, 0)
 	case "setVolume":
 		v, err := strconv.Atoi(fl["volume"])
@@ -431,6 +555,22 @@ func (f *Feature) command(m message) {
 		f.tell(volumeMessage())
 	case "getNowPlaying":
 		f.tell(f.nowPlayingNow())
+	case "getPartyGamesMode":
+		f.tell(outgoing{"onPartyGamesModeChanged", map[string]string{"isActive": "false"}})
+	case "setAutoplayMode":
+		f.tell(f.autoplayMessage())
+	case "setPlaylistMode":
+		f.tell(f.playlistModeMessage())
+	case "getPlaybackSpeed":
+		f.tell(f.playbackSpeedMessage())
+	case "setPlaybackSpeed":
+		if sp := strings.TrimSpace(fl["playbackSpeed"]); sp != "" {
+			f.tell(outgoing{"onPlaybackSpeedChanged", map[string]string{"playbackSpeed": sp}})
+		} else {
+			f.tell(f.playbackSpeedMessage())
+		}
+	case "getSubtitlesTrack", "setSubtitlesTrack":
+		f.tell(outgoing{"onSubtitlesTrackChanged", map[string]string{}})
 	default:
 		slog.Debug("ytcast: lounge command ignored", "message", m.name)
 	}

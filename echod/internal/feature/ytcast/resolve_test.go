@@ -3,8 +3,16 @@
 package ytcast
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 const master = `#EXTM3U
@@ -59,5 +67,131 @@ func TestSplitIDsAndSeconds(t *testing.T) {
 	}
 	if seconds("74.5").Milliseconds() != 74500 || seconds("x") != 0 || seconds("-3") != 0 {
 		t.Fatal("seconds")
+	}
+}
+
+// The player API is asked as IOS_PRODUCER, then IOS, then ANDROID_VR, each with a fresh request and
+// no forced gl=US. A client that is refused (LOGIN_REQUIRED, UNPLAYABLE) hands over to the next;
+// a muxed H.264/AAC progressive MP4 in streamingData.formats plays with no separate audio stream.
+func TestResolveMultiClientFallbackAndMuxed(t *testing.T) {
+	const muxedURL = "https://example.invalid/muxed-18.mp4"
+
+	t.Run("fallback to a muxed format", func(t *testing.T) {
+		var mu sync.Mutex
+		var bodies []map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			var req map[string]any
+			_ = json.Unmarshal(b, &req)
+			mu.Lock()
+			bodies = append(bodies, req)
+			mu.Unlock()
+			ctx, _ := req["context"].(map[string]any)
+			client, _ := ctx["client"].(map[string]any)
+			switch client["clientName"] {
+			case "IOS_PRODUCER":
+				_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}`))
+			case "IOS":
+				_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"UNPLAYABLE","reason":"This video is unavailable"}}`))
+			case "ANDROID":
+				_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}`))
+			case "ANDROID_VR":
+				_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"OK"},` +
+					`"videoDetails":{"title":"Muxed video","lengthSeconds":"74"},` +
+					`"streamingData":{"formats":[{"url":"` + muxedURL +
+					`","mimeType":"video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"","height":360,"fps":30,"bitrate":900000}]}}`))
+			default:
+				t.Errorf("unexpected client asked: %v", client["clientName"])
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+		old := playerURL
+		playerURL = srv.URL
+		t.Cleanup(func() { playerURL = old })
+
+		st, err := resolve(context.Background(), "abcdefghijk")
+		if err != nil {
+			t.Fatalf("resolve = %v, want the muxed stream", err)
+		}
+		if st.url != muxedURL {
+			t.Fatalf("resolve stream url = %q, want %q", st.url, muxedURL)
+		}
+		if st.audio != "" {
+			t.Fatalf("resolve stream audio = %q, want empty (the muxed file carries its own sound)", st.audio)
+		}
+		if st.title != "Muxed video" || st.dur != 74*time.Second {
+			t.Fatalf("resolve stream title/dur = %q %v, want %q 74s", st.title, st.dur, "Muxed video")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(bodies) != 4 {
+			t.Fatalf("%d player requests, want one per client (4)", len(bodies))
+		}
+		for i, req := range bodies {
+			ctx, _ := req["context"].(map[string]any)
+			client, _ := ctx["client"].(map[string]any)
+			if _, has := client["gl"]; has {
+				t.Fatalf("request %d forced a gl field: %v", i, client["gl"])
+			}
+			if _, has := req["gl"]; has {
+				t.Fatalf("request %d sent a top-level gl field: %v", i, req["gl"])
+			}
+		}
+	})
+
+	t.Run("a refused video leaks nothing", func(t *testing.T) {
+		var mu sync.Mutex
+		n := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			n++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"SECRET_REASON_TOKEN"}}`))
+		}))
+		defer srv.Close()
+		old := playerURL
+		playerURL = srv.URL
+		t.Cleanup(func() { playerURL = old })
+
+		_, err := resolve(context.Background(), "abcdefghijk")
+		if !errors.Is(err, errNotPlayable) {
+			t.Fatalf("resolve err = %v, want errNotPlayable", err)
+		}
+		if got := failure(err); got != "unavailable (login_required)" {
+			t.Fatalf("failure(err) = %q, want %q", got, "unavailable (login_required)")
+		}
+		if strings.Contains(err.Error(), "SECRET_REASON_TOKEN") || strings.Contains(failure(err), "SECRET_REASON_TOKEN") {
+			t.Fatalf("the server's reason leaked: err = %q, failure = %q", err.Error(), failure(err))
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if n != 4 {
+			t.Fatalf("%d player requests, want all 4 clients tried", n)
+		}
+	})
+}
+
+// chooseMuxed takes only progressive H.264+AAC MP4 formats with a URL of their own: an empty URL,
+// a codec without avc1 or without mp4a, and a sound-alone file are all passed over, and the tallest
+// that fits the player's ceiling is chosen.
+func TestChooseMuxed(t *testing.T) {
+	tracks := []mp4Track{
+		{URL: "", MimeType: `video/mp4; codecs="avc1.42001E, mp4a.40.2"`, Height: 720, FPS: 30, Bitrate: 9e6}, // no URL: skipped
+		{URL: "https://example.invalid/vp9.mp4", MimeType: `video/mp4; codecs="vp9, mp4a.40.2"`, Height: 720, FPS: 30},
+		{URL: "https://example.invalid/opus.mp4", MimeType: `video/mp4; codecs="avc1.42001E, opus"`, Height: 720, FPS: 30},
+		{URL: "https://example.invalid/audio.mp4", MimeType: `audio/mp4; codecs="mp4a.40.2"`, Bitrate: 128000},
+		{URL: "https://example.invalid/muxed-360.mp4", MimeType: `video/mp4; codecs="avc1.4D401E, mp4a.40.2"`, Height: 360, FPS: 30, Bitrate: 400000},
+		{URL: "https://example.invalid/muxed-720.mp4", MimeType: `video/mp4; codecs="avc1.4D401F, mp4a.40.2"`, Height: 720, FPS: 30, Bitrate: 1500000},
+	}
+	v, ok := chooseMuxed(tracks)
+	if !ok || v.URL != "https://example.invalid/muxed-720.mp4" || v.Height != 720 {
+		t.Fatalf("chooseMuxed = %+v, %v", v, ok)
+	}
+	if _, ok := chooseMuxed(nil); ok {
+		t.Fatal("chooseMuxed found a stream in nothing")
+	}
+	if _, ok := chooseMuxed(tracks[:4]); ok {
+		t.Fatal("chooseMuxed picked a URL-less, non-avc1, non-mp4a or sound-alone format")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -354,5 +355,156 @@ func TestStoppedForgetsTheEnd(t *testing.T) {
 	f.stopped()
 	if f.pb.ended || f.pb.lastPhase != "" {
 		t.Fatalf("ended %v, phase %q", f.pb.ended, f.pb.lastPhase)
+	}
+}
+
+// The queue commands: a video added with nothing up starts playing, an added one joins the queue,
+// an inserted one goes right after the video up, a removed one leaves index on the video still up,
+// and a cleared queue leaves the screen alone. setPlaylist takes index when currentIndex is absent
+// and keeps ctt and params for the phones; updatePlaylist switches to a video named in the queue.
+func TestQueueCommandsAndPlaylistSwitch(t *testing.T) {
+	screen := &testScreen{}
+	f, s := telling(t, screen)
+	cmd := func(name, body string) {
+		var args []json.RawMessage
+		if body != "" {
+			args = append(args, json.RawMessage(body))
+		}
+		s.handle(message{name: name, args: args})
+	}
+
+	// Nothing up: an added video starts playing.
+	cmd("addVideo", `{"videoId":"aaaaaaaaaaa"}`)
+	f.pb.lookups.Wait()
+	if f.pb.id != "aaaaaaaaaaa" || f.pb.index != 0 || !slices.Equal(screen.played, []string{"aaaaaaaaaaa"}) {
+		t.Fatalf("idle addVideo: id %q index %d played %v", f.pb.id, f.pb.index, screen.played)
+	}
+	told(s)
+
+	// Something up: an added video joins the queue without taking the screen, an inserted one
+	// goes right after the one up.
+	cmd("addVideo", `{"videoId":"bbbbbbbbbbb"}`)
+	cmd("insertVideo", `{"videoId":"ccccccccccc"}`)
+	f.pb.lookups.Wait()
+	if want := []string{"aaaaaaaaaaa", "ccccccccccc", "bbbbbbbbbbb"}; !slices.Equal(f.pb.queue, want) {
+		t.Fatalf("queue = %v, want %v", f.pb.queue, want)
+	}
+	if f.pb.id != "aaaaaaaaaaa" || len(screen.played) != 1 {
+		t.Fatalf("queue change took the screen: id %q played %v", f.pb.id, screen.played)
+	}
+	told(s)
+
+	// On to the inserted one, then the first is taken off the queue: index follows the one still up.
+	cmd("next", "")
+	f.pb.lookups.Wait()
+	if f.pb.id != "ccccccccccc" || f.pb.index != 1 {
+		t.Fatalf("next: id %q index %d", f.pb.id, f.pb.index)
+	}
+	told(s)
+	cmd("removeVideo", `{"videoId":"aaaaaaaaaaa"}`)
+	if want := []string{"ccccccccccc", "bbbbbbbbbbb"}; !slices.Equal(f.pb.queue, want) || f.pb.index != 0 || f.pb.queue[f.pb.index] != f.pb.id {
+		t.Fatalf("removeVideo: queue %v index %d id %q", f.pb.queue, f.pb.index, f.pb.id)
+	}
+	told(s)
+
+	// The queue is cleared; the phone then sends its queue with index (not currentIndex): the
+	// video at index plays, and ctt and params are kept for what the phones are told.
+	cmd("clearPlaylist", "")
+	if len(f.pb.queue) != 0 || f.pb.index != 0 {
+		t.Fatalf("clearPlaylist: queue %v index %d", f.pb.queue, f.pb.index)
+	}
+	told(s)
+	cmd("setPlaylist", `{"videoId":"eeeeeeeeeee","videoIds":"ddddddddddd,eeeeeeeeeee","index":"1","ctt":"ctt-token","params":"params-token","listId":"LIST"}`)
+	f.pb.lookups.Wait()
+	if f.pb.id != "eeeeeeeeeee" || f.pb.index != 1 || f.pb.ctt != "ctt-token" || f.pb.params != "params-token" {
+		t.Fatalf("setPlaylist: id %q index %d ctt %q params %q", f.pb.id, f.pb.index, f.pb.ctt, f.pb.params)
+	}
+	told(s)
+	// Buffering, then playing: nowPlaying carries the phone's own tracking and the whole queue.
+	screen.state.Phase = video.Loading
+	f.videoChanged()
+	told(s)
+	screen.state.Phase = video.Playing
+	screen.state.Pos, screen.state.Dur = 5*time.Second, 2*time.Minute
+	f.videoChanged()
+	var now outgoing
+	for _, m := range told(s) {
+		if m.name == "nowPlaying" {
+			now = m
+		}
+	}
+	if got := now.fields; got["videoId"] != "eeeeeeeeeee" || got["ctt"] != "ctt-token" || got["params"] != "params-token" ||
+		got["playabilityStatus"] != "OK" || got["listId"] != "LIST" || got["mdxExpandedReceiverVideoIdList"] != "ddddddddddd,eeeeeeeeeee" {
+		t.Fatalf("nowPlaying: %v", got)
+	}
+
+	// A queue update naming another video of the queue switches the screen to that one.
+	cmd("updatePlaylist", `{"videoIds":"ddddddddddd,eeeeeeeeeee,fffffffffff","videoId":"fffffffffff"}`)
+	f.pb.lookups.Wait()
+	if f.pb.id != "fffffffffff" || f.pb.index != 2 || len(screen.played) != 4 || screen.played[3] != "fffffffffff" {
+		t.Fatalf("updatePlaylist switch: id %q index %d played %v", f.pb.id, f.pb.index, screen.played)
+	}
+}
+
+// The replies the phones get for the mode, speed and subtitles commands.
+func TestPartyGamesAndSpeedAndSubtitlesReplies(t *testing.T) {
+	screen := &testScreen{}
+	_, s := telling(t, screen)
+	cmd := func(name, body string) {
+		var args []json.RawMessage
+		if body != "" {
+			args = append(args, json.RawMessage(body))
+		}
+		s.handle(message{name: name, args: args})
+	}
+	cmd("getPartyGamesMode", "")
+	cmd("setAutoplayMode", "")
+	cmd("setPlaylistMode", "")
+	cmd("setPlaybackSpeed", `{"playbackSpeed":"1.5"}`)
+	cmd("setPlaybackSpeed", `{"playbackSpeed":""}`)
+	cmd("setSubtitlesTrack", "")
+
+	want := []outgoing{
+		{"onPartyGamesModeChanged", map[string]string{"isActive": "false"}},
+		{"onAutoplayModeChanged", map[string]string{"autoplayMode": "UNSUPPORTED"}},
+		{"onPlaylistModeChanged", map[string]string{"shuffleEnabled": "false", "loopEnabled": "false"}},
+		{"onPlaybackSpeedChanged", map[string]string{"playbackSpeed": "1.5"}},
+		{"onPlaybackSpeedChanged", map[string]string{"playbackSpeed": "1"}},
+		{"onSubtitlesTrackChanged", map[string]string{}},
+	}
+	out := told(s)
+	if !slices.EqualFunc(out, want, func(a, b outgoing) bool {
+		return a.name == b.name && maps.Equal(a.fields, b.fields)
+	}) {
+		t.Fatalf("replies = %v, want %v", out, want)
+	}
+}
+
+// A video going from loading to playing tells the phones both what is up and where it is.
+func TestVideoPlayingSendsNowPlayingAndState(t *testing.T) {
+	screen := &testScreen{}
+	f, s := telling(t, screen)
+	start(f, "vid1")
+	told(s)
+
+	screen.state.Phase = video.Loading
+	f.videoChanged()
+	told(s)
+	screen.state.Phase = video.Playing
+	screen.state.Pos, screen.state.Dur = 30*time.Second, 90*time.Second
+	f.videoChanged()
+
+	out := told(s)
+	if len(out) != 2 || out[0].name != "nowPlaying" || out[1].name != "onStateChange" {
+		t.Fatalf("told %v", out)
+	}
+	for _, m := range out {
+		if m.fields["state"] != strconv.Itoa(stPlaying) || m.fields["playabilityStatus"] != "OK" ||
+			m.fields["currentTime"] != "30.000" || m.fields["duration"] != "90.000" {
+			t.Errorf("%s: %v", m.name, m.fields)
+		}
+	}
+	if out[0].fields["videoId"] != "vid1" {
+		t.Errorf("nowPlaying: %v", out[0].fields)
 	}
 }

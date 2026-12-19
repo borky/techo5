@@ -86,6 +86,10 @@ func failure(err error) string {
 	case errors.Is(err, errToken):
 		return "token refused"
 	case errors.Is(err, errNotPlayable):
+		var pe playabilityErr
+		if errors.As(err, &pe) && pe.code != "" {
+			return "unavailable (" + pe.code + ")"
+		}
 		return "unavailable"
 	default:
 		return "request failed"
@@ -286,11 +290,11 @@ func (s *session) params(kind string) url.Values {
 		"id":               {s.device},
 		"obfuscatedGaiaId": {""},
 		"name":             {friendlyName()},
-		"app":              {"techo5"},
+		"app":              {"lb-v4"},
 		"theme":            {"cl"},
-		"capabilities":     {"dsp,mic,dpa,ntb"},
+		"capabilities":     {"dsp,dpa,mic,ntb,ipv,ads,asw,apw,pas,dcn,dcp,drq,sads,que,mus"},
 		"cst":              {"m"},
-		"mdxVersion":       {"2"},
+		"mdxVersion":       {"3"},
 		"loungeIdToken":    {s.token},
 		"VER":              {"8"},
 		"v":                {"2"},
@@ -300,8 +304,8 @@ func (s *session) params(kind string) url.Values {
 	s.authenticate(v)
 	info, _ := json.Marshal(map[string]any{
 		"brand": "TECHO5", "model": "Echo", "year": 0, "os": "Linux", "osVersion": "", "chipset": "",
-		"clientName": "TVHTML5", "dialAdditionalDataSupportLevel": "unsupported",
-		"mdxDialServerType": "MDX_DIAL_SERVER_TYPE_UNKNOWN",
+		"clientName": "TVHTML5", "dialAdditionalDataSupportLevel": "full",
+		"mdxDialServerType": "MDX_DIAL_SERVER_TYPE_SYSTEM",
 	})
 	switch kind {
 	case "bind":
@@ -476,7 +480,7 @@ func (s *session) sender(ctx context.Context) {
 			return
 		case out := <-s.out:
 			if err := s.send(ctx, out...); err != nil && ctx.Err() == nil {
-				slog.Debug("ytcast: telling the phones failed", "reason", failure(err))
+				slog.Warn("ytcast: telling the phones failed", "reason", failure(err))
 			}
 		}
 	}
@@ -524,12 +528,29 @@ func (s *session) handle(m message) {
 		return
 	case "loungeStatus":
 		n := remotes(m.fields()["devices"])
+		was := s.f.pb.phones
 		slog.Info("ytcast: lounge", "message", m.name, "phones", n)
 		s.f.phones(n)
-		s.f.tell(s.f.navMessage(), s.f.nowPlayingNow(), volumeMessage())
+		if n > 0 && n != was {
+			out := []outgoing{
+				s.f.autoplayMessage(),
+				s.f.playlistModeMessage(),
+				s.f.navMessage(),
+				s.f.nowPlayingNow(),
+				volumeMessage(),
+			}
+			if st, ok := s.f.ours(); ok {
+				out = append(out, s.f.stateMsg(phaseState(st.Phase), st.Pos, st.Dur))
+			}
+			s.f.tell(out...)
+		}
 	case "remoteConnected":
 		slog.Info("ytcast: lounge", "message", m.name)
-		s.f.tell(s.f.navMessage(), s.f.nowPlayingNow(), volumeMessage())
+		// loungeStatus arrives right before remoteConnected with the updated phone count and
+		// already sends the connect state; only send here if loungeStatus hasn't seen a phone yet.
+		if s.f.pb.phones <= 0 {
+			s.f.tell(s.f.autoplayMessage(), s.f.playlistModeMessage(), s.f.navMessage(), s.f.nowPlayingNow(), volumeMessage())
+		}
 	case "remoteDisconnected":
 		slog.Info("ytcast: lounge", "message", m.name)
 	default:

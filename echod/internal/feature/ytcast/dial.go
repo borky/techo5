@@ -145,18 +145,26 @@ func (f *Feature) serve(w http.ResponseWriter, r *http.Request) {
   </device>
 </root>`)
 	case path == appPath && r.Method == http.MethodGet:
+		screen, _, _ := f.ids()
 		f.mu.Lock()
 		state := "stopped"
+		link := ""
 		if f.running {
 			state = "running"
+			link = "\n  <link rel=\"run\" href=\"run\"/>"
 		}
 		f.mu.Unlock()
+		extra := ""
+		if screen != "" {
+			extra = "\n  <additionalData>\n    <screenId>" + html.EscapeString(screen) + "</screenId>\n  </additionalData>"
+		}
+		slog.Debug("ytcast: dial status", "state", state, "hasScreen", screen != "")
 		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
 <service xmlns="urn:dial-multiscreen-org:schemas:dial" dialVer="1.7">
   <name>YouTube</name>
   <options allowStop="false"/>
-  <state>`+state+`</state>
+  <state>`+state+`</state>`+link+extra+`
 </service>`)
 	case path == appPath && r.Method == http.MethodPost:
 		if !fromApp(r) {
@@ -175,6 +183,7 @@ func (f *Feature) serve(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "receiver changed", http.StatusConflict)
 			return
 		}
+		wasRunning := f.running
 		slog.Info("ytcast: launched from a phone")
 		f.running = true
 		if code != "" {
@@ -200,12 +209,17 @@ func (f *Feature) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.mu.Unlock()
 		w.Header().Set("Location", base(host)+"apps/YouTube/run")
-		w.WriteHeader(http.StatusCreated)
+		if wasRunning {
+			w.WriteHeader(http.StatusOK)
+		} else {
+			w.WriteHeader(http.StatusCreated)
+		}
 	case path == appPath+"/run" && r.Method == http.MethodDelete:
 		if !fromApp(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
+		slog.Debug("ytcast: dial stop requested")
 		f.mu.Lock()
 		f.running = false
 		f.mu.Unlock()
