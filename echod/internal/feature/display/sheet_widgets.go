@@ -49,6 +49,12 @@ type paint struct {
 	round bool
 	// dashVisMode overrides visible() for fork GPU dashboard strip measure/draw without mutating h.
 	dashVisMode uint8
+	// skipArtWeather suppresses CPU artWeather when GPU weather items draw screensaver rain/snow.
+	skipArtWeather bool
+	// skipRainbowGlow skips CPU rainbow.glowEnd when GPU TurnVis draws the settled perimeter aura.
+	skipRainbowGlow bool
+	// skipCameraFrame skips copying v.Frame onto r.dst when building the GPU camera overlay texture.
+	skipCameraFrame bool
 
 	// rowCard is the card the rows are planned for, when a round panel's rows may take more than one
 	// line (row_wrap.go); empty on the Show, whose rows keep one line each.

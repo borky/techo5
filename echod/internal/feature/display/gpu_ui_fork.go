@@ -35,6 +35,12 @@ const (
 	fxProgGlow         uint32 = 5
 	fxProgFlip         uint32 = 6
 	fxProgDrawerSlide  uint32 = 7
+	fxProgVolume       uint32 = 8
+	fxProgCrossfade    uint32 = 9
+	fxProgSheetDial    uint32 = 10
+	fxProgTurnVis      uint32 = 11
+	fxProgCamera       uint32 = 12
+	fxProgFace         uint32 = 13
 
 	fxTexChrome  uint32 = 0
 	fxTexList    uint32 = 1
@@ -51,7 +57,7 @@ const (
 )
 
 // fxDrawerSlideShader is the unified GPU Drawer compositor used for both the 100 ms 60 fps
-// slide-in AND steady-state scrolling, tab switching and press feedback.
+// slide-in AND steady-state scrolling, tab switching, and press feedback.
 //
 //   - Backdrop: canvas_tex dimmed by underDim (when p[0].w >= 0.5), or t2 (r.under.pix) once refreshed.
 //
@@ -77,18 +83,26 @@ vec3 fx(vec2 c) {
 	float st = sdur > 0.001 ? clamp((since + s0) / sdur, 0.0, 1.0) : 1.0;
 	float su = 1.0 - st;
 	float sease = 1.0 - su * su * su;
-	vec3 col;
-	if (p[0].w >= 0.5) {
-		col = page(c) * mix(1.0, p[0].y, sease);
-	} else {
-		col = texture2D(t2, c / csize).rgb;
-	}
 	float sx = c.x - p[0].x * (1.0 - sease);
 	vec4 pr = p[1];
+	vec4 ch = vec4(0.0);
 	if (sx >= pr.x && sx < pr.z && c.y >= pr.y && c.y < pr.w) {
 		vec2 puv = vec2((sx - pr.x) / (pr.z - pr.x), (c.y - pr.y) / (pr.w - pr.y));
-		vec4 ch = texture2D(t0, puv);
-		col = clamp(ch.rgb + col * (1.0 - ch.a), 0.0, 1.0);
+		ch = texture2D(t0, puv);
+	}
+	vec3 col;
+	if (ch.a >= 0.996) {
+		col = ch.rgb;
+	} else {
+		float dimK = mix(1.0, p[0].y, sease);
+		if (p[0].w >= 0.5) {
+			col = page(c) * dimK;
+		} else {
+			col = texture2D(t2, c / csize).rgb;
+		}
+		if (ch.a > 0.001) {
+			col = clamp(ch.rgb + col * (1.0 - ch.a), 0.0, 1.0);
+		}
 	}
 	vec4 list = p[2];
 	if (sx >= list.x && sx < list.z && c.y >= list.y && c.y < list.w) {
@@ -116,7 +130,7 @@ vec3 fx(vec2 c) {
 			}
 			col = clamp(fg.rgb * vis + col * (1.0 - fg.a * vis), 0.0, 1.0);
 		}
-		if (maxS > 0.5) {
+		if (maxS > 0.5 && abs(sx - p[5].x) <= p[5].y) {
 			float tx = p[5].x;
 			float tw = p[5].y;
 			float th = p[5].z;
@@ -148,8 +162,7 @@ vec3 fx(vec2 c) {
 const fxScrollShader = `
 vec3 fx(vec2 c) {
 	vec4 list = p[0];
-	vec3 base = texture2D(t0, c / csize).rgb;
-	vec3 col = base;
+	vec3 col;
 	if (c.x >= list.x && c.x < list.z && c.y >= list.y && c.y < list.w) {
 		float dur = p[2].z;
 		float t = dur > 0.001 ? clamp(since / dur, 0.0, 1.0) : 1.0;
@@ -159,15 +172,12 @@ vec3 fx(vec2 c) {
 		float sy = c.y - list.y + scroll;
 		float maxS = p[1].z;
 
+		vec4 fg = vec4(0.0);
+		float vis = 1.0;
 		if (sy >= 0.0 && sy < p[2].w) {
 			vec2 luv = vec2((c.x - list.x) / p[1].x, sy / p[1].y);
-			// t1 holds premultiplied RGBA rows drawn over transparent (0,0,0,0), so standard Porter-Duff
-			// Over composites buttons, shadows, rules and anti-aliased text identically to CPU over t0
-			// while preserving rounded bottom corners, card gradients, outlines and stationary textures.
-			vec4 fg = texture2D(t1, luv);
-
+			fg = texture2D(t1, luv);
 			float fade = p[1].w;
-			float vis = 1.0;
 			if (fade > 0.5 && maxS > 0.5) {
 				float dyTop = c.y - list.y;
 				if (scroll > 0.5 && dyTop < fade) {
@@ -178,9 +188,15 @@ vec3 fx(vec2 c) {
 					vis *= 1.0 - (1.0 - dyBot / fade) * 0.9 * clamp((maxS - scroll) / 16.0, 0.0, 1.0);
 				}
 			}
-			col = clamp(fg.rgb * vis + base * (1.0 - fg.a * vis), 0.0, 1.0);
 		}
-		if (maxS > 0.5) {
+		float fa = fg.a * vis;
+		if (fa >= 0.996) {
+			col = fg.rgb * vis;
+		} else {
+			vec3 base = texture2D(t0, c / csize).rgb;
+			col = fa > 0.001 ? clamp(fg.rgb * vis + base * (1.0 - fa), 0.0, 1.0) : base;
+		}
+		if (maxS > 0.5 && abs(c.x - p[3].w) <= p[4].x) {
 			float tx = p[3].w;
 			float tw = p[4].x;
 			float th = p[4].y;
@@ -194,6 +210,8 @@ vec3 fx(vec2 c) {
 			float cov = clamp(0.5 - d, 0.0, 1.0);
 			col = mix(col, p[5].rgb, cov);
 		}
+	} else {
+		col = texture2D(t0, c / csize).rgb;
 	}
 	vec4 pr = p[6];
 	float pa = p[7].w;
@@ -335,6 +353,13 @@ const (
 	fxOwnerDash
 	fxOwnerGlow
 	fxOwnerFlip
+	fxOwnerPicker
+	fxOwnerLibrary
+	fxOwnerVolume
+	fxOwnerMedia
+	fxOwnerControls
+	fxOwnerTurnVis
+	fxOwnerCamera
 )
 
 type gpuUIState struct {
@@ -352,10 +377,23 @@ type gpuUIState struct {
 	flipTried      uint64
 	slideOK        bool
 	slideTried     uint64
+	volOK          bool
+	volTried       uint64
+	xfadeOK        bool
+	xfadeTried     uint64
+	dialOK         bool
+	dialTried      uint64
+	turnVisOK      bool
+	turnVisTried   uint64
+	camOK          bool
+	camTried       uint64
+	faceOK         bool
+	faceTried      uint64
 	prewarmGen     uint64
 	prewarmIdx     int
 	canvasFreshGen uint64
 	canvasFreshSeq uint64
+	canvasFreshSec int64
 	canvasSlideOK  bool
 	texOwner       [gpu.FXMaxTextures]fxTexOwner
 
@@ -440,9 +478,16 @@ type gpuUIState struct {
 	forecastBaseOK    bool
 	forecastCanvasSeq uint64
 
-	turn  gpuTurnState
-	dash  gpuDashState
-	clock gpuClockState
+	turn     gpuTurnState
+	dash     gpuDashState
+	clock    gpuClockState
+	picker   gpuPickerState
+	library  gpuLibraryState
+	volume   gpuVolumeState
+	media    gpuMediaState
+	controls gpuControlsState
+	cam      gpuCameraState
+	prof     gpuProfState
 }
 
 func (g *gpuUIState) markCanvasFresh(gen, seq uint64, slideOK bool) {
@@ -452,12 +497,14 @@ func (g *gpuUIState) markCanvasFresh(gen, seq uint64, slideOK bool) {
 	}
 	g.canvasFreshGen = gen
 	g.canvasFreshSeq = seq
+	g.canvasFreshSec = time.Now().Unix()
 	g.canvasSlideOK = slideOK
 }
 
 func (g *gpuUIState) clearCanvasFresh() {
 	g.canvasFreshGen = 0
 	g.canvasFreshSeq = 0
+	g.canvasFreshSec = 0
 	g.canvasSlideOK = false
 }
 
@@ -525,6 +572,34 @@ func (g *gpuUIState) claimSlot(slot uint32, owner fxTexOwner) {
 				g.clock.flipGen = 0
 				g.clock.flipActive = false
 			}
+		case fxOwnerPicker:
+			if slot == fxTexChrome {
+				g.picker.chromeGen = 0
+			} else if slot == fxTexList {
+				g.picker.stripGen = 0
+				g.picker.stripTexW, g.picker.stripTexH = 0, 0
+			}
+		case fxOwnerLibrary:
+			if slot == fxTexChrome {
+				g.library.chromeGen = 0
+			} else if slot == fxTexList {
+				g.library.stripGen = 0
+			}
+		case fxOwnerVolume:
+			if slot == fxTexOverlay {
+				g.volume.gen = 0
+			}
+		case fxOwnerMedia:
+			g.media.slideGen = 0
+			g.media.radarGen = 0
+		case fxOwnerControls:
+			if slot == fxTexChrome {
+				g.controls.gen = 0
+			}
+		case fxOwnerTurnVis:
+			g.turn.visGen = 0
+		case fxOwnerCamera:
+			g.cam.gen = 0
 		}
 	}
 	g.texOwner[slot] = owner
@@ -586,14 +661,24 @@ func (g *gpuUIState) resetForGen(dev any, gen uint64) {
 	}
 	g.scrollOK, g.weatherOK = false, false
 	g.cueOK, g.dashOK, g.glowOK, g.flipOK, g.slideOK = false, false, false, false, false
+	g.volOK, g.xfadeOK, g.dialOK, g.turnVisOK, g.camOK, g.faceOK = false, false, false, false, false, false
 	g.cueTried, g.dashTried, g.glowTried, g.flipTried, g.slideTried = 0, 0, 0, 0, 0
+	g.volTried, g.xfadeTried, g.dialTried, g.turnVisTried, g.camTried, g.faceTried = 0, 0, 0, 0, 0, 0
 	g.chromeGen, g.stripGen, g.weatherGen = 0, 0, 0
 	g.chromeTexW, g.chromeTexH, g.stripTexW, g.stripTexH = 0, 0, 0, 0
 	g.drawerPanelGen, g.drawerBGGen, g.drawerCanvasGen, g.drawerCanvasSeq = 0, 0, 0, 0
 	g.weatherItemsOK, g.weatherBaseOK, g.forecastBaseOK = false, false, false
 	g.turn.reset()
+	g.turn.rbBaseOK = false
+	g.turn.visGen = 0
 	g.dash.bgGen, g.dash.stripGen, g.dash.ovGen = 0, 0, 0
 	g.clock.glowGen, g.clock.flipGen, g.clock.flipActive = 0, 0, false
+	g.picker.chromeGen, g.picker.stripGen, g.picker.stripTexW, g.picker.stripTexH = 0, 0, 0, 0
+	g.library.chromeGen, g.library.stripGen = 0, 0
+	g.volume.gen = 0
+	g.media.slideGen, g.media.saverGen, g.media.saverBaseOK, g.media.radarGen = 0, 0, false, 0
+	g.controls.gen = 0
+	g.cam.gen = 0
 	g.texOwner = [gpu.FXMaxTextures]fxTexOwner{}
 	g.clearCanvasFresh()
 }
@@ -746,8 +831,146 @@ func (g *gpuUIState) ensureDrawerSlideProgram(dev interface {
 	return gen
 }
 
+func (g *gpuUIState) ensureVolumeProgram(dev interface {
+	GPUFXGen() uint64
+	SetFXProgram(slot, kind uint32, src string) error
+}) uint64 {
+	gen := g.ensurePrograms(dev)
+	if gen == 0 {
+		return 0
+	}
+	if g.volTried == gen {
+		if g.volOK {
+			return gen
+		}
+		return 0
+	}
+	g.volTried = gen
+	if err := dev.SetFXProgram(fxProgVolume, gpu.FXPresent, fxVolumeShader); err != nil {
+		slog.Warn("gpu ui: volume shader failed; using CPU", "err", err)
+		return 0
+	}
+	g.volOK = true
+	return gen
+}
+
+func (g *gpuUIState) ensureCrossfadeProgram(dev interface {
+	GPUFXGen() uint64
+	SetFXProgram(slot, kind uint32, src string) error
+}) uint64 {
+	gen := g.ensurePrograms(dev)
+	if gen == 0 {
+		return 0
+	}
+	if g.xfadeTried == gen {
+		if g.xfadeOK {
+			return gen
+		}
+		return 0
+	}
+	g.xfadeTried = gen
+	if err := dev.SetFXProgram(fxProgCrossfade, gpu.FXPresent, fxCrossfadeShader); err != nil {
+		slog.Warn("gpu ui: crossfade shader failed; using CPU", "err", err)
+		return 0
+	}
+	g.xfadeOK = true
+	return gen
+}
+
+func (g *gpuUIState) ensureSheetDialProgram(dev interface {
+	GPUFXGen() uint64
+	SetFXProgram(slot, kind uint32, src string) error
+}) uint64 {
+	gen := g.ensurePrograms(dev)
+	if gen == 0 {
+		return 0
+	}
+	if g.dialTried == gen {
+		if g.dialOK {
+			return gen
+		}
+		return 0
+	}
+	g.dialTried = gen
+	if err := dev.SetFXProgram(fxProgSheetDial, gpu.FXPresent, fxSheetDialShader); err != nil {
+		slog.Warn("gpu ui: sheet dial shader failed; using CPU", "err", err)
+		return 0
+	}
+	g.dialOK = true
+	return gen
+}
+
+func (g *gpuUIState) ensureTurnVisProgram(dev interface {
+	GPUFXGen() uint64
+	SetFXProgram(slot, kind uint32, src string) error
+}) uint64 {
+	gen := g.ensurePrograms(dev)
+	if gen == 0 {
+		return 0
+	}
+	if g.turnVisTried == gen {
+		if g.turnVisOK {
+			return gen
+		}
+		return 0
+	}
+	g.turnVisTried = gen
+	if err := dev.SetFXProgram(fxProgTurnVis, gpu.FXPresent, fxTurnVisShader); err != nil {
+		slog.Warn("gpu ui: turn visualizer shader failed; using CPU", "err", err)
+		return 0
+	}
+	g.turnVisOK = true
+	return gen
+}
+
+func (g *gpuUIState) ensureCameraProgram(dev interface {
+	GPUFXGen() uint64
+	SetFXProgram(slot, kind uint32, src string) error
+}) uint64 {
+	gen := g.ensurePrograms(dev)
+	if gen == 0 {
+		return 0
+	}
+	if g.camTried == gen {
+		if g.camOK {
+			return gen
+		}
+		return 0
+	}
+	g.camTried = gen
+	if err := dev.SetFXProgram(fxProgCamera, gpu.FXPresent, fxCameraShader); err != nil {
+		slog.Warn("gpu ui: camera shader failed; using CPU", "err", err)
+		return 0
+	}
+	g.camOK = true
+	return gen
+}
+
+func (g *gpuUIState) ensureFaceProgram(dev interface {
+	GPUFXGen() uint64
+	SetFXProgram(slot, kind uint32, src string) error
+}) uint64 {
+	gen := g.ensurePrograms(dev)
+	if gen == 0 {
+		return 0
+	}
+	if g.faceTried == gen {
+		if g.faceOK {
+			return gen
+		}
+		return 0
+	}
+	g.faceTried = gen
+	if err := dev.SetFXProgram(fxProgFace, gpu.FXPresent, fxFaceShader); err != nil {
+		slog.Warn("gpu ui: face shader failed; using CPU", "err", err)
+		return 0
+	}
+	g.faceOK = true
+	return gen
+}
+
 // prewarmStep compiles one FX shader group per calm idle frame after splash so the first scroll,
-// drawer slide-in, voice turn or dashboard open never hits a cold Panfrost compile hitch.
+// drawer slide-in, voice turn, volume change or dashboard open never hits a cold Panfrost compile hitch.
 func (g *gpuUIState) prewarmStep(dev interface {
 	GPUFXGen() uint64
 	SetFXProgram(slot, kind uint32, src string) error
@@ -776,6 +999,18 @@ func (g *gpuUIState) prewarmStep(dev interface {
 		g.ensureGlowProgram(dev)
 	case 5:
 		g.ensureFlipProgram(dev)
+	case 6:
+		g.ensureVolumeProgram(dev)
+	case 7:
+		g.ensureCrossfadeProgram(dev)
+	case 8:
+		g.ensureSheetDialProgram(dev)
+	case 9:
+		g.ensureTurnVisProgram(dev)
+	case 10:
+		g.ensureCameraProgram(dev)
+	case 11:
+		g.ensureFaceProgram(dev)
 	default:
 		return
 	}
@@ -821,20 +1056,66 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 	if d.dev == nil || d.r == nil || len(d.shots) > 0 {
 		return 0, false
 	}
+	if next, ok := d.tryGPUVolume(s, now); ok {
+		d.gpuUI.prof.lastPath = "volume"
+		return next, true
+	}
 	if next, ok := d.tryGPUCueFX(s, now, true); ok {
+		d.gpuUI.prof.lastPath = "cue"
+		return next, true
+	}
+	if next, ok := d.tryGPURainbowSettled(s, now); ok {
+		d.gpuUI.prof.lastPath = "rainbow"
+		return next, true
+	}
+	if next, ok := d.tryGPUFaceTurn(s, now); ok {
+		d.gpuUI.prof.lastPath = "face_turn"
+		return next, true
+	}
+	if next, ok := d.tryGPUTurnVis(s, now); ok {
+		d.gpuUI.prof.lastPath = "turn_vis"
 		return next, true
 	}
 	if !s.showSheet && !s.showDrawer {
 		d.gpuUI.resetScroll(d.dev)
+		d.gpuUI.resetPicker(d.dev)
+		if next, ok := d.tryGPUCamera(s, now); ok {
+			d.gpuUI.prof.lastPath = "camera"
+			return next, true
+		}
+		if next, ok := d.tryGPULibraryScroll(s, now); ok {
+			d.gpuUI.prof.lastPath = "library"
+			return next, true
+		}
+		if next, ok := d.tryGPUControls(s, now); ok {
+			d.gpuUI.prof.lastPath = "controls"
+			return next, true
+		}
 		if next, ok := d.tryGPUDashboard(s, now); ok {
+			d.gpuUI.prof.lastPath = "dash"
 			return next, true
 		}
 		if next, ok := d.tryGPUGlowClock(s, now); ok {
+			d.gpuUI.prof.lastPath = "glow"
 			return next, true
 		}
+		if next, ok := d.tryGPUSlideshowCrossfade(s, now); ok {
+			d.gpuUI.prof.lastPath = "slide_xfade"
+			return next, true
+		}
+		if next, ok := d.tryGPUScreensaverWeatherFX(s, now); ok {
+			d.gpuUI.prof.lastPath = "saver_wx"
+			return next, true
+		}
+		if next, ok := d.tryGPURadarFX(s, now); ok {
+			d.gpuUI.prof.lastPath = "radar"
+			return next, true
+		}
+		d.gpuUI.resetMedia(d.dev)
 		if s.showWeather && s.sky.falls() && !s.press.on && !gpuBaseBlocked(s) && !s.showCamera && !s.showAlert &&
 			!s.showCalendar && s.addonPage == nil && s.custom.name == "" && !s.showCast && !s.showDeck && !s.showRadar {
 			if next, ok := d.tryGPUWeatherForecast(s, now); ok {
+				d.gpuUI.prof.lastPath = "wx_forecast"
 				return next, true
 			}
 		}
@@ -843,6 +1124,10 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 	}
 	d.gpuUI.forecastBaseOK = false
 	d.gpuUI.resetDash(d.dev)
+	d.gpuUI.resetLibrary(d.dev)
+	d.gpuUI.resetControls(d.dev)
+	d.gpuUI.resetCamera(d.dev)
+	d.gpuUI.resetMedia(d.dev)
 	d.releaseGlow(d.dev)
 	d.releaseFlip(d.dev)
 	if gpuBaseBlocked(s) {
@@ -854,19 +1139,35 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 	}
 	if s.showSheet {
 		if s.sheet.picker != "" {
+			if next, ok := d.tryGPUPicker(s, now, gen, true); ok {
+				d.gpuUI.prof.lastPath = "sheet_picker"
+				return next, true
+			}
 			return 0, false
 		}
+		d.gpuUI.resetPicker(d.dev)
 		if next, ok := d.tryGPUSettingsScroll(s, now, gen); ok {
+			d.gpuUI.prof.lastPath = "settings"
 			return next, true
 		}
 		return 0, false
 	}
 	if s.showDrawer {
-		if s.drawerPick != "" || s.showCamera || s.showAlert || s.showCalendar || s.addonPage != nil ||
+		if s.showCamera || s.showAlert || s.showCalendar || s.addonPage != nil ||
 			s.custom.name != "" || s.showCast || s.showDeck || s.showRadar || s.showWeather || s.eq != nil {
+			d.gpuUI.resetPicker(d.dev)
 			return 0, false
 		}
+		if s.drawerPick != "" {
+			if next, ok := d.tryGPUPicker(s, now, gen, false); ok {
+				d.gpuUI.prof.lastPath = "drawer_picker"
+				return next, true
+			}
+			return 0, false
+		}
+		d.gpuUI.resetPicker(d.dev)
 		if next, ok := d.tryGPUDrawerUnified(s, now, openingDrawer); ok {
+			d.gpuUI.prof.lastPath = "drawer"
 			return next, true
 		}
 	}
@@ -977,11 +1278,8 @@ func (r *renderer) drawDrawerTabsInto(panel image.Rectangle, seg image.Rectangle
 // cached panel shell with 64 px partial tab-strip uploads, and lazy viewport-first row rendering
 // across scrollable, short, and empty-note tabs.
 func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool) (time.Duration, bool) {
-	// Keep centered header privacy/link pills and frosted blur skins on CPU for exact layout/contrast.
+	// Keep centered header privacy/link pills on CPU for exact layout.
 	if s.micOffSaid() || s.linkDown != linkUp || s.addonListening {
-		return 0, false
-	}
-	if p := skinPack(); p != nil && p.Card.Blur > 0 {
 		return 0, false
 	}
 	gen := d.gpuUI.ensureDrawerSlideProgram(d.dev)
@@ -1128,7 +1426,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 			r.dst = origDst
 			r.press = origPress
 
-			if err := d.dev.SetFXTexture(fxTexChrome, d.gpuUI.drawerPanelImg, true, tabY0, tabY1); err != nil {
+			if err := d.dev.SetFXTexture(fxTexChrome, d.gpuUI.drawerPanelImg, false, tabY0, tabY1); err != nil {
 				slog.Warn("gpu ui: drawer tab partial upload failed", "err", err)
 				return 0, false
 			}
@@ -1190,7 +1488,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 		r.dst = origDst
 		r.press = origPress
 
-		if err := d.dev.SetFXTexture(fxTexChrome, d.gpuUI.drawerPanelImg, true, 0, 0); err != nil {
+		if err := d.dev.SetFXTexture(fxTexChrome, d.gpuUI.drawerPanelImg, false, 0, 0); err != nil {
 			slog.Warn("gpu ui: drawer panel upload failed", "err", err)
 			return 0, false
 		}

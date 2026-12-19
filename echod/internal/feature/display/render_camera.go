@@ -35,10 +35,12 @@ func (r *renderer) cameraView(s scene, v home.CameraView) {
 		name = demoCameras[0]
 	}
 	if v.Frame != nil {
-		b := v.Frame.Bounds()
-		x := (r.w - b.Dx()) / 2
-		y := (r.h - b.Dy()) / 2
-		home.ReadFrame(func() { draw.Draw(r.dst, image.Rect(x, y, x+b.Dx(), y+b.Dy()), v.Frame, b.Min, draw.Src) })
+		if !r.skipCameraFrame {
+			b := v.Frame.Bounds()
+			x := (r.w - b.Dx()) / 2
+			y := (r.h - b.Dy()) / 2
+			home.ReadFrame(func() { draw.Draw(r.dst, image.Rect(x, y, x+b.Dx(), y+b.Dy()), v.Frame, b.Min, draw.Src) })
+		}
 	} else {
 		msg := fmt.Sprintf(tr("drawer_camera_connect"), name)
 		// Fixed words: an error can name the address it failed at, with a token in its query, and the

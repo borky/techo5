@@ -19,11 +19,18 @@ const slideshowWash = 90
 
 // slideshowBackground draws a Background-mode photo full-bleed, then the wash over it.
 func (r *renderer) slideshowBackground(img *image.RGBA) {
+	if r.transparentGround {
+		clear(r.dst.Pix)
+		return
+	}
 	r.washed.lay(r.dst, img, washOf(walnut, slideshowWash))
 }
 
 // artWeather is the rain, snow, storm or fog moving over the weather art, when it is the picture.
 func (r *renderer) artWeather(s scene) {
+	if r.skipArtWeather {
+		return
+	}
 	if s.artFx != fxNone && !s.artFx.calm() {
 		r.sky(s.artFx, s.now, r.dst.Rect, image.Rect(r.w/5, 0, r.w*4/5, r.h/2))
 		r.artDrawn = true
@@ -95,7 +102,11 @@ func skyBehind(s scene) bool {
 func (r *renderer) slideshowScreensaverPage(s scene) {
 	defer r.photoCountdown(s)
 	if s.slideshowOverlay == config.SlideshowOverlayOff {
-		draw.Draw(r.dst, r.dst.Rect, s.slideshowScreensaver, s.slideshowScreensaver.Bounds().Min, draw.Src)
+		if r.transparentGround {
+			clear(r.dst.Pix)
+		} else {
+			draw.Draw(r.dst, r.dst.Rect, s.slideshowScreensaver, s.slideshowScreensaver.Bounds().Min, draw.Src)
+		}
 		r.artWeather(s)
 		r.collageTitleStrip(s)
 		if len(s.slideshowCaptions) > 0 {
@@ -105,7 +116,11 @@ func (r *renderer) slideshowScreensaverPage(s scene) {
 		return
 	}
 	// Washed as the background is, and kept for the second when it is the weather art (washedArt).
-	r.washed.lay(r.dst, s.slideshowScreensaver, washOf(walnut, slideshowWash))
+	if r.transparentGround {
+		clear(r.dst.Pix)
+	} else {
+		r.washed.lay(r.dst, s.slideshowScreensaver, washOf(walnut, slideshowWash))
+	}
 	r.artWeather(s)
 	r.collageTitleStrip(s)
 	r.readableOver(s.slideshowScreensaver, walnut, slideshowWash, func() {

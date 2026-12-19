@@ -23,7 +23,7 @@ import (
 // fxDashShader uniforms:
 //
 //	p[0] = (stripW, stripH, fromScroll, toScroll)
-//	p[1] = (animDur, pressRad, 0, 0)
+//	p[1] = (animDur, pressRad, ovMaxX, ovMaxY)
 //	p[2] = (pressX0, pressY0, pressX1, pressY1)
 //	p[3] = (pressR, pressG, pressB, pressAlpha)
 const fxDashShader = `
@@ -35,17 +35,23 @@ float rrectSDF(vec2 c, vec4 b, float rad) {
 }
 
 vec3 fx(vec2 c) {
-	vec3 col = texture2D(t0, c / csize).rgb;
 	float dur = p[1].x;
 	float t = dur > 0.001 ? clamp(since / dur, 0.0, 1.0) : 1.0;
 	float u = 1.0 - t;
 	float ease = 1.0 - u * u * u;
 	float scroll = mix(p[0].z, p[0].w, ease);
 
+	vec4 fg = vec4(0.0);
 	float sy = c.y + scroll;
 	if (sy >= 0.0 && sy < p[0].y && c.x >= 0.0 && c.x < p[0].x) {
-		vec4 fg = texture2D(t1, vec2(c.x / p[0].x, sy / p[0].y));
-		col = clamp(fg.rgb + col * (1.0 - fg.a), 0.0, 1.0);
+		fg = texture2D(t1, vec2(c.x / p[0].x, sy / p[0].y));
+	}
+	vec3 col;
+	if (fg.a >= 0.996) {
+		col = fg.rgb;
+	} else {
+		vec3 bg = texture2D(t0, c / csize).rgb;
+		col = fg.a > 0.001 ? clamp(fg.rgb + bg * (1.0 - fg.a), 0.0, 1.0) : bg;
 	}
 
 	// GPU tile press tint.
@@ -57,9 +63,13 @@ vec3 fx(vec2 c) {
 		col = mix(col, p[3].rgb, cov);
 	}
 
-	// Static overlays (left-edge dashboard handle + header privacy/link pill).
-	vec4 ov = texture2D(t2, c / csize);
-	col = clamp(ov.rgb + col * (1.0 - ov.a), 0.0, 1.0);
+	// Static overlays (left-edge dashboard handle + header privacy/link pill), bounded to save bandwidth.
+	if (c.x < p[1].z || c.y < p[1].w) {
+		vec4 ov = texture2D(t2, c / csize);
+		if (ov.a > 0.001) {
+			col = clamp(ov.rgb + col * (1.0 - ov.a), 0.0, 1.0);
+		}
+	}
 	return col;
 }
 `
@@ -385,9 +395,16 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time) (time.Duration, bool) 
 	d.gpuUI.dash.lastFrom = fromScroll
 	d.gpuUI.dash.lastTo = scroll
 
+	var ovMaxX, ovMaxY float32
+	if !s.dashHide {
+		ovMaxX = float32(r.s(48))
+	}
+	if s.micOffSaid() || s.linkDown != linkUp || s.addonListening {
+		ovMaxY = float32(r.s(96))
+	}
 	params := [][4]float32{
 		{float32(d.gpuUI.dash.stripImg.Rect.Dx()), float32(d.gpuUI.dash.stripImg.Rect.Dy()), float32(fromScroll), float32(scroll)},
-		{animDur, float32(pal.rad), 0, 0},
+		{animDur, float32(pal.rad), ovMaxX, ovMaxY},
 		{float32(pressRect.Min.X), float32(pressRect.Min.Y), float32(pressRect.Max.X), float32(pressRect.Max.Y)},
 		{float32(pal.text.R) / 255, float32(pal.text.G) / 255, float32(pal.text.B) / 255, pressAlpha},
 	}

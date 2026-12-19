@@ -122,7 +122,12 @@ func (r *renderer) rainbowTurn(s scene) {
 		}
 	}
 	r.rainbowReused = false
-	at := r.rainbow.Finish(r.dst, rainbow.Faces{Heard: r.tiny, Reply: r.small})
+	var at image.Rectangle
+	if r.skipRainbowGlow {
+		at = r.rainbow.FinishNoGlow(r.dst, rainbow.Faces{Heard: r.tiny, Reply: r.small})
+	} else {
+		at = r.rainbow.Finish(r.dst, rainbow.Faces{Heard: r.tiny, Reply: r.small})
+	}
 	r.packOverRainbow(s, at) // an add-on's pictures over the turn (render_pack_over.go)
 	r.setCaptionsAt(at)
 	if !r.rainbow.Busy() && !r.rainbow.Active() {

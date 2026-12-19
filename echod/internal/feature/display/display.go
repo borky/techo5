@@ -4039,6 +4039,7 @@ func (d *Display) frame() (next time.Duration) {
 			return d.calmNext
 		}
 		if next, ok := d.tryGPUWeatherFX(s, now, true); ok {
+			d.gpuUI.profRecordGPU(now, time.Since(began), "wx_clock", s, d.dev)
 			d.answerShots()
 			d.calmNext = next
 			return d.calmNext
@@ -4053,10 +4054,13 @@ func (d *Display) frame() (next time.Duration) {
 		}
 	}
 	if next, ok := d.tryGPUUI(s, now); ok {
+		d.gpuUI.profRecordGPU(now, time.Since(began), "", s, d.dev)
 		return next
 	}
 	d.clockDrawn, d.clockDrawnAt = ckey, now
+	drawStart := time.Now()
 	d.r.draw(s)
+	drawDur := time.Since(drawStart)
 	if !d.r.plainDrawn {
 		d.clockDrawn = "" // something drew instead of the clock: its frames are not the clock's to keep
 	}
@@ -4090,6 +4094,7 @@ func (d *Display) frame() (next time.Duration) {
 	unskinned(d.dev, d.shotPlain)
 	if d.r.flipBusy(now) {
 		if next, ok := d.tryGPUFlipClock(s, now); ok {
+			d.gpuUI.profRecordGPU(now, time.Since(began), "flip", s, d.dev)
 			d.answerShots()
 			return next
 		}
@@ -4097,12 +4102,15 @@ func (d *Display) frame() (next time.Duration) {
 		d.releaseFlip(d.dev)
 	}
 	if next, ok := d.gpuCueAfterDraw(s, now); ok {
+		d.gpuUI.profRecordGPU(now, time.Since(began), "cue_after", s, d.dev)
 		d.answerShots()
 		return next
 	}
+	presStart := time.Now()
 	if err := d.dev.Present(); err != nil {
 		slog.Warn("presenting the frame failed", "err", err)
 	} else {
+		d.gpuUI.profRecordCPU(now, time.Since(began), drawDur, time.Since(presStart), s, d.dev)
 		d.gpuUI.markCanvasFresh(d.dev.GPUFXGen(), d.dev.CanvasSeq(), gpuSlideBackdropOK(s))
 		if !s.showVideo && s.phase == "idle" {
 			d.gpuUI.prewarmStep(d.dev)

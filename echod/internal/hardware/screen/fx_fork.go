@@ -124,7 +124,6 @@ func (d *Device) PresentFX(skipCanvas bool, progSlot uint32, params [][4]float32
 	if (d.yielded && !d.videoSuspended) || d.filter.f != nil {
 		return false
 	}
-	_ = d.settle()
 	d.retryGPU()
 	if d.gpu == nil {
 		return false

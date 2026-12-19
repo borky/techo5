@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
@@ -537,20 +539,50 @@ func (f *fakeFXPrewarmDev) ReleaseFXTexture(slot uint32) {
 func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	var st gpuUIState
 	dev := &fakeFXPrewarmDev{gen: 1}
-	for range 10 {
+	// Twelve steps are the whole ladder (case 0..11), compiling all fourteen shader slots
+	// (fxProgScroll..fxProgFace, 0..13), including the camera and face programs.
+	for range 12 {
 		st.prewarmStep(dev)
 	}
 	for _, slot := range []uint32{
 		fxProgScroll, fxProgPassthrough, fxProgWeatherItems, fxProgCue,
 		fxProgDash, fxProgGlow, fxProgFlip, fxProgDrawerSlide,
+		fxProgVolume, fxProgCrossfade, fxProgSheetDial, fxProgTurnVis,
+		fxProgCamera, fxProgFace,
 	} {
 		if _, ok := dev.compiled[slot]; !ok {
 			t.Fatalf("prewarmStep did not compile shader slot %d", slot)
 		}
 	}
-	if !st.scrollOK || !st.weatherOK || !st.cueOK || !st.dashOK || !st.glowOK || !st.flipOK || !st.slideOK {
+	if !st.scrollOK || !st.weatherOK || !st.cueOK || !st.dashOK || !st.glowOK || !st.flipOK || !st.slideOK ||
+		!st.volOK || !st.xfadeOK || !st.dialOK || !st.turnVisOK || !st.camOK || !st.faceOK {
 		t.Fatal("expected all shader OK flags set after prewarm")
 	}
+	// A thirteenth step is a no-op, a new GPU generation restarts the ladder from step 0, and gen 0
+	// or the disabled generation are skipped entirely.
+	st.prewarmStep(dev)
+	if st.prewarmIdx != 12 {
+		t.Fatalf("prewarmIdx = %d after the full ladder, want 12 (no further steps)", st.prewarmIdx)
+	}
+	dev.gen = 2
+	st.prewarmStep(dev)
+	if st.prewarmGen != 2 || st.prewarmIdx != 1 {
+		t.Fatalf("new gen left prewarm at gen %d idx %d, want gen 2 idx 1", st.prewarmGen, st.prewarmIdx)
+	}
+	idx := st.prewarmIdx
+	dev.gen = 0
+	st.prewarmStep(dev)
+	if st.prewarmIdx != idx || st.prewarmGen != 2 {
+		t.Fatal("gen 0 moved the prewarm state")
+	}
+	dev.gen = 3
+	st.disabled = 3
+	st.prewarmStep(dev)
+	if st.prewarmIdx != idx {
+		t.Fatal("a disabled generation ran a prewarm step")
+	}
+	st.disabled = 0
+	dev.gen = 1
 	// Resetting scroll releases only the slots it owns.
 	st.chromeImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
 	st.stripImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
@@ -608,6 +640,9 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	// Canvas freshness: a bumped seq (PresentFrame/video overwriting canvas_tex), a different
 	// gen, or clearCanvasFresh all reject; zero gen or seq never marks fresh.
 	st.markCanvasFresh(1, 2, true)
+	if st.canvasFreshSec == 0 {
+		t.Fatal("markCanvasFresh did not stamp the second it ran in")
+	}
 	if !st.isCanvasFresh(1, 2) {
 		t.Fatal("markCanvasFresh(1, 2, true) not fresh at (1, 2)")
 	}
@@ -633,6 +668,9 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	if st.isCanvasFresh(1, 2) || st.isCanvasSlideOK(1, 2) {
 		t.Fatal("clearCanvasFresh left state fresh")
 	}
+	if st.canvasFreshSec != 0 {
+		t.Fatal("clearCanvasFresh did not zero the stamped second")
+	}
 	st.markCanvasFresh(0, 5, true)
 	if st.isCanvasFresh(0, 5) {
 		t.Fatal("gen 0 marked fresh")
@@ -640,6 +678,358 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	st.markCanvasFresh(3, 0, true)
 	if st.isCanvasFresh(3, 0) {
 		t.Fatal("seq 0 marked fresh")
+	}
+
+	// --- The new slot owners: picker, library, volume, media, controls, turn visualiser ---
+	// Picker takes t0/t1; Library claims t0 then t1 away from it, invalidating Picker's cached
+	// generations while its own stay; resetPicker then releases nothing (Library owns both).
+	st.picker.chromeGen, st.picker.stripGen = 3, 4
+	st.picker.stripTexW, st.picker.stripTexH = 640, 512
+	st.library.chromeGen, st.library.stripGen = 5, 6
+	st.claimSlot(fxTexChrome, fxOwnerPicker)
+	st.claimSlot(fxTexList, fxOwnerPicker)
+	if st.texOwner[fxTexChrome] != fxOwnerPicker || st.texOwner[fxTexList] != fxOwnerPicker {
+		t.Fatalf("picker did not take t0/t1: %v %v", st.texOwner[fxTexChrome], st.texOwner[fxTexList])
+	}
+	st.claimSlot(fxTexChrome, fxOwnerLibrary)
+	if st.picker.chromeGen != 0 {
+		t.Fatalf("picker.chromeGen = %d after Library claimed t0, want 0 (invalidated)", st.picker.chromeGen)
+	}
+	if st.picker.stripGen != 4 || st.library.chromeGen != 5 {
+		t.Fatalf("claiming t0 disturbed the strip gens: picker=%d library=%d, want 4 and 5", st.picker.stripGen, st.library.chromeGen)
+	}
+	st.claimSlot(fxTexList, fxOwnerLibrary)
+	if st.picker.stripGen != 0 || st.picker.stripTexW != 0 || st.picker.stripTexH != 0 {
+		t.Fatalf("picker strip survived Library claiming t1: gen=%d %dx%d, want 0 0x0", st.picker.stripGen, st.picker.stripTexW, st.picker.stripTexH)
+	}
+	if st.library.stripGen != 6 {
+		t.Fatalf("library.stripGen = %d, want 6 (its own generation untouched)", st.library.stripGen)
+	}
+	st.picker.chromeImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	released := len(dev.released)
+	st.resetPicker(dev)
+	if len(dev.released) != released {
+		t.Fatalf("resetPicker released %v, want nothing (Library owns t0/t1)", dev.released[released:])
+	}
+	if st.picker.chromeImg != nil || st.picker.chromeGen != 0 {
+		t.Fatal("resetPicker left its own state behind")
+	}
+	// resetLibrary releases the slots Library does own.
+	st.resetLibrary(dev)
+	if st.texOwner[fxTexChrome] != fxOwnerNone || st.texOwner[fxTexList] != fxOwnerNone {
+		t.Fatal("resetLibrary left a slot owned")
+	}
+	for _, slot := range []uint32{fxTexChrome, fxTexList} {
+		if !slices.Contains(dev.released[released:], slot) {
+			t.Fatalf("resetLibrary released %v, want %d among them", dev.released[released:], slot)
+		}
+	}
+
+	// Library's own generations die when its slots are claimed away.
+	st.library.chromeGen, st.library.stripGen = 5, 6
+	st.claimSlot(fxTexChrome, fxOwnerLibrary)
+	st.claimSlot(fxTexList, fxOwnerLibrary)
+	st.claimSlot(fxTexChrome, fxOwnerScroll)
+	if st.library.chromeGen != 0 {
+		t.Fatalf("library.chromeGen = %d after Scroll claimed t0, want 0 (invalidated)", st.library.chromeGen)
+	}
+	st.claimSlot(fxTexList, fxOwnerMedia)
+	if st.library.stripGen != 0 {
+		t.Fatalf("library.stripGen = %d after Media claimed t1, want 0 (invalidated)", st.library.stripGen)
+	}
+
+	// Volume holds t2; Dash claims it away (volume.gen dies) and resetVolume must not release
+	// Dash's slot even with an image of its own left to tear down.
+	st.volume.gen = 9
+	st.claimSlot(fxTexOverlay, fxOwnerVolume)
+	st.dash.ovGen = 5
+	st.claimSlot(fxTexOverlay, fxOwnerDash)
+	if st.volume.gen != 0 {
+		t.Fatalf("volume.gen = %d after Dash claimed t2, want 0 (invalidated)", st.volume.gen)
+	}
+	if st.dash.ovGen != 5 {
+		t.Fatalf("dash.ovGen = %d, want 5 (its own generation untouched)", st.dash.ovGen)
+	}
+	st.volume.img = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	released = len(dev.released)
+	st.resetVolume(dev)
+	if len(dev.released) != released {
+		t.Fatalf("resetVolume released %v, want nothing (Dash owns t2)", dev.released[released:])
+	}
+	if st.volume.img != nil || st.volume.gen != 0 {
+		t.Fatal("resetVolume left its own state behind")
+	}
+	if st.texOwner[fxTexOverlay] != fxOwnerDash {
+		t.Fatal("resetVolume took Dash's slot")
+	}
+
+	// Controls hold t0; Scroll takes it back (controls.gen dies) and resetControls must not
+	// release Scroll's slot.
+	st.controls.gen = 2
+	st.claimSlot(fxTexChrome, fxOwnerControls)
+	st.claimSlot(fxTexChrome, fxOwnerScroll)
+	if st.controls.gen != 0 {
+		t.Fatalf("controls.gen = %d after Scroll claimed t0 back, want 0 (invalidated)", st.controls.gen)
+	}
+	st.controls.img = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	released = len(dev.released)
+	st.resetControls(dev)
+	if len(dev.released) != released {
+		t.Fatalf("resetControls released %v, want nothing (Scroll owns t0)", dev.released[released:])
+	}
+	if st.controls.img != nil || st.controls.gen != 0 {
+		t.Fatal("resetControls left its own state behind")
+	}
+	if st.texOwner[fxTexChrome] != fxOwnerScroll {
+		t.Fatal("resetControls took Scroll's slot")
+	}
+
+	// TurnVis holds t1; Media claims it away (turn.visGen dies), then Picker claims it from Media
+	// (media's slide/radar gens die), and resetMedia must not release Picker's slot.
+	st.turn.visGen = 3
+	st.claimSlot(fxTexList, fxOwnerTurnVis)
+	st.media.slideGen, st.media.radarGen = 7, 8
+	st.claimSlot(fxTexList, fxOwnerMedia)
+	if st.turn.visGen != 0 {
+		t.Fatalf("turn.visGen = %d after Media claimed t1, want 0 (invalidated)", st.turn.visGen)
+	}
+	if st.media.slideGen != 7 || st.media.radarGen != 8 {
+		t.Fatalf("media gens = %d %d, want 7 8 (its own generations untouched)", st.media.slideGen, st.media.radarGen)
+	}
+	st.claimSlot(fxTexList, fxOwnerPicker)
+	if st.media.slideGen != 0 || st.media.radarGen != 0 {
+		t.Fatalf("media gens survived Picker claiming t1: slide=%d radar=%d, want 0 0", st.media.slideGen, st.media.radarGen)
+	}
+	st.media.slideFGImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	released = len(dev.released)
+	st.resetMedia(dev)
+	if len(dev.released) != released {
+		t.Fatalf("resetMedia released %v, want nothing (Picker owns t1)", dev.released[released:])
+	}
+	if st.media.slideFGImg != nil {
+		t.Fatal("resetMedia left its own state behind")
+	}
+	if st.texOwner[fxTexList] != fxOwnerPicker {
+		t.Fatal("resetMedia took Picker's slot")
+	}
+
+	// --- The camera owner: Live Camera holds t0 (the live frame) and t2 (its premultiplied chrome).
+	// Claiming either slot away invalidates cam.gen, and resetCamera releases only the slots it
+	// still owns.
+	st.cam.gen = 11
+	st.cam.ovImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	st.claimSlot(fxTexChrome, fxOwnerCamera)
+	st.claimSlot(fxTexOverlay, fxOwnerCamera)
+	if st.texOwner[fxTexChrome] != fxOwnerCamera || st.texOwner[fxTexOverlay] != fxOwnerCamera {
+		t.Fatalf("camera did not take t0/t2: t0=%v t2=%v", st.texOwner[fxTexChrome], st.texOwner[fxTexOverlay])
+	}
+	// Dash claims t2 away: cam.gen dies while Dash's own ovGen lives on.
+	st.dash.ovGen = 5
+	st.claimSlot(fxTexOverlay, fxOwnerDash)
+	if st.cam.gen != 0 {
+		t.Fatalf("cam.gen = %d after Dash claimed t2, want 0 (invalidated)", st.cam.gen)
+	}
+	if st.dash.ovGen != 5 {
+		t.Fatalf("dash.ovGen = %d, want 5 (its own generation untouched)", st.dash.ovGen)
+	}
+	// resetCamera releases the t0 camera still owns, but never Dash's t2.
+	released = len(dev.released)
+	st.resetCamera(dev)
+	if !slices.Contains(dev.released[released:], fxTexChrome) {
+		t.Fatalf("resetCamera released %v, want fxTexChrome (camera still owned t0)", dev.released[released:])
+	}
+	if slices.Contains(dev.released[released:], fxTexOverlay) {
+		t.Fatalf("resetCamera released %v, want nothing for t2 (Dash owns it)", dev.released[released:])
+	}
+	if st.texOwner[fxTexChrome] != fxOwnerNone || st.texOwner[fxTexOverlay] != fxOwnerDash {
+		t.Fatalf("texOwner after resetCamera: t0=%v t2=%v, want none and Dash", st.texOwner[fxTexChrome], st.texOwner[fxTexOverlay])
+	}
+	if st.cam.ovImg != nil || st.cam.gen != 0 {
+		t.Fatal("resetCamera left its own state behind")
+	}
+	// Camera takes both slots back; Scroll claims t0 and Dash claims t2, killing cam.gen through
+	// either slot, and with nothing left owned resetCamera is a no-op.
+	st.cam.gen = 4
+	st.cam.ovImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	st.claimSlot(fxTexChrome, fxOwnerCamera)
+	st.claimSlot(fxTexOverlay, fxOwnerCamera)
+	st.claimSlot(fxTexChrome, fxOwnerScroll)
+	if st.cam.gen != 0 {
+		t.Fatalf("cam.gen = %d after Scroll claimed t0, want 0 (invalidated)", st.cam.gen)
+	}
+	st.claimSlot(fxTexOverlay, fxOwnerDash)
+	if st.cam.gen != 0 {
+		t.Fatalf("cam.gen = %d after Dash claimed t2, want 0 (invalidated)", st.cam.gen)
+	}
+	released = len(dev.released)
+	st.resetCamera(dev)
+	if len(dev.released) != released {
+		t.Fatalf("resetCamera released %v, want nothing (Scroll owns t0, Dash owns t2)", dev.released[released:])
+	}
+	if st.cam.ovImg != nil || st.cam.gen != 0 {
+		t.Fatal("resetCamera left its own state behind with no slot of its own")
+	}
+}
+
+// hashPickerOpts keys a picker's lazy strip on everything that changes what it must show: the
+// style key, the picker's title, its current choice, its options and swatches, and the card width
+// and list height the rows are laid out in. Identical inputs hash identically.
+func TestHashPickerOpts(t *testing.T) {
+	card := image.Rect(100, 50, 700, 600)
+	list := image.Rect(104, 112, 698, 590)
+	p := pickerView{
+		title: "Theme",
+		opts:  []string{"Warm", "Cool", "Dusk"},
+		cur:   1,
+		swatches: [][2]color.RGBA{
+			{{255, 200, 150, 255}, {200, 100, 50, 255}},
+			{{150, 200, 255, 255}, {50, 100, 200, 255}},
+			{{180, 150, 220, 255}, {90, 60, 140, 255}},
+		},
+	}
+	base := hashPickerOpts("pick|style", p, card, list)
+	if hashPickerOpts("pick|style", p, card, list) != base {
+		t.Fatal("hashPickerOpts is not deterministic")
+	}
+	changed := func(name, style string, p pickerView, card, list image.Rectangle) {
+		t.Helper()
+		if hashPickerOpts(style, p, card, list) == base {
+			t.Fatalf("hashPickerOpts ignores a changed %s", name)
+		}
+	}
+	q := p
+	q.title = "Skin"
+	changed("title", "pick|style", q, card, list)
+	q = p
+	q.cur = 2
+	changed("current choice", "pick|style", q, card, list)
+	q = p
+	q.opts = []string{"Warm", "Cool", "Night"}
+	changed("options", "pick|style", q, card, list)
+	q = p
+	q.swatches = nil
+	changed("swatches", "pick|style", q, card, list)
+	q = p
+	q.swatches = append([][2]color.RGBA(nil), p.swatches...)
+	q.swatches[1][0].G = 7
+	changed("swatch colours", "pick|style", q, card, list)
+	changed("style key", "pick|other", p, card, list)
+	// The hash reads the card's width and the list's height (their other edges are not part of it).
+	changed("card rect", "pick|style", p, card.Add(image.Pt(6, 0)), list)
+	changed("list rect", "pick|style", p, card, list.Add(image.Pt(0, -6)))
+}
+
+// tryGPUVolume stands down — (0, false), leaving the HUD to the CPU — over a stale canvas
+// (captured in an earlier second), mid drawer slide, or a moving page (cast, rain art).
+func TestGPUVolumeFreshnessAndSlideGuards(t *testing.T) {
+	d := &Display{r: newRenderer(image.NewRGBA(image.Rect(0, 0, 1280, 800)))} // d.dev == nil
+	at := time.Date(2026, 10, 4, 14, 7, 0, 0, time.Local)
+
+	// markCanvasFresh stamps the second it ran in; clearCanvasFresh zeroes it again.
+	d.gpuUI.markCanvasFresh(1, 7, true)
+	if d.gpuUI.canvasFreshSec == 0 {
+		t.Fatal("markCanvasFresh did not stamp canvasFreshSec")
+	}
+	d.gpuUI.clearCanvasFresh()
+	if d.gpuUI.canvasFreshSec != 0 {
+		t.Fatal("clearCanvasFresh did not zero canvasFreshSec")
+	}
+
+	// A stale canvas: the last clean one was captured in an earlier second, so the clock and
+	// timers behind the HUD would freeze — the GPU path must not present over it.
+	d.gpuUI.canvasFreshGen, d.gpuUI.canvasFreshSeq = 1, 7
+	d.gpuUI.canvasFreshSec = at.Unix()
+	stale := at.Add(-90 * time.Second)
+	if stale.Unix() == d.gpuUI.canvasFreshSec {
+		t.Fatal("test setup: the stale moment lands in the marked second")
+	}
+	if _, ok := d.tryGPUVolume(scene{now: stale, phase: "idle", showVolume: true}, stale); ok {
+		t.Fatal("volume HUD presented over a stale canvas")
+	}
+
+	// Mid drawer slide: the slide owns canvas_tex; the volume HUD waits for it to end.
+	d.gpuUI.drawerSlideStart = at
+	if _, ok := d.tryGPUVolume(scene{now: at, phase: "idle", showVolume: true}, at); ok {
+		t.Fatal("volume HUD presented mid drawer slide")
+	}
+	d.gpuUI.drawerSlideStart = time.Time{}
+
+	// Moving pages keep the volume HUD on the CPU path: a cast or rain art is never calm.
+	for _, s := range []scene{
+		{now: at, phase: "idle", showVolume: true, showCast: true},
+		{now: at, phase: "idle", showVolume: true, artFx: fxRain},
+	} {
+		if !gpuCueMovingPage(s, d.r, at) {
+			t.Fatal("moving page reported calm")
+		}
+		if _, ok := d.tryGPUVolume(s, at); ok {
+			t.Fatal("volume HUD presented over a moving page")
+		}
+	}
+}
+
+// d.seekMoving reflects the finger's moving flag, and tryGPUControls keeps the interactive sheets
+// and the Now Playing seekbar on the CPU path unless their exact preconditions hold.
+func TestGPUControlsGuards(t *testing.T) {
+	d := &Display{r: newRenderer(image.NewRGBA(image.Rect(0, 0, 1280, 800)))}
+	at := time.Date(2026, 10, 4, 14, 7, 0, 0, time.Local)
+
+	if d.seekMoving() {
+		t.Fatal("fresh Display reports a moving seek bar")
+	}
+	d.mu.Lock()
+	d.seekF.moving = true
+	d.mu.Unlock()
+	if !d.seekMoving() {
+		t.Fatal("seekMoving does not reflect d.seekF.moving")
+	}
+	d.mu.Lock()
+	d.seekF.moving = false
+	d.mu.Unlock()
+	if d.seekMoving() {
+		t.Fatal("seekMoving stuck on after the finger left")
+	}
+
+	// A light color sheet needs the Drawn dashboard up: neither a bare scene nor a streamed
+	// dashboard runs it on the GPU.
+	lamp := &dashboard.LightColor{Entity: "light.lamp", Name: "Lamp", Kelvin: true, MinK: 2000, MaxK: 6500}
+	if _, ok := d.tryGPUControls(scene{now: at, phase: "idle", dashColor: lamp}, at); ok {
+		t.Fatal("color sheet ran without the dashboard up")
+	}
+	if _, ok := d.tryGPUControls(scene{now: at, phase: "idle", showDash: true, dashMode: config.DashboardStreamed, dashColor: lamp}, at); ok {
+		t.Fatal("color sheet ran on a streamed dashboard")
+	}
+
+	// A running timer keeps the Now Playing seekbar on the CPU path even while its bar is shown.
+	seekScene := scene{
+		now: at, phase: "idle", nowPlaying: true,
+		musicSeek:     seekView{route: seekMusic, id: 7, dur: 3 * time.Minute, shown: true, to: time.Minute},
+		musicPosition: media.Position{Dur: 3 * time.Minute},
+		timers:        sampleTimers(),
+	}
+	if !seekScene.musicSeek.tappable() || len(seekScene.timers) == 0 {
+		t.Fatal("test setup: the seek bar must be tappable with a timer running")
+	}
+	if _, ok := d.tryGPUControls(seekScene, at); ok {
+		t.Fatal("seekbar drag ran with a timer counting down")
+	}
+}
+
+// home.SlideshowPair only offers a pair of photos mid-crossfade: with the slideshow idle (no
+// photos fetched yet) the display's GPU compositor gets nothing to blend and stays on the CPU.
+func TestHomeSlideshowPairIdle(t *testing.T) {
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
+	sl := config.Get().Home.Slideshow
+	sl.Mode = config.SlideshowBackground // past the mode gate: the pair check itself must say no.
+	if err := config.Set().Home().Slideshow(sl); err != nil {
+		t.Fatal(err)
+	}
+	prev, cur, elapsed, dur, ok := home.Get().SlideshowPair()
+	if ok {
+		t.Fatal("SlideshowPair reported a crossfade with the slideshow idle")
+	}
+	if prev != nil || cur != nil || elapsed != 0 || dur != 0 {
+		t.Fatalf("SlideshowPair = (%v, %v, %v, %v, %v), want nothing while idle", prev, cur, elapsed, dur, ok)
 	}
 }
 
@@ -1374,6 +1764,59 @@ func TestLazyStripRendersViewportThenExtendsIncrementally(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestGPURainbowReuseSurvivesCueResetAndControlPressBands(t *testing.T) {
+	// MF-NEW-1 regression guard: tryGPUCueFX calls turn.reset() on every Rainbow frame before
+	// tryGPURainbowSettled runs, so reset() must clear only baseOK and leave rbBaseOK intact;
+	// resetForGen clears both on helper restart.
+	var g gpuUIState
+	g.turn.baseOK = true
+	g.turn.rbBaseOK = true
+	g.turn.reset()
+	if g.turn.baseOK {
+		t.Fatal("turn.reset() did not clear Cue baseOK")
+	}
+	if !g.turn.rbBaseOK {
+		t.Fatal("turn.reset() cleared Rainbow rbBaseOK (defeats settled-Rainbow canvas reuse)")
+	}
+	g.resetForGen(nil, 2)
+	if g.turn.rbBaseOK {
+		t.Fatal("resetForGen did not clear Rainbow rbBaseOK")
+	}
+
+	// Color/Fan band drag guard: dragging on Kelvin/Hue or Fan speed stays on GPU; pressing a
+	// button (Done, swatch, preset) falls back to CPU so button press feedback still renders.
+	r := newRenderer(image.NewRGBA(image.Rect(0, 0, 1280, 800)))
+	kRect := image.Rect(300, 300, 900, 360)
+	hRect := image.Rect(300, 420, 900, 480)
+	doneRect := image.Rect(800, 600, 920, 650)
+	czones := []colorZone{
+		{r: kRect, kind: colorPartWhite},
+		{r: hRect, kind: colorPartHue},
+		{r: doneRect, kind: colorPartDone},
+	}
+	if !r.pressOnColorBand(scene{press: pressView{on: true, at: image.Pt(500, 330)}}, czones) {
+		t.Fatal("pressOnColorBand rejected Kelvin bar drag")
+	}
+	if !r.pressOnColorBand(scene{press: pressView{on: true, at: image.Pt(500, 450)}}, czones) {
+		t.Fatal("pressOnColorBand rejected Hue bar drag")
+	}
+	if r.pressOnColorBand(scene{press: pressView{on: true, at: image.Pt(850, 625)}}, czones) {
+		t.Fatal("pressOnColorBand accepted Done button press (should fall back to CPU)")
+	}
+
+	speedRect := image.Rect(300, 360, 900, 410)
+	fzones := []mediaZone{
+		{r: speedRect, kind: fanPartSpeed},
+		{r: doneRect, kind: fanPartDone},
+	}
+	if !r.pressOnFanSpeed(scene{press: pressView{on: true, at: image.Pt(600, 385)}}, fzones) {
+		t.Fatal("pressOnFanSpeed rejected speed bar drag")
+	}
+	if r.pressOnFanSpeed(scene{press: pressView{on: true, at: image.Pt(850, 625)}}, fzones) {
+		t.Fatal("pressOnFanSpeed accepted Done button press (should fall back to CPU)")
 	}
 }
 
