@@ -43,7 +43,7 @@ Known limits:
 ## Before you start
 
 - **Unlock the unit with saiyaku-athena** (by R0rt1z2 with bengris32 and FieryFlames; see
-  [Credits](#credits)), from the XDA thread [[UNLOCK][ROOT][TWRP][UNBRICK] Amazon Echo Show 8 2nd Gen - 2021 (athena)](https://xdaforums.com/t/unlock-root-twrp-unbrick-amazon-echo-show-8-2nd-gen-2021-athena.4804958/). It was tested on Fire OS 7080 (PS7574.1.7080N). The unlock also works on 7082, whose speaker tunings are the same as 7080's ([#263](https://github.com/HuskerMinion/techo5/issues/263)), so the installer takes it too; a full install on 7082 hasn't been reported yet. If your unit is on a version the installer doesn't know, see [A Fire OS version the installer doesn't know](#a-fire-os-version-the-installer-doesnt-know). The
+  [Credits](#credits)), from the XDA thread [[UNLOCK][ROOT][TWRP][UNBRICK] Amazon Echo Show 8 2nd Gen - 2021 (athena)](https://xdaforums.com/t/unlock-root-twrp-unbrick-amazon-echo-show-8-2nd-gen-2021-athena.4804958/). It was tested on Fire OS 7080 (PS7574.1.7080N). The unlock also works on 7082, whose speaker tunings are the same as 7080's ([#263](https://github.com/HuskerMinion/techo5/issues/263)), so the installer takes it too; a full install on 7082 hasn't been reported yet. A working install has also been reported on PS7571/5131 ([techo5-athena#11](https://github.com/HuskerMinion/techo5-athena/issues/11)). If your unit is on a version the installer doesn't know, see [A Fire OS version the installer doesn't know](#a-fire-os-version-the-installer-doesnt-know). The
   unlock can take several tries; that's normal. When it's done, the unit has TWRP in `recovery`.
 - **Never write `tee1`, `lk` or the preloader.** That is where the unlock lives, and writing any of
   them bricks the unit. The installer writes `system` and `boot`, checking each by name right
@@ -214,6 +214,10 @@ The software mute is as strong as the device's own software: it isn't a hardware
 button's latch. For a mute nothing on the device can undo, use the button. The camera goes off with
 either mute: the button's latch cuts it in hardware, and with the software mute on the camera can't
 be started and a running camera view stops within a moment.
+
+The 2nd gen Show 5 has the same two mutes and works the same way
+([install.md](install.md#the-microphone-mute)). On Amazon's own kernel the 2nd gen Show 8 has the
+latch alone: muting from Home Assistant or the screen sets it, and only the button lets it go.
 
 ## Which screen
 

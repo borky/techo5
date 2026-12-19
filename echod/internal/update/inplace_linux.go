@@ -30,7 +30,7 @@ import (
 var (
 	// inPlaceBoard is true on the boards whose store may hold one slot only. Every other board
 	// keeps the A/B install.
-	inPlaceBoard = archSuffix == "-cannoli" || archSuffix == "-brownie"
+	inPlaceBoard = archSuffix == "-cannoli" || archSuffix == "-brownie" || archSuffix == "-churro"
 
 	// inPlaceSuffix names which in-place board this binary was built for, as a variable so a test
 	// can exercise each board's guide text without rebuilding.
@@ -108,12 +108,24 @@ var (
 		inPlace:    "Updates with Fire OS kept (in place)",
 		techo5Only: "TECHO5 only",
 	}
+	// churroGuide: the Echo Pop installs with its slots on volumes of their own (userdata and system_b),
+	// so its updates go to the other slot; an in-place install waits on the ramdisk side (slotctl
+	// inplace-apply on boot_b, /run/techo5/inplace), and until then stops at the check for it
+	// (installInPlace).
+	churroGuide = boardGuide{
+		doc:        "docs/install-churro.md",
+		inPlace:    "in place",
+		techo5Only: "How the two boot slots are laid out",
+	}
 )
 
 // inPlaceGuide returns the guide for the in-place board this binary was built for.
 func inPlaceGuide() boardGuide {
-	if inPlaceSuffix == "-brownie" {
+	switch inPlaceSuffix {
+	case "-brownie":
 		return brownieGuide
+	case "-churro":
+		return churroGuide
 	}
 	return cannoliGuide
 }
@@ -154,11 +166,24 @@ func gzipUnpackedSize(path string) int64 {
 // frees: no per-file on-flash size can be read (UBIFS reports st_blocks as the size rounded up to 4 KiB,
 // uncompressed, which would credit more than the apparent size), so the apparent size is what there is
 // and the 10% and the margin in need() cover the rest.
+//
+// A file with several names counts once: the Echo Dots' root filesystems carry btbridge and ubiblock as
+// hard links to echod (TECHO5's cmd/internal/multicall), and counting each name would credit an emptied
+// slot with echod's size three times over, room that is not there.
 func dirSize(dir string) int64 {
 	var n int64
+	type inode struct{ dev, ino uint64 }
+	seen := map[inode]bool{}
 	filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
 		if err == nil && d.Type().IsRegular() {
 			if fi, e := d.Info(); e == nil {
+				if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+					id := inode{uint64(st.Dev), uint64(st.Ino)}
+					if seen[id] {
+						return nil
+					}
+					seen[id] = true
+				}
 				n += fi.Size()
 			}
 		}

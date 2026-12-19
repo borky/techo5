@@ -9,9 +9,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
-	"syscall"
+
+	"github.com/HuskerMinion/techo5/echod/internal/feature/vendorwake/keywords"
 )
 
 const (
@@ -62,7 +64,10 @@ type Staged struct {
 	Libs       int      // libraries written under lib/
 	ModelFiles int      // model files written under local/models/keyword/*/ALEXA/
 	Bytes      int64    // total bytes written across all staged files
-	Locales    []string // locales staged (always includes "en-US")
+	Locales    []string // locales Alexa was staged from (always includes "en-US")
+	Dropped    []string // sorted regional variants left out because they would not fit the byte limit
+	Words      []string // sorted words besides Alexa staged
+	FoundWords []string // sorted words besides Alexa the source holds in en-US or a requested locale
 }
 
 type stagePlannedModel struct {
@@ -234,6 +239,22 @@ func (s *streamStageTarget) copyFile(fsys FS, srcResolved string, ent Entry, dst
 // directories and regular files, matching vendorwake.Adopt. Files are written mode 0644 and
 // directories mode 0755; nothing else is created. On error, any files created by Stage are removed.
 func Stage(fsys FS, dst string, locales []string, lim StageLimits) (Staged, error) {
+	return StageWords(fsys, dst, locales, nil, lim)
+}
+
+// StageWords is Stage for a copy that also takes words besides Alexa (folder names such as COMPUTER),
+// each once as keywords.Pick chooses; a word the source does not hold is skipped.
+func StageWords(fsys FS, dst string, locales, words []string, lim StageLimits) (Staged, error) {
+	return stageWords(fsys, dst, locales, words, false, lim)
+}
+
+// StageWordsOnly is StageWords for a file made for another Echo model: only the words asked for, each
+// once, and no engine, linker or Alexa (the unit keeps its own); FoundWords lists the words it holds.
+func StageWordsOnly(fsys FS, dst string, locales, words []string, lim StageLimits) (Staged, error) {
+	return stageWords(fsys, dst, locales, words, true, lim)
+}
+
+func stageWords(fsys FS, dst string, locales, words []string, wordsOnly bool, lim StageLimits) (Staged, error) {
 	if fsys == nil {
 		return Staged{}, fmt.Errorf("%w: nil filesystem", ErrFormat)
 	}
@@ -263,7 +284,11 @@ func Stage(fsys FS, dst string, locales []string, lim StageLimits) (Staged, erro
 		createdDirs: map[string]bool{dstClean: true},
 		copyBuf:     make([]byte, stageCopyBufSize),
 	}
-	staged, err := stageCore(fsys, target, requestedLocales, lim)
+	wantWords, ok := keywords.Words(words)
+	if !ok {
+		return Staged{}, fmt.Errorf("%w: invalid word in %q", ErrFormat, words)
+	}
+	staged, err := stageCore(fsys, target, stageModelRequest{sorted: requestedLocales, order: locales, words: wantWords, wordsOnly: wordsOnly}, lim)
 	if err != nil {
 		return Staged{}, err
 	}
@@ -275,6 +300,20 @@ func Stage(fsys FS, dst string, locales []string, lim StageLimits) (Staged, erro
 // streaming them to sink without touching the local filesystem. Libraries are
 // inspected for DT_NEEDED in memory within lim.MaxBytes before being emitted.
 func StageStream(fsys FS, sink StageSink, locales []string, lim StageLimits) (Staged, error) {
+	return StageStreamWords(fsys, sink, locales, nil, lim)
+}
+
+// StageStreamWords is StageStream for a copy that also takes words besides Alexa (StageWords).
+func StageStreamWords(fsys FS, sink StageSink, locales, words []string, lim StageLimits) (Staged, error) {
+	return stageStreamWords(fsys, sink, locales, words, false, lim)
+}
+
+// StageStreamWordsOnly is StageStreamWords for a file made for another Echo model (StageWordsOnly).
+func StageStreamWordsOnly(fsys FS, sink StageSink, locales, words []string, lim StageLimits) (Staged, error) {
+	return stageStreamWords(fsys, sink, locales, words, true, lim)
+}
+
+func stageStreamWords(fsys FS, sink StageSink, locales, words []string, wordsOnly bool, lim StageLimits) (Staged, error) {
 	if fsys == nil {
 		return Staged{}, fmt.Errorf("%w: nil filesystem", ErrFormat)
 	}
@@ -290,16 +329,27 @@ func StageStream(fsys FS, sink StageSink, locales []string, lim StageLimits) (St
 		return Staged{}, err
 	}
 
+	wantWords, ok := keywords.Words(words)
+	if !ok {
+		return Staged{}, fmt.Errorf("%w: invalid word in %q", ErrFormat, words)
+	}
 	target := &streamStageTarget{
 		sink:        sink,
 		emittedDirs: make(map[string]bool),
 	}
-	return stageCore(fsys, target, requestedLocales, lim)
+	return stageCore(fsys, target, stageModelRequest{sorted: requestedLocales, order: locales, words: wantWords, wordsOnly: wordsOnly}, lim)
 }
 
-func stageCore(fsys FS, target stageTarget, requestedLocales []string, lim StageLimits) (Staged, error) {
+// stageModelRequest is what keyword models a copy asks for: the requested locales sorted (en-US
+// included, as validated), the same in the caller's order of preference, and the words besides Alexa.
+type stageModelRequest struct {
+	sorted, order, words []string
+	wordsOnly            bool // only the words: no build.prop, engine, linker or Alexa (a file for another model)
+}
+
+func stageCore(fsys FS, target stageTarget, req stageModelRequest, lim StageLimits) (Staged, error) {
 	if mpFS, mpPrefix := unwrapMultiPass(fsys); mpFS != nil {
-		return stageCoreMultiPass(fsys, mpFS, mpPrefix, target, requestedLocales, lim)
+		return stageCoreMultiPass(fsys, mpFS, mpPrefix, target, req, lim)
 	}
 
 	remainingBytes := lim.MaxBytes
@@ -314,6 +364,10 @@ func stageCore(fsys FS, target stageTarget, requestedLocales []string, lim Stage
 		staged.Bytes += written
 		staged.Files++
 		return needed, nil
+	}
+
+	if req.wordsOnly {
+		return stageModelsOnly(fsys, target, req, lim, &staged, copyOne)
 	}
 
 	// 1. Copy build.prop and bin/linker.
@@ -418,41 +472,10 @@ func stageCore(fsys FS, target stageTarget, requestedLocales []string, lim Stage
 		}
 	}
 
-	// 3. Collect and copy ALEXA keyword models for en-US + requested locales.
-	var (
-		modelFiles []stagePlannedModel
-		modelDirs  []string
-		fileCount  int
-	)
-
-	for _, loc := range requestedLocales {
-		alexaRel := path.Join("local/models/keyword", loc, stageKeywordWord)
-		resolvedAlexa, alexaEnt, err := resolveInFS(fsys, alexaRel, lim.MaxDepth, lim.MaxSymlinks)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				if loc == stageRequiredLocale {
-					return Staged{}, fmt.Errorf("%w: required %s %s model directory not found", ErrNotFound, stageRequiredLocale, stageKeywordWord)
-				}
-				continue
-			}
-			return Staged{}, fmt.Errorf("locale %s: %w", loc, err)
-		}
-		if !alexaEnt.Mode.IsDir() {
-			if loc == stageRequiredLocale {
-				return Staged{}, fmt.Errorf("%w: required %s %s model path is not a directory", ErrFormat, stageRequiredLocale, stageKeywordWord)
-			}
-			continue
-		}
-
-		modelDirs = append(modelDirs, alexaRel)
-		visitedDirs := map[string]bool{resolvedAlexa: true}
-		locFiles, locDirs, err := walkStageModelDir(fsys, resolvedAlexa, alexaRel, visitedDirs, 0, &fileCount, lim)
-		if err != nil {
-			return Staged{}, fmt.Errorf("locale %s: %w", loc, err)
-		}
-		modelDirs = append(modelDirs, locDirs...)
-		modelFiles = append(modelFiles, locFiles...)
-		staged.Locales = append(staged.Locales, loc)
+	// 3. Collect and copy the keyword models: Alexa for en-US + requested locales, and each word asked for.
+	modelFiles, modelDirs, err := planStageModels(fsys, req, lim, &staged, remainingBytes)
+	if err != nil {
+		return Staged{}, err
 	}
 
 	for _, d := range modelDirs {
@@ -471,6 +494,27 @@ func stageCore(fsys FS, target stageTarget, requestedLocales []string, lim Stage
 	return staged, nil
 }
 
+// stageModelsOnly copies only the keyword model folders a words-only request chooses.
+func stageModelsOnly(fsys FS, target stageTarget, req stageModelRequest, lim StageLimits, staged *Staged,
+	copyOne func(string, Entry, string, bool) ([]string, error)) (Staged, error) {
+	modelFiles, modelDirs, err := planStageModels(fsys, req, lim, staged, lim.MaxBytes)
+	if err != nil {
+		return Staged{}, err
+	}
+	for _, d := range modelDirs {
+		if err := target.ensureDir(d); err != nil {
+			return Staged{}, err
+		}
+	}
+	for _, mf := range modelFiles {
+		if _, err := copyOne(mf.srcResolved, mf.ent, mf.dstRel, false); err != nil {
+			return Staged{}, err
+		}
+		staged.ModelFiles++
+	}
+	return *staged, nil
+}
+
 type stagePlannedLib struct {
 	name        string
 	srcResolved string
@@ -482,11 +526,14 @@ type stagePlannedLib struct {
 // all metadata lookups hit the pinned pass-1/pass-2 cache, all initial files (build.prop,
 // bin/linker, seed Pryon libraries, and every wanted ALEXA model file) are fetched together in
 // one data pass, and each DT_NEEDED wave is fetched in one pass with unpinned eviction between waves.
-func stageCoreMultiPass(fsys FS, mpFS *multiPassFS, mpPrefix string, target stageTarget, requestedLocales []string, lim StageLimits) (Staged, error) {
-	if mpFS.mp.Passes() > BlockOTAMaxPasses {
-		return Staged{}, fmt.Errorf("%w: exceeded max passes (%d)", ErrLimit, BlockOTAMaxPasses)
+// stageMaxPasses is Stage's cap on passes over an update file (a variable for tests).
+var stageMaxPasses = BlockOTAMaxPasses
+
+func stageCoreMultiPass(fsys FS, mpFS *multiPassFS, mpPrefix string, target stageTarget, req stageModelRequest, lim StageLimits) (Staged, error) {
+	if mpFS.mp.Passes() > stageMaxPasses {
+		return Staged{}, fmt.Errorf("%w: exceeded max passes (%d)", ErrLimit, stageMaxPasses)
 	}
-	prevMaxPasses := mpFS.mp.setMaxPasses(BlockOTAMaxPasses)
+	prevMaxPasses := mpFS.mp.setMaxPasses(stageMaxPasses)
 	defer mpFS.mp.setMaxPasses(prevMaxPasses)
 
 	toRawPath := func(rel string) string {
@@ -508,6 +555,38 @@ func stageCoreMultiPass(fsys FS, mpFS *multiPassFS, mpPrefix string, target stag
 		staged.Bytes += written
 		staged.Files++
 		return needed, nil
+	}
+
+	if req.wordsOnly {
+		modelFiles, modelDirs, err := planStageModels(fsys, req, lim, &staged, lim.MaxBytes)
+		if err != nil {
+			return Staged{}, err
+		}
+		for _, d := range modelDirs {
+			if err := target.ensureDir(d); err != nil {
+				return Staged{}, err
+			}
+		}
+		batch := make([]multiPassBatchItem, 0, len(modelFiles))
+		for _, mf := range modelFiles {
+			mf := mf
+			batch = append(batch, multiPassBatchItem{
+				rawPath: toRawPath(mf.srcResolved),
+				run: func() error {
+					if _, err := copyOne(mf.srcResolved, mf.ent, mf.dstRel, false); err != nil {
+						return err
+					}
+					staged.ModelFiles++
+					return nil
+				},
+			})
+		}
+		if len(batch) > 0 {
+			if err := mpFS.runDataBatch(batch, false); err != nil {
+				return Staged{}, err
+			}
+		}
+		return staged, nil
 	}
 
 	// 1. Resolve all initial files and directories using cached metadata (0 stream passes).
@@ -584,41 +663,13 @@ func stageCoreMultiPass(fsys FS, mpFS *multiPassFS, mpPrefix string, target stag
 		})
 	}
 
-	var (
-		modelFiles []stagePlannedModel
-		modelDirs  []string
-		fileCount  int
-	)
-	for _, loc := range requestedLocales {
-		alexaRel := path.Join("local/models/keyword", loc, stageKeywordWord)
-		resolvedAlexa, alexaEnt, err := resolveInFS(fsys, alexaRel, lim.MaxDepth, lim.MaxSymlinks)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				if loc == stageRequiredLocale {
-					return Staged{}, fmt.Errorf("%w: required %s %s model directory not found", ErrNotFound, stageRequiredLocale, stageKeywordWord)
-				}
-				continue
-			}
-			return Staged{}, fmt.Errorf("locale %s: %w", loc, err)
-		}
-		if !alexaEnt.Mode.IsDir() {
-			if loc == stageRequiredLocale {
-				return Staged{}, fmt.Errorf("%w: required %s %s model path is not a directory", ErrFormat, stageRequiredLocale, stageKeywordWord)
-			}
-			continue
-		}
-
-		modelDirs = append(modelDirs, alexaRel)
-		visitedDirs := map[string]bool{resolvedAlexa: true}
-		locFiles, locDirs, err := walkStageModelDir(fsys, resolvedAlexa, alexaRel, visitedDirs, 0, &fileCount, lim)
-		if err != nil {
-			return Staged{}, fmt.Errorf("locale %s: %w", loc, err)
-		}
-		modelDirs = append(modelDirs, locDirs...)
-		modelFiles = append(modelFiles, locFiles...)
-		staged.Locales = append(staged.Locales, loc)
+	// The models are planned before the engine's whole library closure is known here, so the regional
+	// variants that may be left out (#866) are held back and copied in a last pass after the DT_NEEDED
+	// waves, when what is left of the limit is exact.
+	modelFiles, modelDirs, variants, err := planStageModelsSplit(fsys, req, lim, &staged)
+	if err != nil {
+		return Staged{}, err
 	}
-
 	for _, d := range modelDirs {
 		if err := target.ensureDir(d); err != nil {
 			return Staged{}, err
@@ -748,7 +799,259 @@ func stageCoreMultiPass(fsys FS, mpFS *multiPassFS, mpPrefix string, target stag
 		}
 	}
 
+	// 4. The regional variants that fit what is left, the most preferred first; the rest are left out.
+	// They take one more pass (or a few, for deep extents), so with the pass budget spent before any of
+	// their files is written they are all left out too, rather than failing the copy the core made.
+	var (
+		variantBatch []multiPassBatchItem
+		chosen       []string
+		copied       int
+	)
+	left := remainingBytes
+	for i, v := range variants {
+		if v.bytes > left {
+			for _, rest := range variants[i:] {
+				staged.Dropped = append(staged.Dropped, rest.d.Locale)
+			}
+			break
+		}
+		left -= v.bytes
+		chosen = append(chosen, v.d.Locale)
+		v := v
+		dirsMade := false
+		for _, mf := range v.files {
+			mf := mf
+			variantBatch = append(variantBatch, multiPassBatchItem{
+				rawPath: toRawPath(mf.srcResolved),
+				run: func() error {
+					// The folders only once a file of theirs is on its way, so a variant left out
+					// leaves no empty folder behind.
+					if !dirsMade {
+						for _, d := range append([]string{v.d.Path()}, v.sub...) {
+							if err := target.ensureDir(d); err != nil {
+								return err
+							}
+						}
+						dirsMade = true
+					}
+					if _, err := copyOne(mf.srcResolved, mf.ent, mf.dstRel, false); err != nil {
+						return err
+					}
+					copied++
+					staged.ModelFiles++
+					return nil
+				},
+			})
+		}
+	}
+	if err := mpFS.runDataBatch(variantBatch, true); err != nil {
+		if !errors.Is(err, errMaxPasses) || copied > 0 {
+			return Staged{}, err
+		}
+		staged.Dropped = append(staged.Dropped, chosen...)
+		chosen = nil
+	}
+	staged.Locales = append(staged.Locales, chosen...)
+	sort.Strings(staged.Locales)
+	sort.Strings(staged.Dropped)
+
 	return staged, nil
+}
+
+// stagePlannedDir is one keyword model folder to copy, walked: its files, subfolders and total size.
+type stagePlannedDir struct {
+	d     keywords.Dir
+	files []stagePlannedModel
+	sub   []string
+	bytes int64
+}
+
+// planStageModels resolves the keyword model folders keywords.Pick chooses (Alexa's en-US one required)
+// and walks them, recording on staged the locales Alexa comes from, the words taken and the words found.
+// Over budget, the regional variants of Alexa are left out, the least preferred first (#866).
+func planStageModels(fsys FS, req stageModelRequest, lim StageLimits, staged *Staged, budget int64) ([]stagePlannedModel, []string, error) {
+	planned, err := walkStageModels(fsys, req, lim, staged)
+	if err != nil {
+		return nil, nil, err
+	}
+	core, variants := splitStageVariants(planned)
+	var total int64
+	for _, pd := range planned {
+		total += pd.bytes
+	}
+	for len(variants) > 0 && total > budget {
+		last := variants[len(variants)-1]
+		total -= last.bytes
+		staged.Dropped = append(staged.Dropped, last.d.Locale)
+		variants = variants[:len(variants)-1]
+	}
+	files, dirs := flattenStageModels(append(core, variants...), staged)
+	sort.Strings(staged.Dropped)
+	return files, dirs, nil
+}
+
+// planStageModelsSplit is planStageModels for a source whose library closure is not known yet: it
+// returns the folders that always go (Alexa in en-US and in the first requested locale that has it, and
+// the words) flattened, and the regional variants apart, most preferred first, for the caller to copy
+// as far as they fit. staged.Locales lists only the first; the caller adds the variants it copies.
+func planStageModelsSplit(fsys FS, req stageModelRequest, lim StageLimits, staged *Staged) ([]stagePlannedModel, []string, []stagePlannedDir, error) {
+	planned, err := walkStageModels(fsys, req, lim, staged)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	core, variants := splitStageVariants(planned)
+	files, dirs := flattenStageModels(core, staged)
+	return files, dirs, variants, nil
+}
+
+// splitStageVariants parts planned into the folders that always go and the regional variants of Alexa
+// (every Alexa folder after en-US's and the first requested locale's), keeping each in order.
+func splitStageVariants(planned []stagePlannedDir) (core, variants []stagePlannedDir) {
+	extras := 0
+	for _, pd := range planned {
+		if pd.d.Word == stageKeywordWord && pd.d.Locale != stageRequiredLocale {
+			extras++
+			if extras > 1 {
+				variants = append(variants, pd)
+				continue
+			}
+		}
+		core = append(core, pd)
+	}
+	return core, variants
+}
+
+// flattenStageModels lists planned's files and folders and records its locales and words on staged.
+func flattenStageModels(planned []stagePlannedDir, staged *Staged) ([]stagePlannedModel, []string) {
+	var (
+		modelFiles []stagePlannedModel
+		modelDirs  []string
+	)
+	for _, pd := range planned {
+		modelDirs = append(modelDirs, pd.d.Path())
+		modelDirs = append(modelDirs, pd.sub...)
+		modelFiles = append(modelFiles, pd.files...)
+		if pd.d.Word == stageKeywordWord {
+			staged.Locales = append(staged.Locales, pd.d.Locale)
+		} else {
+			staged.Words = append(staged.Words, pd.d.Word)
+		}
+	}
+	sort.Strings(staged.Locales)
+	sort.Strings(staged.Words)
+	return modelFiles, modelDirs
+}
+
+// walkStageModels resolves and walks the folders keywords.Pick chooses, in its order, and records the
+// words found on staged.
+func walkStageModels(fsys FS, req stageModelRequest, lim StageLimits, staged *Staged) ([]stagePlannedDir, error) {
+	var order []string
+	for _, l := range req.order {
+		if l = strings.TrimSpace(l); l != "" && l != stageRequiredLocale {
+			order = append(order, l)
+		}
+	}
+	// Alexa beyond en-US keeps its old order (sorted); a word goes by the caller's preference.
+	for _, l := range req.sorted {
+		if !slices.Contains(order, l) && l != stageRequiredLocale {
+			order = append(order, l)
+		}
+	}
+
+	resolved := map[keywords.Dir]string{}
+	var walkErr error
+	has := func(loc, word string) bool {
+		d := keywords.Dir{Locale: loc, Word: word}
+		src, ent, err := resolveInFS(fsys, d.Path(), lim.MaxDepth, lim.MaxSymlinks)
+		if err != nil {
+			if !errors.Is(err, ErrNotFound) && walkErr == nil {
+				walkErr = fmt.Errorf("locale %s: %w", loc, err)
+			}
+			return false
+		}
+		if !ent.Mode.IsDir() {
+			return false
+		}
+		if word != stageKeywordWord {
+			// A word needs its manifest; Alexa's folders are taken as before.
+			if _, mEnt, err := resolveInFS(fsys, d.Path()+"/pryon.manifest", lim.MaxDepth, lim.MaxSymlinks); err != nil || !mEnt.Mode.IsRegular() {
+				return false
+			}
+		}
+		resolved[d] = src
+		return true
+	}
+
+	if !req.wordsOnly {
+		// Alexa's en-US folder must be there, as a directory.
+		alexaRel := path.Join("local/models/keyword", stageRequiredLocale, stageKeywordWord)
+		_, alexaEnt, err := resolveInFS(fsys, alexaRel, lim.MaxDepth, lim.MaxSymlinks)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil, fmt.Errorf("%w: required %s %s model directory not found", ErrNotFound, stageRequiredLocale, stageKeywordWord)
+			}
+			return nil, fmt.Errorf("locale %s: %w", stageRequiredLocale, err)
+		}
+		if !alexaEnt.Mode.IsDir() {
+			return nil, fmt.Errorf("%w: required %s %s model path is not a directory", ErrFormat, stageRequiredLocale, stageKeywordWord)
+		}
+		has(stageRequiredLocale, stageKeywordWord)
+	}
+
+	dirs := keywords.Pick(req.words, order, has)
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	if req.wordsOnly {
+		// Another model's Alexa is never taken: the unit keeps its own.
+		dirs = slices.DeleteFunc(dirs, func(d keywords.Dir) bool { return d.Word == stageKeywordWord })
+	}
+	var (
+		planned   []stagePlannedDir
+		fileCount int
+	)
+	for _, d := range dirs {
+		src := resolved[d]
+		visitedDirs := map[string]bool{src: true}
+		files, sub, err := walkStageModelDir(fsys, src, d.Path(), visitedDirs, 0, &fileCount, lim)
+		if err != nil {
+			return nil, fmt.Errorf("locale %s %s: %w", d.Locale, d.Word, err)
+		}
+		pd := stagePlannedDir{d: d, files: files, sub: sub}
+		for _, f := range files {
+			pd.bytes += f.ent.Size
+		}
+		planned = append(planned, pd)
+	}
+	staged.FoundWords = stageFoundWords(fsys, append([]string{stageRequiredLocale}, order...), lim)
+	return planned, nil
+}
+
+// stageFoundWords lists the words besides Alexa the source holds (a folder with a pryon.manifest) in
+// any of locales: what the owner may choose to copy. Best effort: an unreadable folder lists nothing.
+func stageFoundWords(fsys FS, locales []string, lim StageLimits) []string {
+	var out []string
+	for _, loc := range locales {
+		src, ent, err := resolveInFS(fsys, path.Join("local/models/keyword", loc), lim.MaxDepth, lim.MaxSymlinks)
+		if err != nil || !ent.Mode.IsDir() {
+			continue
+		}
+		entries, err := fsys.ReadDir(src)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			w := e.Name
+			if w == stageKeywordWord || !keywords.ValidWord(w) || slices.Contains(out, w) {
+				continue
+			}
+			if _, mEnt, err := resolveInFS(fsys, path.Join("local/models/keyword", loc, w, "pryon.manifest"), lim.MaxDepth, lim.MaxSymlinks); err == nil && mEnt.Mode.IsRegular() {
+				out = append(out, w)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func normalizeStageLocales(locales []string) ([]string, error) {
@@ -1079,7 +1382,7 @@ func stageCopyFile(
 		defer c.Close()
 	}
 
-	out, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
+	out, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|oNoFollow, 0o644)
 	if err != nil {
 		return "", 0, fmt.Errorf("create %s: %w", dstRel, err)
 	}

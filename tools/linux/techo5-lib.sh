@@ -16,6 +16,28 @@ t5_tmp() {
 	echo "$_t5_r"
 }
 
+# t5_dhcp_name: the device's configured name as a DNS label for DHCP option 12: the name file's first
+# line in lower case, every run of anything but a-z and 0-9 one "-", cut to 63 characters and only then
+# no "-" at either end. Byte by byte (LC_ALL=C), so a letter outside ASCII is a "-" whatever the locale.
+# Falls back to "techo5" while the unit has no name yet. lib/wifi's dhcpLabel is the same rule, for the
+# client the daemon starts itself. T5_NAME_FILE is for the tests.
+t5_dhcp_name() {
+	_t5_f=${T5_NAME_FILE:-/data/misc/techo5/name}
+	[ -r "$_t5_f" ] || _t5_f=/data/misc/echolocal/name
+	_t5_n=$(head -n 1 "$_t5_f" 2>/dev/null | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C sed 's/[^a-z0-9]/-/g; s/--*/-/g' |
+		cut -c1-63 | LC_ALL=C sed 's/^-//; s/-$//')
+	[ -n "$_t5_n" ] || _t5_n=techo5
+	echo "$_t5_n"
+}
+
+# t5_dhcp_args: udhcpc options that send the hostname (option 12) and ask the DHCP server to
+# update the DNS name: "-x hostname:<name> -F <name>". Unquoted at the call site so the two
+# options arrive as four words.
+t5_dhcp_args() {
+	_t5_n=$(t5_dhcp_name)
+	echo "-x hostname:$_t5_n -F $_t5_n"
+}
+
 # t5_private_logs dir name...: the named logs in dir, made root's alone (0600) before anything is
 # written to them. Bluetooth's and the bus's logs name devices and addresses, and /var/log is readable
 # by the users other than root that run here (feature/addons).
@@ -290,7 +312,7 @@ t5_wifi_watch() {
 				# The lease client started with no network is still asking; one that gave up is
 				# started again.
 				pidof udhcpc >/dev/null || udhcpc -i wlan0 -B -b -R -p /run/udhcpc.pid \
-					-s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > $(t5_tmp)/udhcpc.log 2>&1
+					-s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" $(t5_dhcp_args) > $(t5_tmp)/udhcpc.log 2>&1
 			else
 				log "wifi: reconfigure after a change to $conf failed"
 			fi
@@ -640,7 +662,7 @@ t5_wifi_up() {
 	# The lease client is started too, in the background: a network joined from the screen asks it for
 	# an address (lib/wifi renews it), and it keeps trying until there is one.
 	if ! grep -q '^network={' "$conf"; then
-		pidof udhcpc >/dev/null || udhcpc -i wlan0 -B -b -R -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > $(t5_tmp)/udhcpc.log 2>&1
+		pidof udhcpc >/dev/null || udhcpc -i wlan0 -B -b -R -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" $(t5_dhcp_args) > $(t5_tmp)/udhcpc.log 2>&1
 		log "wifi: no network saved yet"
 		return 1
 	fi
@@ -652,7 +674,7 @@ t5_wifi_up() {
 		log "wifi: not associated ($(wpa_cli -p /run/wpa -i wlan0 status 2>/dev/null | grep wpa_state))"
 		# The supplicant goes on joining; the lease client is started now so the join, when it comes, gets
 		# an address without waiting for the keeper. techo5-net stops it for a fixed address once joined.
-		pidof udhcpc >/dev/null || udhcpc -i wlan0 -B -b -R -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" > $(t5_tmp)/udhcpc.log 2>&1
+		pidof udhcpc >/dev/null || udhcpc -i wlan0 -B -b -R -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" $(t5_dhcp_args) > $(t5_tmp)/udhcpc.log 2>&1
 		return 1
 	fi
 	# A mainline kernel's radio starts on the world domain (country 00), where 5 GHz is passive scan only
@@ -667,7 +689,7 @@ t5_wifi_up() {
 	if [ -x "${T5_NET:-/usr/local/sbin/techo5-net}" ]; then
 		T5_DHCP_BG=1 "${T5_NET:-/usr/local/sbin/techo5-net}" up
 	elif ! pidof udhcpc >/dev/null; then
-		(udhcpc -i wlan0 -B -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}") < /dev/null > $(t5_tmp)/udhcpc.log 2>&1 &
+		(udhcpc -i wlan0 -B -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" $(t5_dhcp_args)) < /dev/null > $(t5_tmp)/udhcpc.log 2>&1 &
 	fi
 	t5_lease_wait $(( ${WIFI_LEASE_WAIT:-30} + ${T5_DHCP_TRIES_S:-30} ))
 	case $? in

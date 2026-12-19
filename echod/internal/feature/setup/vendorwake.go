@@ -8,8 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,11 +27,18 @@ import (
 
 func init() {
 	routes["/setup/vendor-wake/upload"] = (*Feature).vendorWakeUpload
+	routes["/setup/vendor-wake/own"] = (*Feature).vendorWakeOwn
 }
 
 // Package hooks overridden in tests.
 var (
 	vendorWakeOfferable = upload.Offerable
+	// vendorWakeOwnable is whether this unit copies Amazon's engine from its own Fire OS (the Dots), and
+	// vendorWakeAdoptOwn runs that copy with the ticked words; tests replace them.
+	vendorWakeOwnable   = vendorwake.OwnFireOS
+	vendorWakeHasEngine = vendorwake.HasEngineCopy
+	vendorWakeAdoptOwn  = vendorwake.AdoptOwn
+	vendorWakeOwnMu     sync.Mutex // one copy from the unit's own Fire OS at a time from this page
 	vendorWakeBoard     = func() string { return layout.Board }
 
 	vwTokenOnce sync.Once
@@ -153,6 +162,17 @@ func vendorWakeLocales() []string {
 	return vendorwake.CandidateLocales(lang, c.Home.Place.Country)
 }
 
+// vendorWakePreferred is the locale the engine runs in for the device's language, from what store holds
+// (the same choice detect makes).
+func vendorWakePreferred(store string) string {
+	c := config.Get()
+	lang := strings.TrimSpace(c.Screen.Language)
+	if lang == "" {
+		lang = c.Brain.Language
+	}
+	return vendorwake.PreferredLocale(store, lang, c.Home.Place.Country)
+}
+
 // vendorWakeUpload upgrades a signed-in setup-page WebSocket and adopts Amazon's
 // Pryon wake-word engine from an owner-selected Fire OS backup or update file
 // streamed on demand over rangefeed.
@@ -222,6 +242,8 @@ func (f *Feature) vendorWakeUpload(w http.ResponseWriter, r *http.Request) {
 	opts := rangefeed.ServeOptions{
 		ExpectedToken: vendorWakeToken(token),
 		JobTimeout:    rangefeed.DefaultJobTimeout,
+		// A job still reading the file goes on past the 20 minutes, up to the page's own hour (#866).
+		JobMaxTimeout: rangefeed.DefaultJobMaxTimeout,
 		Source:        srcOpts,
 		FormatError:   formatVendorWakeError,
 	}
@@ -229,6 +251,7 @@ func (f *Feature) vendorWakeUpload(w http.ResponseWriter, r *http.Request) {
 	var adopted vendorwake.Result
 	err = rangefeed.ServeConn(wsCtx, conn, opts, func(jobCtx context.Context, job *rangefeed.Job) (rangefeed.Done, error) {
 		res, err := upload.RunWithHooks(jobCtx, job, board, store, locales, upload.Hooks{
+			Words:          job.Words,
 			FormatProgress: formatVendorWakeProgress,
 			OnActivity:     touchSession,
 		})
@@ -240,13 +263,7 @@ func (f *Feature) vendorWakeUpload(w http.ResponseWriter, r *http.Request) {
 		// Register Amazon's wake word in the live library before asking Home Assistant
 		// to refresh, so a Show or Spot that booted without an adopted copy offers it
 		// right away without a reboot.
-		models().SetVendorWords([]wake.Model{{
-			ID:        vendorwake.WordID,
-			Phrase:    vendorwake.WordPhrase,
-			Languages: []string{"en"},
-			Kind:      wake.KindVendor,
-		}})
-		whenIdle.ask() // let Home Assistant refresh what wake words the device can hear
+		registerVendorWords(store)
 		dev, _ := upload.BoardFor(board)
 		return rangefeed.Done{
 			Device:       dev,
@@ -255,11 +272,17 @@ func (f *Feature) vendorWakeUpload(w http.ResponseWriter, r *http.Request) {
 			LinkerSHA256: res.LinkerSHA256,
 			UnseenBuild:  res.UnseenBuild,
 			Locales:      res.Locales,
-			Message:      tr("web_vw_done"),
+			Message:      vendorWakeDoneMessage(res, job.Words),
+			Words:        vendorWakeDoneWords(res),
 		}, nil
 	})
 	if err != nil {
 		slog.Warn("setup page: vendor-wake upload ended with error", "err", err)
+		return
+	}
+	if adopted.WordsOnly {
+		slog.Info("setup page: vendor-wake words from another file", "words", adopted.Words, "found", adopted.FoundWords,
+			"build_id", adopted.BuildID)
 		return
 	}
 	slog.Info("setup page: vendor-wake engine adopted from browser file",
@@ -267,6 +290,152 @@ func (f *Feature) vendorWakeUpload(w http.ResponseWriter, r *http.Request) {
 		"pryon_sha256", adopted.PryonSHA256,
 		"linker_sha256", adopted.LinkerSHA256,
 		"unseen_build", adopted.UnseenBuild)
+}
+
+// vendorWakeDoneMessage says what an upload did: Amazon's engine copied, or the words ticked copied. A
+// first pass over a file that gives words alone copied nothing: with words left to tick the list says the
+// rest (no message), else it says the file has none to add.
+func vendorWakeDoneMessage(res vendorwake.Result, asked []string) string {
+	if len(asked) > 0 {
+		return tr("web_vw_words_done")
+	}
+	if !res.WordsOnly {
+		return tr("web_vw_done")
+	}
+	if len(res.FoundWords) == 0 {
+		return tr("web_vw_pc_none")
+	}
+	for _, w := range vendorWakeDoneWords(res) {
+		if !w.Held {
+			return ""
+		}
+	}
+	return tr("web_vw_words_done")
+}
+
+// registerVendorWords offers the words the store now holds in the live library and has Home Assistant
+// ask again what the device can hear, so a new word is offered with no restart.
+func registerVendorWords(store string) {
+	var words []wake.Model
+	for _, w := range vendorwake.OfferedWords(store, vendorWakePreferred(store)) {
+		words = append(words, wake.Model{
+			ID:        vendorwake.WordIDFor(w),
+			Phrase:    vendorwake.PhraseFor(w),
+			Languages: []string{"en"},
+			Kind:      wake.KindVendor,
+		})
+	}
+	models().SetVendorWords(words)
+	whenIdle.ask()
+}
+
+// vendorWakeOwn copies Amazon's engine from the unit's own Fire OS (a Dot) with the words the owner
+// ticked (form fields "word"), or with none to find out which words that Fire OS holds; it answers with
+// a line for the page.
+func (f *Feature) vendorWakeOwn(w http.ResponseWriter, r *http.Request) {
+	token, in := f.session(r)
+	if !in {
+		http.Error(w, tr("web_wakewords_not_let_in"), http.StatusForbidden)
+		return
+	}
+	if r.Method != http.MethodPost || !vendorWakeOwnable() {
+		http.Error(w, tr("web_vw_err_unreadable"), http.StatusMethodNotAllowed)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	if err := r.ParseForm(); err != nil || !sameToken(r.PostForm.Get("token"), vendorWakeToken(token)) {
+		http.Error(w, tr("web_wakewords_not_from_page"), http.StatusForbidden)
+		return
+	}
+	words := r.PostForm["word"]
+	if !vendorWakeOwnMu.TryLock() {
+		http.Error(w, tr("web_vw_own_busy"), http.StatusConflict)
+		return
+	}
+	defer vendorWakeOwnMu.Unlock()
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Minute)
+	defer cancel()
+	store := vendorwake.StoreDir
+	if err := vendorWakeAdoptOwn(ctx, store, words); err != nil {
+		slog.Warn("setup page: copy from the unit's own Fire OS failed", "words", words, "err", err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	slog.Info("setup page: copied from the unit's own Fire OS", "words", words)
+	registerVendorWords(store)
+	if len(words) > 0 {
+		fmt.Fprint(w, tr("web_vw_words_done"))
+		return
+	}
+	fmt.Fprint(w, tr("web_vw_own_looked"))
+}
+
+// vendorWakeOwnBlock renders, on a unit that copies Amazon's engine from its own Fire OS (a Dot), the tick
+// list of the words that Fire OS holds besides Alexa (owner, 2026-12-18: the same tick list as the
+// Shows), or, before any copy, a button that makes one and finds them.
+func vendorWakeOwnBlock(w http.ResponseWriter, token string) {
+	store := vendorwake.StoreDir
+	found, known := vendorwake.OwnFoundWords(store)
+	held := vendorwake.HeldWords(store)
+	fmt.Fprintf(w, `<hr style="border:0;border-top:1px solid var(--line);margin:1.2rem 0">
+	 <p style="margin-top:0"><strong>%s</strong></p>`, tr("web_vw_own_heading"))
+	switch {
+	case !known:
+		fmt.Fprintf(w, `<p class="note" style="margin-top:.2em">%s</p>
+	 <p><button type="button" id="vwownlook">%s</button></p>`, tr("web_vw_own_look_note"), tr("web_vw_own_look"))
+	case len(found) == 0:
+		fmt.Fprintf(w, `<p class="note" style="margin-top:.2em">%s</p>`, tr("web_vw_own_none"))
+	default:
+		fmt.Fprintf(w, `<p class="note" style="margin-top:.2em">%s</p>
+	 <p>%s</p><div id="vwownlist">`, tr("web_vw_words_language"), tr("web_vw_own_found"))
+		for _, word := range found {
+			isHeld := slices.Contains(held, word)
+			extra, attr := "", ""
+			if isHeld {
+				extra, attr = " "+tr("web_vw_words_held"), " checked disabled"
+			}
+			fmt.Fprintf(w, `<label style="display:block"><input type="checkbox" value="%s"%s> %s%s</label>`,
+				html.EscapeString(word), attr, html.EscapeString(vendorwake.PhraseFor(word)), html.EscapeString(extra))
+		}
+		fmt.Fprintf(w, `</div><p><button type="button" id="vwowncopy">%s</button></p>`, tr("web_vw_words_copy"))
+	}
+	fmt.Fprintf(w, `<p id="vwownsays" class="note"></p>
+	 <script>
+	 (() => {
+	   const say = document.getElementById('vwownsays');
+	   const run = async (btn, words) => {
+	     btn.disabled = true;
+	     say.textContent = %s;
+	     const body = new URLSearchParams();
+	     body.append('token', %s);
+	     for (const w of words) body.append('word', w);
+	     try {
+	       const r = await fetch('/setup/vendor-wake/own', {method: 'POST', body});
+	       say.textContent = await r.text();
+	       if (r.ok) setTimeout(() => location.reload(), 1500);
+	       else btn.disabled = false;
+	     } catch (e) { say.textContent = %s; btn.disabled = false; }
+	   };
+	   const look = document.getElementById('vwownlook');
+	   if (look) look.addEventListener('click', () => run(look, []));
+	   const copy = document.getElementById('vwowncopy');
+	   if (copy) copy.addEventListener('click', () => {
+	     const words = Array.from(document.querySelectorAll('#vwownlist input:checked:not(:disabled)')).map((b) => b.value);
+	     if (!words.length) { say.textContent = %s; return; }
+	     run(copy, words);
+	   });
+	 })();
+	 </script>`, trJS("web_vw_own_copying"), jsString(vendorWakeToken(token)), trJS("web_vw_err_unreadable"), trJS("web_vw_words_none"))
+}
+
+// vendorWakeDoneWords is the words the file holds besides Alexa, for the owner to tick (owner,
+// 2026-12-18: a word is copied only when chosen), with those this device now holds marked.
+func vendorWakeDoneWords(res vendorwake.Result) []rangefeed.DoneWord {
+	var out []rangefeed.DoneWord
+	for _, w := range res.FoundWords {
+		out = append(out, rangefeed.DoneWord{Word: w, Label: vendorwake.PhraseFor(w), Held: slices.Contains(res.Words, w)})
+	}
+	return out
 }
 
 func formatVendorWakeProgress(ev upload.ProgressEvent) string {
@@ -285,7 +454,8 @@ func formatVendorWakeProgress(ev upload.ProgressEvent) string {
 	case upload.StageVerifying:
 		return tr("web_vw_verifying")
 	case upload.StageDone:
-		return tr("web_vw_done")
+		// The done message says what was copied (vendorWakeDoneMessage).
+		return ""
 	default:
 		return ""
 	}
@@ -332,30 +502,68 @@ func jsString(s string) string {
 
 // vendorWakeBlock renders the browser-driven Fire OS wake-engine adoption block
 // inside the Wake words section. Callers only invoke it when vendorWakeOfferable
-// is true.
+// is true. A first run copies the engine (with Alexa) and lists the other words
+// the file holds; the owner ticks the ones to copy and a second run, from the same
+// file, copies only those.
 func vendorWakeBlock(w http.ResponseWriter, token string) {
+	// With Amazon's engine already copied, a file from the owner's other Echo devices is taken for its
+	// wake words alone.
+	otherNote := ""
+	if vendorWakeHasEngine(vendorwake.StoreDir) {
+		otherNote = " " + tr("web_vw_note_other")
+	}
 	fmt.Fprintf(w, `<hr style="border:0;border-top:1px solid var(--line);margin:1.2rem 0">
 	 <p style="margin-top:0"><strong>%s</strong></p>
+	 <p class="note" style="margin-top:.2em">%s%s</p>
 	 <p class="note" style="margin-top:.2em">%s</p>
 	 <label for="vwfile">%s</label>
 	 <input id="vwfile" type="file">
 	 <p><button type="button" id="vwstart">%s</button>
 	 <button type="button" id="vwcancel" class="quiet" hidden style="margin-left:.5em">%s</button></p>
 	 <p id="vwsays" class="note"></p>
+	 <div id="vwwords" hidden>
+	  <p>%s</p>
+	  <div id="vwwordlist"></div>
+	  <p><button type="button" id="vwcopy">%s</button></p>
+	 </div>
 	 <script>
 	 (() => {
 	   const input = document.getElementById('vwfile');
 	   const start = document.getElementById('vwstart');
 	   const cancel = document.getElementById('vwcancel');
 	   const say = document.getElementById('vwsays');
+	   const wordsBox = document.getElementById('vwwords');
+	   const wordList = document.getElementById('vwwordlist');
+	   const copy = document.getElementById('vwcopy');
+	   const heldNote = %s;
 	   let ws = null;
 	   let finished = false;
 	   const reset = () => {
 	     ws = null;
 	     start.disabled = false;
 	     input.disabled = false;
+	     copy.disabled = false;
 	     cancel.hidden = true;
 	     cancel.disabled = false;
+	   };
+	   const showWords = (words) => {
+	     wordList.textContent = '';
+	     let offer = false;
+	     for (const w of words) {
+	       const row = document.createElement('label');
+	       row.style.display = 'block';
+	       const box = document.createElement('input');
+	       box.type = 'checkbox';
+	       box.value = w.word;
+	       box.checked = !!w.held;
+	       box.disabled = !!w.held;
+	       row.appendChild(box);
+	       row.appendChild(document.createTextNode(' ' + w.label + (w.held ? ' ' + heldNote : '')));
+	       wordList.appendChild(row);
+	       if (!w.held) offer = true;
+	     }
+	     wordsBox.hidden = !offer;
+	     return offer;
 	   };
 	   const sendSlice = async (sock, file, msg) => {
 	     try {
@@ -376,12 +584,13 @@ func vendorWakeBlock(w http.ResponseWriter, token string) {
 	       }
 	     }
 	   };
-	   start.addEventListener('click', () => {
+	   const run = (words) => {
 	     const file = input.files[0];
 	     if (!file) { say.textContent = %s; return; }
 	     finished = false;
 	     start.disabled = true;
 	     input.disabled = true;
+	     copy.disabled = true;
 	     cancel.hidden = false;
 	     cancel.disabled = false;
 	     say.textContent = %s;
@@ -390,7 +599,7 @@ func vendorWakeBlock(w http.ResponseWriter, token string) {
 	     sock.binaryType = 'arraybuffer';
 	     ws = sock;
 	     sock.addEventListener('open', () => {
-	       sock.send(JSON.stringify({op: 'hello', token: %s, size: file.size, name: file.name}));
+	       sock.send(JSON.stringify({op: 'hello', token: %s, size: file.size, name: file.name, words: words}));
 	     });
 	     sock.addEventListener('message', (ev) => {
 	       if (typeof ev.data !== 'string') return;
@@ -402,9 +611,10 @@ func vendorWakeBlock(w http.ResponseWriter, token string) {
 	         if (msg.message) say.textContent = msg.message;
 	       } else if (msg.op === 'done') {
 	         finished = true;
-	         say.textContent = msg.message || %s;
+	         say.textContent = msg.message || ((msg.words || []).length ? '' : %s);
 	         reset();
-	         setTimeout(() => location.reload(), 1500);
+	         // Words left to tick keep the page here; otherwise it shows what the device now offers.
+	         if (!showWords(msg.words || [])) setTimeout(() => location.reload(), 1500);
 	       } else if (msg.op === 'error') {
 	         finished = true;
 	         say.textContent = msg.message || %s;
@@ -418,6 +628,12 @@ func vendorWakeBlock(w http.ResponseWriter, token string) {
 	         reset();
 	       }
 	     });
+	   };
+	   start.addEventListener('click', () => { wordsBox.hidden = true; run([]); });
+	   copy.addEventListener('click', () => {
+	     const words = Array.from(wordList.querySelectorAll('input:checked:not(:disabled)')).map((b) => b.value);
+	     if (!words.length) { say.textContent = %s; return; }
+	     run(words);
 	   });
 	   cancel.addEventListener('click', () => {
 	     if (!ws || finished) return;
@@ -433,9 +649,14 @@ func vendorWakeBlock(w http.ResponseWriter, token string) {
 	 </script>`,
 		tr("web_vw_heading"),
 		tr("web_vw_note"),
+		otherNote,
+		tr("web_vw_words_language"),
 		tr("web_vw_file_label"),
 		tr("web_vw_start"),
 		tr("web_vw_cancel"),
+		tr("web_vw_words_found"),
+		tr("web_vw_words_copy"),
+		trJS("web_vw_words_held"),
 		trJS("web_vw_err_unreadable"),
 		trJS("web_vw_choose_file"),
 		trJS("web_vw_checking"),
@@ -443,6 +664,7 @@ func vendorWakeBlock(w http.ResponseWriter, token string) {
 		trJS("web_vw_done"),
 		trJS("web_vw_err_unreadable"),
 		trJS("web_vw_err_canceled"),
+		trJS("web_vw_words_none"),
 		trJS("web_vw_canceling"),
 	)
 }

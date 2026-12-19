@@ -14,11 +14,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/HuskerMinion/techo5/echod/internal/feature/vendorwake/keywords"
 )
 
 const (
@@ -46,6 +49,8 @@ type Hello struct {
 	Token string `json:"token"`
 	Size  int64  `json:"size"`
 	Name  string `json:"name,omitempty"`
+	// Words is the words besides Alexa the owner ticked to copy (folder names such as COMPUTER).
+	Words []string `json:"words,omitempty"`
 }
 
 // Progress is sent from the device to the browser as {"op":"progress",...}.
@@ -67,6 +72,16 @@ type Done struct {
 	UnseenBuild  bool     `json:"unseen_build,omitempty"`
 	Locales      []string `json:"locales,omitempty"`
 	Message      string   `json:"message,omitempty"`
+	// Words is the words the file holds besides Alexa, for the owner to tick: each one's folder name,
+	// how it is shown, and whether this device already holds it.
+	Words []DoneWord `json:"words,omitempty"`
+}
+
+// DoneWord is one word a file holds, as Done offers it.
+type DoneWord struct {
+	Word  string `json:"word"`
+	Label string `json:"label"`
+	Held  bool   `json:"held,omitempty"`
 }
 
 // ErrorMsg is sent from the device to the browser as {"op":"error",...} when a job fails.
@@ -554,6 +569,13 @@ type ServeOptions struct {
 	// JobTimeout bounds the entire job from Hello through completion. Zero uses
 	// DefaultJobTimeout (20 minutes).
 	JobTimeout time.Duration
+	// JobMaxTimeout, when longer than JobTimeout, lets a job still reading the file go on past
+	// JobTimeout while each JobProgressWindow brings more bytes, up to JobMaxTimeout (jobctx.go).
+	// Zero keeps the job to JobTimeout.
+	JobMaxTimeout time.Duration
+	// JobProgressWindow is how long a job past JobTimeout may go without reading the file. Zero uses
+	// DefaultJobProgressWindow.
+	JobProgressWindow time.Duration
 	// HelloTimeout bounds waiting for the browser's initial Hello message. Zero uses 10 s.
 	HelloTimeout time.Duration
 	// WriteTimeout bounds each outgoing WebSocket write. Zero uses 10 s.
@@ -570,6 +592,7 @@ type ServeOptions struct {
 type Job struct {
 	Name   string
 	Size   int64
+	Words  []string // the words besides Alexa the owner ticked to copy, checked by readHello
 	Source *Source
 
 	tr *WSTransport
@@ -604,7 +627,7 @@ func ServeConn(ctx context.Context, conn *websocket.Conn, opts ServeOptions, fn 
 		writeRawClose(conn, websocket.CloseInternalServerErr, "session unavailable")
 		return fmt.Errorf("%w: empty expected token", ErrAuth)
 	}
-	if opts.JobTimeout < 0 || opts.HelloTimeout < 0 || opts.WriteTimeout < 0 {
+	if opts.JobTimeout < 0 || opts.JobMaxTimeout < 0 || opts.JobProgressWindow < 0 || opts.HelloTimeout < 0 || opts.WriteTimeout < 0 {
 		writeRawClose(conn, websocket.CloseInternalServerErr, "invalid configuration")
 		return fmt.Errorf("%w: negative serve timeout", ErrLimit)
 	}
@@ -625,7 +648,16 @@ func ServeConn(ctx context.Context, conn *websocket.Conn, opts ServeOptions, fn 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	jobCtx, jobCancel := context.WithTimeout(ctx, jobTimeout)
+	window := opts.JobProgressWindow
+	if window == 0 {
+		window = DefaultJobProgressWindow
+	}
+	// The job's clock starts before the hello, so before there is a Source: until one is stored the
+	// count is 0 (Fetched of a nil Source), and the waiting for the hello counts as not reading.
+	var source atomic.Pointer[Source]
+	jobCtx, jobCancel := newJobContext(ctx, jobTimeout, opts.JobMaxTimeout, window, func() int64 {
+		return source.Load().Fetched()
+	})
 	defer jobCancel()
 
 	hello, err := readHello(jobCtx, conn, opts.ExpectedToken, helloTimeout)
@@ -649,9 +681,12 @@ func ServeConn(ctx context.Context, conn *websocket.Conn, opts ServeOptions, fn 
 		return err
 	}
 
+	source.Store(src)
+
 	job := &Job{
 		Name:   hello.Name,
 		Size:   hello.Size,
+		Words:  hello.Words,
 		Source: src,
 		tr:     tr,
 	}
@@ -729,6 +764,9 @@ func readHello(ctx context.Context, conn *websocket.Conn, expectedToken string, 
 	}
 	if err := validateFileName(h.Name); err != nil {
 		return Hello{}, err
+	}
+	if _, ok := keywords.Words(h.Words); !ok {
+		return Hello{}, fmt.Errorf("%w: invalid words", ErrFormat)
 	}
 	return h, nil
 }

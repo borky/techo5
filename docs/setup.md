@@ -49,7 +49,11 @@ The steps:
   Settings later.
 - **Name and room:** the room goes to Home Assistant as the device's suggested area, so it lands in
   that room when it is added. Once Home Assistant has the device, rooms are changed there. Renaming
-  restarts the device's software, and first run comes back on the same step.
+  restarts the device's software, and first run comes back on the same step. The name also goes to
+  your router as the device's network name (its DHCP hostname), so the router's list of devices, and
+  its DNS if the router adds names there, shows it: lower case, with anything but letters a-z and
+  digits made a dash, so a device named Anna's room shows as anna-s-room. A device with no name yet
+  shows as techo5. A renamed device keeps telling the router its old name until it restarts or joins its Wi-Fi again: renaming restarts only the device's software, not the network client that sends the name.
 - **Home Assistant:** **Add it** lets Home Assistant add the device with nothing typed, for 15
   minutes (Home Assistant 2026.9 or later). It sets a new encryption key, so the one the installer
   printed stops working. **Type the key** shows the address, port and key, with a QR code to scan
@@ -1339,10 +1343,10 @@ other Shows don't have the switches.
   microphones are muted, a red **Microphone off** pill sits at the top of a Show's screen and
   **MICROPHONE OFF** sits over the Spot's clock. Turn the switch off to leave that to the red light on a
   Show's mute button or to the Spot's red mute ring, which says it already; a lost Wi-Fi or Home
-  Assistant is still shown. The night clock never shows the pill either way. On the 2nd gen Show 8 on
-  TECHO5's kernel, a mute from Home Assistant or the screen doesn't light the red light, so the pill
-  always shows for it ([The microphone mute](install-athena.md#the-microphone-mute)). The Panel app has
-  no mute light, so it always shows it and doesn't have the switch.
+  Assistant is still shown. The night clock never shows the pill either way. On the 2nd gen Show 5 and
+  on the 2nd gen Show 8 on TECHO5's kernel, a mute from Home Assistant or the screen doesn't light the
+  red light, so the pill always shows for it ([The microphone mute](install.md#the-microphone-mute)).
+  The Panel app has no mute light, so it always shows it and doesn't have the switch.
 - **Camera dot** (Spot, in Home Assistant): **Whenever the camera runs** (the default) lights the green
   dot at the top of the rim for presence and person detection too, which stay on the device. **Only when
   watched** lights it only while a picture leaves the device: a stream, a camera page, or Home
@@ -1874,7 +1878,12 @@ Each wake word's own settings are on a sub-device of its own in Home Assistant, 
 - **Wake word threshold (playing)**: its independent threshold during playback (see above).
 - **Wake word tone**: the sound it makes when it wakes.
 - **Wake word effect**, **Thinking effect** and **Replying effect**: what the ring shows (the Dot
-  only: a Show or Spot has no ring).
+  only: a Show or Spot has no ring). With all three set to None for both wake words, and **Ring on
+  failure**, **Ring follows the room** and **Ring while muted** set to None too, a firmware update
+  also leaves the ring dark: no teal chase while it installs and no teal ring through the restart.
+  So does a start or restart: no walk while it waits for Home Assistant and no comet when it
+  connects (a Dot that still needs setting up still breathes orange). Otherwise the update ring and
+  the start-up ring show, dimmed during quiet hours.
 - **Reply delivery**: when the device starts on the answer, which always comes at full quality from the
   address Home Assistant serves it at. *Whole file* (the default) fetches it once the agent has
   written it, with a fixed cushion; *Streamed* does the same through the **Reply buffer** you set;
@@ -2193,11 +2202,18 @@ and nothing is kept.
 needs over your network, so keep the page open and the computer awake until it says **Done**. From a
 backup image it reads only tens of MB. An update file is large (about 1.4 GB for the Echo Show 5 2nd
 gen), and an Echo Show's is block-based, which the device reads through a few times: about 2.5 GB in all
-for that one, so allow several minutes on Wi-Fi. A file can be up to 4 GB, and a job stops after 20
-minutes.
+for that one, so allow several minutes on Wi-Fi. A file can be up to 4 GB. A job that has stopped
+reading the file stops after 20 minutes; one still reading it goes on, up to an hour after the setup
+page was opened.
+
+**Other Amazon wake words.** Once the engine is copied, the page lists the other words the file holds
+(Amazon, Computer, Echo and the rest, where your Fire OS has them) as a tick list. Tick the ones you want
+and copy them from the same file: each then becomes choosable, as **Amazon (Amazon's engine)** for
+example. Only the words you tick are copied, so a word the file holds but you didn't tick isn't offered.
 
 **What it keeps.** Only the engine (Amazon's wake word library, the libraries it needs and the system's
-linker) and the "Alexa" models for US English and the device's language, about 30 to 65 MB: in
+linker), the "Alexa" models for US English and the device's language and the words you ticked, about 30
+to 65 MB with Alexa alone: in
 `/store/techo5/vendor-wake` on the Echo Dots, and in `/data/misc/techo5/vendor-wake` on the Echo Shows
 and Echo Spot (where `/store` is read-only at runtime). The file is read in a confined helper that can't
 write files or reach the network, the files it picks out are checked again before anything is kept, and
@@ -2937,7 +2953,7 @@ unknown.
 It holds its last reading while the device makes a sound of its own (an answer, music, an
 announcement, a ring) and for a second after, and through a voice request, a call or a talk through
 a camera, so the device's own voice and yours talking to it never show in it. It reads unknown while
-the microphones are muted (**Microphone mute** on, red light lit). If it stays unknown with the
+the microphones are muted (**Microphone mute** on). If it stays unknown with the
 microphones live, the device log says why each time the reason changes: look for `ambient noise has no
 reading`.
 
@@ -3206,6 +3222,8 @@ it is running, but can't answer a wake word yet. When Home Assistant connects, a
 goes dark. With no Home Assistant, the walk stops by itself after five minutes. For a Dot used without Home
 Assistant, such as an AirPlay speaker, turn the walk off on the setup page under **System → Ring while
 starting**. While first run is still to do, the ring breathes orange instead, for as long as it takes.
+During quiet hours all of it is dimmed, and with every ring effect set to None (see **Wake word effect**)
+there is no walk and no comet at all; the orange of first run still shows.
 
 ### Another Wi-Fi on an Echo Dot
 
@@ -3683,7 +3701,7 @@ button, and the Echo Input has only its action and mute buttons. The device acts
 Add-ons are programs others have made for TECHO5, such as
 [techo5-plex](https://github.com/HuskerMinion/techo5-plex), which makes a Show a player in Plex apps.
 They run on the device from userdata, so they outlast updates, and are installed, updated and removed
-on the setup page's **Add-ons** card (**System** tab). The card has three parts:
+on the setup page's **Add-ons** card (**System** tab). The card has four parts:
 
 - **Available:** the add-ons in TECHO5's catalog, each with its author, what it does, its version and
   the TECHO5 version it needs, a link to its own page, and what it asks for: the network ports it needs
@@ -3695,6 +3713,8 @@ on the setup page's **Add-ons** card (**System** tab). The card has three parts:
 - **Installed:** whether each one is running, how much it writes to the device's storage a day,
   **Start** and **Stop**, the last lines of its log, **Update** when the catalog has a newer version,
   **Remove**, and a link to its own page if it has one.
+- **Install your own add-on:** for an add-on that isn't in the catalog, from the address of its entry
+  ([Your own add-ons](#your-own-add-ons), below).
 - **Found on this device, not from the catalog:** programs started by hand from `rc.local` (below).
 
 Some companions run beside Home Assistant rather than on the device, and aren't on this card.
@@ -3729,7 +3749,8 @@ install is refused and the summary is asked for again.
 
 How the device runs them:
 
-- **Only from the catalog.** The catalog (`catalog.json` in
+- **Only from the catalog**, or an entry you give yourself ([Your own add-ons](#your-own-add-ons)).
+  The catalog (`catalog.json` in
   [techo5-addons](https://github.com/HuskerMinion/techo5-addons), published as `catalog-v2.json` and
   `catalog.json`, below) is signed with the
   same key as TECHO5's own releases, over text of its own so it can never pass for a firmware manifest,
@@ -3793,6 +3814,105 @@ The Echo Show builds (Show 8 2nd gen and Skylight included), the Echo Spot and t
 add-ons; a Dot only while it runs TECHO5's Linux, not Fire OS. TECHO5 Panel doesn't: Android 10 and
 later don't let an app run programs it downloads, and its setup page says so in a line instead of the
 card.
+
+#### Your own add-ons
+
+**Install your own add-on**, on the same card, installs an add-on that isn't in the catalog: one you
+are writing, or one you want to try before asking for a listing
+([#966](https://github.com/HuskerMinion/techo5/issues/966)). You give it the address of the add-on's
+**entry**: one add-on written exactly as the catalog lists one (the same fields as an entry of
+`catalog.json` in [techo5-addons](https://github.com/HuskerMinion/techo5-addons)), hosted anywhere,
+your GitHub releases for example:
+
+```json
+{
+  "id": "my-addon",
+  "name": "My add-on",
+  "author": "you",
+  "summary": "What it does, in a line.",
+  "repo": "https://github.com/you/my-addon",
+  "versions": [{
+    "version": "0.1.0",
+    "min_techo5": {"show": "v1.6.73", "spot": "v1.6.73", "dot": "v1.6.73"},
+    "binaries": {
+      "arm": {"url": "https://github.com/you/my-addon/releases/download/v0.1.0/my-addon-arm", "sha256": "…", "size": 1234567}
+    },
+    "manifest": {"url": "https://github.com/you/my-addon/releases/download/v0.1.0/addon.json", "sha256": "…", "size": 321},
+    "ports": [{"proto": "tcp", "port": 32600, "why": "its page"}],
+    "root": false,
+    "memory_mb": 20,
+    "disk_mb": 5
+  }]
+}
+```
+
+**Look at it** fetches the entry and shows it the way the card shows a catalog add-on: its name, author
+and version, where it came from, the ports it asks for, every capability of the add-on API it uses,
+the extra files it downloads, and its memory and storage. Nothing is installed until you tick the box
+and press Install. It then installs like a catalog add-on: its program, its `addon.json` and its extra
+files are checked against the SHA-256 in the entry, it runs as a user of its own, only the ports it
+declares are opened, and every limit above applies (memory, storage, its log, its writes measured, an
+update tried for a minute first).
+
+What is different, because nobody has looked it over:
+
+- **It never runs as root.** An entry or an `addon.json` that asks for root is refused, and so is a port
+  below 1024, which only root can listen on. A device that could not run it as a user of its own
+  installs none.
+- **The warning says so.** Above the warning every install shows, the consent screen says: *This add-on
+  is not from TECHO5's catalog and has not been looked over. It comes from the address you gave, and
+  nobody but you vouches for it.*
+- **It is marked "Your own"** wherever it shows: on its row on the card, in the row's details with the
+  address of its entry, in Home Assistant (its update entity is named *Add-on name (your own)* and says
+  it is not from the catalog), and in the logs.
+- **Only from the setup page.** It is installed, checked for an update and updated only there. Home
+  Assistant can't install an update of it, even one that asks for nothing new, and no add-on can ask
+  for one. Nothing checks its address by itself: **Check its entry for an update** on its row fetches
+  the same address again, and a newer version in it is offered there, with the address it came from
+  and the start of the new program's SHA-256, so you see what Update would install. One that asks for more than you
+  agreed to (a port, a capability, a new or changed extra file) shows the consent screen again.
+- **Not an ID from the catalog.** An entry whose `id` the catalog already has is refused. If the catalog
+  lists the same ID later, yours keeps running, stays "Your own", and is never updated or replaced from
+  the catalog; its row says the catalog has it now. To move to the catalog's, remove yours without
+  ticking the box that deletes what it keeps, then install it from **Available**: its settings and what
+  it keeps carry over, as they are kept by ID. That is also how an add-on moves over once it is listed.
+  A device that has never fetched a catalog has nothing to compare with, and takes any ID.
+- **The address needs https**, checked against the certificate authorities TECHO5 comes with and a
+  [certificate authority of your own](#a-certificate-authority-of-your-own) if you saved one. Plain
+  `http://` works only for an address on your own network (a private, link-local or Tailscale address,
+  or a `.local` name that resolves to one), so you can serve the entry and the files from a laptop
+  while you work on it: `python3 -m http.server` in the folder is enough. Shared address space
+  (`100.64.0.0/10`, Tailscale's) counts as your network; IPv6 unique-local (`fc00::/7`) and link-local
+  (`fe80::/10`) addresses do too. The device itself, loopback and multicast never do. That is decided by the address
+  the device actually connects to, after every redirect, not by how the address is written, and an
+  https address is never redirected to plain http. An entry fetched over https has to name https
+  downloads, which may be anywhere, a server on your own network included; one fetched over plain
+  http from your network may name plain http ones there too.
+- **Its mark on the screen is its initials.** The catalog's reviewer chooses an add-on's icon; an
+  `icon` in your entry is read and not used.
+- **Everything else is as for an entry in the catalog.** The entry is read as a device on this build
+  reads an entry of `catalog-v2.json`: a version whose `requires` names a feature this build doesn't
+  have (`files`, `api1`, a level of the add-on API) or whose `min_techo5` for this kind of device is
+  newer than the device is left out, and an entry with no version left is refused, saying a newer
+  TECHO5 is needed. Its extra files (`"files"`, pinned in the entry) are fetched, checked and run as a
+  catalog add-on's are, and so are its `place` and `category`. If its `addon.json` declares the add-on
+  API (`"api"`), it gets its socket and every capability you agreed to, as a catalog add-on with the
+  same entry would, and nothing more ([addon-api.md](addon-api.md#trying-your-add-on-on-your-own-unit)).
+  It is refused anything a catalog add-on would be refused, on every kind of device that has the card.
+- **Not over a removed catalog add-on's things.** When you remove a catalog add-on and keep what it
+  stores, an entry of your own with the same ID is refused while those are there, even once the
+  catalog stops listing it: they may hold what it signed in with. What your own add-on kept is its
+  own, and comes back when you install it again.
+- **Not one of the programs found on the device.** *Found on this device, not from the catalog* lists
+  programs put on the device by hand, outside TECHO5's add-ons; an add-on of your own is not one of
+  them, is never listed there, and installing one leaves them as they are.
+
+The device remembers only that the add-on is your own and the address of its entry, in the add-on's own
+folder, in a file only TECHO5 itself can read; nothing is added to the device's settings or a settings
+file. Home Assistant sees only its name, its version, its update and that it is your own, never the
+address. Don't put a secret (a token, a signed link) in the entry's address if you can avoid it: the page,
+the logs and error messages show the address without its query (`?…`), but it is kept whole on the
+device to fetch from again.
 
 #### Getting an add-on listed
 

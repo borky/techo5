@@ -129,7 +129,7 @@ func runExtractConfined(rangeRW io.ReadWriter, outW io.Writer, initMsg extractpr
 	// The readers ask for small pieces; the cache turns them into few, larger range requests.
 	src := extractproto.NewReadAheadReaderAt(client, initMsg.FileSize)
 
-	fsys, info, err := extract.OpenSystem(src, initMsg.FileSize, extract.DefaultLimits(), nil)
+	fsys, info, err := extract.OpenSystemWords(src, initMsg.FileSize, extract.DefaultLimits(), nil, initMsg.Words)
 	if err != nil {
 		return finish(extractproto.End{
 			ErrKind: classifyExtractError(err, false),
@@ -151,7 +151,11 @@ func runExtractConfined(rangeRW io.ReadWriter, outW io.Writer, initMsg extractpr
 		return fmt.Errorf("write stream header: %w", err)
 	}
 
-	if err := extract.CheckBoard(info, initMsg.Board); err != nil {
+	wordsOnly, err := false, extract.CheckBoard(info, initMsg.Board)
+	if initMsg.OtherModelWords {
+		wordsOnly, err = extract.CheckBoardWords(info, initMsg.Board)
+	}
+	if err != nil {
 		end := extractproto.End{
 			ErrKind:   classifyExtractError(err, false),
 			ErrMsg:    err.Error(),
@@ -161,7 +165,16 @@ func runExtractConfined(rangeRW io.ReadWriter, outW io.Writer, initMsg extractpr
 		return finish(end)
 	}
 
-	staged, err := extract.StageStream(fsys, sw, initMsg.Locales, extract.DefaultStageLimits())
+	// A word file for this model (wake words alone, no engine) adds its words to the engine the device
+	// holds, as another model's file does.
+	if !wordsOnly && initMsg.OtherModelWords && !extract.HoldsEngine(fsys) {
+		wordsOnly = true
+	}
+	stage := extract.StageStreamWords
+	if wordsOnly {
+		stage = extract.StageStreamWordsOnly
+	}
+	staged, err := stage(fsys, sw, initMsg.Locales, initMsg.Words, extract.DefaultStageLimits())
 	if err != nil {
 		return finish(extractproto.End{
 			ErrKind: classifyExtractError(err, true),
@@ -176,6 +189,9 @@ func runExtractConfined(rangeRW io.ReadWriter, outW io.Writer, initMsg extractpr
 		ModelFiles: staged.ModelFiles,
 		Bytes:      staged.Bytes,
 		Locales:    staged.Locales,
+		Words:      staged.Words,
+		FoundWords: staged.FoundWords,
+		WordsOnly:  wordsOnly,
 	})
 }
 
