@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
 
 // The cached drawer chrome (drawerBase) produces the exact same pixels as drawing fresh across
@@ -415,30 +418,65 @@ func TestRoundShadowAndDimAllMatchRef(t *testing.T) {
 }
 
 func TestClearGPUOverlaysClearsStaleHitBoxes(t *testing.T) {
-	r := newRenderer(image.NewRGBA(image.Rect(0, 0, 1280, 800)))
 	box := image.Rect(100, 100, 500, 300)
-	r.setPopupAt(box)
-	r.setCaptionsAt(box)
-	r.setPortalPill(image.Rect(900, 10, 1200, 44))
-	r.seekBars.begin()
-	r.seekBars.drew(seekZone{bar: box})
-	r.seekBars.publish()
+	badge := image.Rect(980, 690, 1260, 770)
+	badgeCenter := image.Pt((badge.Min.X+badge.Max.X)/2, (badge.Min.Y+badge.Max.Y)/2)
 
+	// A renderer with every transient hit box a GPU early return could leave stale.
+	stale := func() *renderer {
+		r := newRenderer(image.NewRGBA(image.Rect(0, 0, 1280, 800)))
+		r.setPopupAt(box)
+		r.setCaptionsAt(box)
+		r.setPortalPill(image.Rect(900, 10, 1200, 44))
+		r.seekBars.begin()
+		r.seekBars.drew(seekZone{bar: box})
+		r.seekBars.publish()
+		r.alertMu.Lock()
+		r.badgeAt = badge
+		r.alertMu.Unlock()
+		return r
+	}
 	wantPortal := image.Rect(920, 12, 1180, 42)
-	r.clearGPUOverlays(wantPortal)
+	check := func(t *testing.T, r *renderer, wantAlert bool) {
+		t.Helper()
+		if r.popupTapped(image.Pt(200, 200)) {
+			t.Fatal("stale popupAt not cleared")
+		}
+		if !r.captionsAt.Empty() {
+			t.Fatal("stale captionsAt not cleared")
+		}
+		if !r.seekBars.zone().bar.Empty() {
+			t.Fatal("stale seekBar not cleared")
+		}
+		if got := r.portalPillAt(); got != wantPortal {
+			t.Fatalf("portalPill = %v, want %v", got, wantPortal)
+		}
+		if wantAlert {
+			if got := r.alertBadgeAt(); !got.Empty() {
+				t.Fatalf("alert badge = %v, want cleared with clearAlerts=true", got)
+			}
+			if r.badgeTapped(badgeCenter) {
+				t.Fatal("alert badge still tappable with clearAlerts=true")
+			}
+		} else {
+			if got := r.alertBadgeAt(); got != badge {
+				t.Fatalf("alert badge = %v, want preserved %v with clearAlerts=false", got, badge)
+			}
+			if !r.badgeTapped(badgeCenter) {
+				t.Fatal("alert badge no longer tappable with clearAlerts=false")
+			}
+		}
+	}
 
-	if r.popupTapped(image.Pt(200, 200)) {
-		t.Fatal("stale popupAt not cleared")
-	}
-	if r.captionsAt.Overlaps(box) {
-		t.Fatal("stale captionsAt not cleared")
-	}
-	if !r.seekBars.zone().bar.Empty() {
-		t.Fatal("stale seekBar not cleared")
-	}
-	if got := r.portalPillAt(); got != wantPortal {
-		t.Fatalf("portalPill = %v, want %v", got, wantPortal)
-	}
+	// clearAlerts=true: the alert badge is cleared along with popupAt, captionsAt and seekBars.
+	r := stale()
+	r.clearGPUOverlays(wantPortal, true)
+	check(t, r, true)
+
+	// clearAlerts=false (Glow clock): the alert badge Glow draws itself is preserved.
+	r = stale()
+	r.clearGPUOverlays(wantPortal, false)
+	check(t, r, false)
 }
 
 func TestPressRefusedPreservesClockEdgeControls(t *testing.T) {
@@ -476,6 +514,867 @@ func TestPressRefusedPreservesClockEdgeControls(t *testing.T) {
 		t.Fatal("right edge refused while appsPop is open")
 	}
 	d.appsPop = false
+}
+
+type fakeFXPrewarmDev struct {
+	gen      uint64
+	compiled map[uint32]uint32
+	released []uint32
+}
+
+func (f *fakeFXPrewarmDev) GPUFXGen() uint64 { return f.gen }
+func (f *fakeFXPrewarmDev) SetFXProgram(slot, kind uint32, src string) error {
+	if f.compiled == nil {
+		f.compiled = map[uint32]uint32{}
+	}
+	f.compiled[slot] = kind
+	return nil
+}
+func (f *fakeFXPrewarmDev) ReleaseFXTexture(slot uint32) {
+	f.released = append(f.released, slot)
+}
+
+func TestGPUPrewarmAndTextureRelease(t *testing.T) {
+	var st gpuUIState
+	dev := &fakeFXPrewarmDev{gen: 1}
+	for range 10 {
+		st.prewarmStep(dev)
+	}
+	for _, slot := range []uint32{
+		fxProgScroll, fxProgPassthrough, fxProgWeatherItems, fxProgCue,
+		fxProgDash, fxProgGlow, fxProgFlip, fxProgDrawerSlide,
+	} {
+		if _, ok := dev.compiled[slot]; !ok {
+			t.Fatalf("prewarmStep did not compile shader slot %d", slot)
+		}
+	}
+	if !st.scrollOK || !st.weatherOK || !st.cueOK || !st.dashOK || !st.glowOK || !st.flipOK || !st.slideOK {
+		t.Fatal("expected all shader OK flags set after prewarm")
+	}
+	// Resetting scroll releases only the slots it owns.
+	st.chromeImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	st.stripImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	st.claimSlot(fxTexChrome, fxOwnerScroll)
+	st.claimSlot(fxTexList, fxOwnerScroll)
+	st.resetScroll(dev)
+	if len(dev.released) != 2 {
+		t.Fatalf("released %v, want 2 slots", dev.released)
+	}
+	if st.texOwner[fxTexChrome] != fxOwnerNone || st.texOwner[fxTexList] != fxOwnerNone {
+		t.Fatal("texOwner flags not cleared after release")
+	}
+
+	// Shared t2 ownership: Glow holds fxTexOverlay; Dashboard's claim of the same slot
+	// invalidates Glow's cached generation, and Glow's releaseOwned must not release a slot
+	// Dashboard now owns.
+	st.clock.glowGen = 7
+	st.claimSlot(fxTexOverlay, fxOwnerGlow)
+	if st.texOwner[fxTexOverlay] != fxOwnerGlow {
+		t.Fatalf("texOwner[fxTexOverlay] = %v, want fxOwnerGlow", st.texOwner[fxTexOverlay])
+	}
+	st.dash.ovGen = 5
+	st.claimSlot(fxTexOverlay, fxOwnerDash)
+	if st.clock.glowGen != 0 {
+		t.Fatalf("glowGen = %d after Dashboard claimed t2, want 0 (invalidated)", st.clock.glowGen)
+	}
+	if st.texOwner[fxTexOverlay] != fxOwnerDash {
+		t.Fatalf("texOwner[fxTexOverlay] = %v, want fxOwnerDash", st.texOwner[fxTexOverlay])
+	}
+	releasedBefore := len(dev.released)
+	st.releaseOwned(dev, fxTexOverlay, fxOwnerGlow)
+	if len(dev.released) != releasedBefore {
+		t.Fatalf("releaseOwned by fxOwnerGlow released %v, want nothing (slot now Dashboard's)", dev.released[releasedBefore:])
+	}
+	if st.texOwner[fxTexOverlay] != fxOwnerDash {
+		t.Fatalf("texOwner[fxTexOverlay] = %v after Glow's releaseOwned, want still fxOwnerDash", st.texOwner[fxTexOverlay])
+	}
+
+	// resetDash releases fxTexOverlay while Dashboard owns it.
+	st.dash.ovImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	st.resetDash(dev)
+	if st.texOwner[fxTexOverlay] != fxOwnerNone {
+		t.Fatalf("texOwner[fxTexOverlay] = %v after resetDash, want fxOwnerNone", st.texOwner[fxTexOverlay])
+	}
+	overlayReleased := false
+	for _, slot := range dev.released[releasedBefore:] {
+		if slot == fxTexOverlay {
+			overlayReleased = true
+		}
+	}
+	if !overlayReleased {
+		t.Fatalf("resetDash released %v, want fxTexOverlay among them", dev.released[releasedBefore:])
+	}
+
+	// Canvas freshness: a bumped seq (PresentFrame/video overwriting canvas_tex), a different
+	// gen, or clearCanvasFresh all reject; zero gen or seq never marks fresh.
+	st.markCanvasFresh(1, 2, true)
+	if !st.isCanvasFresh(1, 2) {
+		t.Fatal("markCanvasFresh(1, 2, true) not fresh at (1, 2)")
+	}
+	if !st.isCanvasSlideOK(1, 2) {
+		t.Fatal("slideOK=true canvas not slide-OK")
+	}
+	if st.isCanvasFresh(1, 3) {
+		t.Fatal("bumped seq still fresh (canvas_tex overwritten)")
+	}
+	if st.isCanvasFresh(2, 2) {
+		t.Fatal("different gen still fresh")
+	}
+	// slideOK=false (a drawer, camera, overlay or cue base drew the canvas) stays fresh for
+	// isCanvasFresh but rejects the drawer slide-in through isCanvasSlideOK.
+	st.markCanvasFresh(1, 4, false)
+	if !st.isCanvasFresh(1, 4) {
+		t.Fatal("markCanvasFresh(1, 4, false) not fresh at (1, 4)")
+	}
+	if st.isCanvasSlideOK(1, 4) {
+		t.Fatal("slideOK=false canvas reported slide-OK")
+	}
+	st.clearCanvasFresh()
+	if st.isCanvasFresh(1, 2) || st.isCanvasSlideOK(1, 2) {
+		t.Fatal("clearCanvasFresh left state fresh")
+	}
+	st.markCanvasFresh(0, 5, true)
+	if st.isCanvasFresh(0, 5) {
+		t.Fatal("gen 0 marked fresh")
+	}
+	st.markCanvasFresh(3, 0, true)
+	if st.isCanvasFresh(3, 0) {
+		t.Fatal("seq 0 marked fresh")
+	}
+}
+
+// The drawer's GPU slide-in only ever plays over a clean base page: a drawer opened while a
+// blocker (volume, camera, ...) was up never replays it when the blocker clears, a scrolled drawer
+// or held press never slides, and a clean open over a clean canvas does.
+func TestGPUDrawerSlideInGuards(t *testing.T) {
+	at := time.Date(2026, 10, 4, 14, 7, 0, 0, time.Local)
+	clockScene := scene{now: at, phase: "idle"}
+	if !gpuSlideBackdropOK(clockScene) {
+		t.Fatal("plain idle clock scene is not a clean slide-in backdrop")
+	}
+
+	d := &Display{} // d.dev == nil: tryGPUUI only tracks the drawer transition, then falls back.
+
+	// Frame 0: the CPU has drawn a clean clock canvas.
+	d.gpuUI.markCanvasFresh(1, 5, gpuSlideBackdropOK(clockScene))
+	if !d.gpuUI.isCanvasSlideOK(1, 5) {
+		t.Fatal("clean clock canvas should be slide-OK")
+	}
+
+	// "Opened while blocked, then unblocked": frame 1 opens the drawer under a volume overlay.
+	// tryGPUUI records the open transition even with no GPU device, and the CPU-drawn blocked
+	// frame marks the canvas fresh but NOT slide-OK.
+	blocked := scene{now: at, phase: "idle", showDrawer: true, showVolume: true}
+	if gpuSlideBackdropOK(blocked) {
+		t.Fatal("drawer over a volume overlay is not a clean backdrop")
+	}
+	if next, ok := d.tryGPUUI(blocked, at); ok || next != 0 {
+		t.Fatalf("tryGPUUI without a device = (%v, %v), want (0, false)", next, ok)
+	}
+	if !d.gpuUI.drawerWasOpen {
+		t.Fatal("drawerWasOpen not set when the drawer opened under a blocker")
+	}
+	d.gpuUI.markCanvasFresh(1, 6, gpuSlideBackdropOK(blocked))
+	if !d.gpuUI.isCanvasFresh(1, 6) {
+		t.Fatal("blocked frame canvas not fresh")
+	}
+	if d.gpuUI.isCanvasSlideOK(1, 6) {
+		t.Fatal("blocked frame canvas reported slide-OK")
+	}
+
+	// Frame 2: the blocker clears. The drawer is already open, so nothing counts as opening.
+	unblocked := scene{now: at.Add(50 * time.Millisecond), phase: "idle", showDrawer: true}
+	opening := unblocked.showDrawer && !d.gpuUI.drawerWasOpen
+	if opening {
+		t.Fatal("drawer counted as opening although it opened under a blocker")
+	}
+	if d.gpuUI.shouldSlideDrawer(unblocked, 1, 6, opening) {
+		t.Fatal("slide-in played for a drawer that opened while blocked")
+	}
+	// Even a forced opening is rejected because the canvas is not slide-OK.
+	if d.gpuUI.shouldSlideDrawer(unblocked, 1, 6, true) {
+		t.Fatal("slide-in played over a canvas drawn under a blocker")
+	}
+	if next, ok := d.tryGPUUI(unblocked, at.Add(50*time.Millisecond)); ok || next != 0 {
+		t.Fatalf("tryGPUUI on the unblocked drawer without a device = (%v, %v), want (0, false)", next, ok)
+	}
+	if !d.gpuUI.drawerWasOpen {
+		t.Fatal("drawerWasOpen lost while the drawer stayed open")
+	}
+
+	// "drawer → camera → back": a camera frame is never a clean backdrop, so returning from the
+	// camera to a freshly opening drawer still must not slide over the camera's canvas.
+	cam := scene{now: at.Add(100 * time.Millisecond), phase: "idle", showCamera: true}
+	if gpuSlideBackdropOK(cam) {
+		t.Fatal("camera frame is not a clean backdrop")
+	}
+	d.gpuUI.markCanvasFresh(1, 7, gpuSlideBackdropOK(cam))
+	back := scene{now: at.Add(150 * time.Millisecond), phase: "idle", showDrawer: true}
+	if d.gpuUI.shouldSlideDrawer(back, 1, 7, true) {
+		t.Fatal("slide-in played back from a camera frame")
+	}
+
+	// A scrolled drawer never slides in, even over a clean canvas.
+	d.gpuUI.markCanvasFresh(1, 8, gpuSlideBackdropOK(clockScene))
+	scrolled := scene{now: at.Add(200 * time.Millisecond), phase: "idle", showDrawer: true, drawerScroll: 60}
+	if d.gpuUI.shouldSlideDrawer(scrolled, 1, 8, true) {
+		t.Fatal("slide-in played for a scrolled drawer")
+	}
+
+	// A held press never slides in either.
+	pressed := scene{now: at.Add(200 * time.Millisecond), phase: "idle", showDrawer: true, press: pressView{on: true}}
+	if d.gpuUI.shouldSlideDrawer(pressed, 1, 8, true) {
+		t.Fatal("slide-in played under a held press")
+	}
+
+	// A clean open over a clean canvas slides in.
+	clean := scene{now: at.Add(250 * time.Millisecond), phase: "idle", showDrawer: true}
+	if !d.gpuUI.shouldSlideDrawer(clean, 1, 8, true) {
+		t.Fatal("clean drawer open over a clean canvas did not slide in")
+	}
+}
+
+// gpuCueMovingPage keeps tryGPUCueFX on the CPU path while the page under the cue band animates
+// or receives live frames faster than once a second, and cueGPUKeyOf notices a redrawn dashboard.
+func TestGPUCueMovingPageAndDashVersion(t *testing.T) {
+	at := time.Date(2026, 10, 4, 14, 7, 0, 0, time.Local)
+	r := newRenderer(image.NewRGBA(image.Rect(0, 0, 1280, 800)))
+
+	calm := scene{now: at, phase: "idle"}
+	if gpuCueMovingPage(calm, r, at) {
+		t.Fatal("calm clock reported as a moving page")
+	}
+	drawn := scene{now: at, phase: "idle", showDash: true, dashMode: config.DashboardDrawn}
+	if gpuCueMovingPage(drawn, r, at) {
+		t.Fatal("Drawn Dashboard reported as a moving page")
+	}
+
+	for _, tc := range []struct {
+		name string
+		s    scene
+	}{
+		{"cast", scene{now: at, phase: "idle", showCast: true}},
+		{"streamed dashboard", scene{now: at, phase: "idle", showDash: true, dashMode: config.DashboardStreamed}},
+		{"tessera dashboard", scene{now: at, phase: "idle", showDash: true, dashMode: config.DashboardTessera}},
+		{"rain art over screensaver", scene{now: at, phase: "idle", artFx: fxRain, slideshowScreensaver: image.NewRGBA(image.Rect(0, 0, 8, 8))}},
+		{"rain art over weather clock", scene{now: at, phase: "idle", artFx: fxRain}},
+		{"rainy forecast page", scene{now: at, phase: "idle", showWeather: true, sky: fxRain}},
+	} {
+		if !gpuCueMovingPage(tc.s, r, at) {
+			t.Fatalf("%s: moving page reported as calm", tc.name)
+		}
+	}
+
+	// An active flip-clock turn: the cards changed a moment ago and were drawn just now.
+	flipper := newRenderer(image.NewRGBA(image.Rect(0, 0, 1280, 800)))
+	flipper.flip.at = at.Add(-100 * time.Millisecond)
+	flipper.flip.drawn = at
+	if !flipper.flipBusy(at) {
+		t.Fatal("flip clock not busy mid-flip")
+	}
+	if !gpuCueMovingPage(calm, flipper, at) {
+		t.Fatal("active flip clock reported as a calm page")
+	}
+
+	// cueGPUKeyOf changes when the drawn dashboard's version increments.
+	s1 := scene{now: at, phase: "idle", showDash: true, dashMode: config.DashboardDrawn, drawn: dashboard.Drawn{Version: 1}}
+	s2 := s1
+	s2.drawn.Version = 2
+	if cueGPUKeyOf(s1, r) == cueGPUKeyOf(s2, r) {
+		t.Fatal("cueGPUKeyOf unchanged across drawn.Version 1 -> 2")
+	}
+}
+
+// The Flip clock's GPU path never paints over a drawer, sheet, cue, popup, notification or held
+// press, even on the red night clock.
+func TestGPUFlipBlockedUnderOverlays(t *testing.T) {
+	plain := scene{phase: "idle"}
+	if gpuFlipBlocked(plain) {
+		t.Fatal("plain Flip clock: flip should not be blocked")
+	}
+
+	// The night red clock alone still allows the GPU flip.
+	night := scene{phase: "idle", redClock: true}
+	if !night.redClockFace() {
+		t.Fatal("night scene should be the red clock face")
+	}
+	if gpuFlipBlocked(night) {
+		t.Fatal("plain red-clock Flip: flip should not be blocked")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*scene)
+	}{
+		{"showDrawer", func(s *scene) { s.showDrawer = true }},
+		{"showSheet", func(s *scene) { s.showSheet = true }},
+		{"cue", func(s *scene) { s.cue = "on" }},
+		{"popup", func(s *scene) { s.popup = &hass.Event{} }},
+		{"showNotification", func(s *scene) { s.showNotification = true }},
+		{"press.on", func(s *scene) { s.press.on = true }},
+		{"style name tag", func(s *scene) { s.style = styleFacts{named: "Flip"} }},
+	} {
+		s := night
+		tc.mutate(&s)
+		if !s.redClockFace() {
+			t.Fatalf("%s: scene no longer the red clock face", tc.name)
+		}
+		if !gpuFlipBlocked(s) {
+			t.Fatalf("%s over the red clock: flip should be blocked", tc.name)
+		}
+	}
+}
+
+// The GPU dashboard's measure (dashVisMode=1) and strip draw (dashVisMode=2) passes never mutate
+// r.h, even for cards whose height is clamped to the panel height, and all three passes agree on
+// the section heights.
+func TestGPUDashVisModePreservesHeight(t *testing.T) {
+	keepPalette(t)
+	r := newRenderer(image.NewRGBA(image.Rect(0, 0, show8Wide, show8High)))
+	r.useFont()
+	if r.h != show8High {
+		t.Fatalf("panel height = %d, want %d", r.h, show8High)
+	}
+	pal := r.palette(dashboard.Theme{})
+	view := dashboard.Drawn{
+		Sections: []dashboard.Section{
+			{Blocks: []dashboard.Block{
+				{Tiles: []dashboard.Tile{{Name: "Porch", Icon: "lightbulb"}, {Name: "Garage", Icon: "car", Value: "Open"}}},
+			}},
+			{Blocks: []dashboard.Block{
+				// High past two rows clamps graphHeight to r.h - 2*dashSide: a height that depends
+				// on the panel height.
+				{Graph: &dashboard.Graph{Name: "Power", Icon: "flash", Value: "380 W", High: 10, Points: []float64{320, 410, 390, 520, 440}}},
+			}},
+			{Blocks: []dashboard.Block{
+				{Tiles: []dashboard.Tile{{Name: "Office", Icon: "desktop", Value: "On"}}},
+			}},
+		},
+	}
+
+	side, gap := r.s(dashSide), r.s(dashGap)
+	width := r.w - 2*side
+	cols := max(1, (width+gap)/(r.s(sectionMinW)+gap))
+	colW := (width - gap*(cols-1)) / cols
+
+	// contentHeight lays the view out with dashVisMode set, drawing into dst when mode is 2.
+	contentHeight := func(mode uint8, dst *image.RGBA) int {
+		origDst := r.dst
+		r.dst = dst
+		r.dashVisMode = mode
+		heights := make([]int, cols)
+		var tiles []dashTile
+		for _, sec := range view.Sections {
+			c := 0
+			for i := range heights {
+				if heights[i] < heights[c] {
+					c = i
+				}
+			}
+			x := side + c*(colW+gap)
+			y := heights[c] + gap
+			h := r.section(sec, x, y, colW, pal, dashAdjusting{}, &tiles)
+			heights[c] = y + h
+		}
+		r.dashVisMode = 0
+		r.dst = origDst
+		most := 0
+		for _, h := range heights {
+			most = max(most, h)
+		}
+		return most + gap
+	}
+
+	// Measure pass (dashVisMode=1): no drawing, original dst.
+	measured := contentHeight(1, r.dst)
+	if r.h != show8High {
+		t.Fatalf("r.h = %d after measure pass, want %d (never mutated)", r.h, show8High)
+	}
+
+	// Draw pass (dashVisMode=2) into a tall strip.
+	strip := image.NewRGBA(image.Rect(0, 0, r.w, measured))
+	drawn := contentHeight(2, strip)
+	if r.h != show8High {
+		t.Fatalf("r.h = %d after draw pass, want %d (never mutated)", r.h, show8High)
+	}
+	if drawn != measured {
+		t.Fatalf("drawn height %d != measured height %d", drawn, measured)
+	}
+
+	// CPU pass (dashVisMode=0) onto the original panel-sized dst.
+	cpu := contentHeight(0, r.dst)
+	if r.h != show8High {
+		t.Fatalf("r.h = %d after CPU pass, want %d (never mutated)", r.h, show8High)
+	}
+	if cpu != measured {
+		t.Fatalf("CPU height %d != measured height %d", cpu, measured)
+	}
+}
+
+// glowBlobPhases gives the GPU shader the same blob positions CPU glowField computes: sin of each
+// phase matches sin(2*pi*t/period + off) at a large Unix timestamp, and the phases are continuous
+// across midnight UTC.
+func TestGlowBlobPhasesMatchCPU(t *testing.T) {
+	const twoPi = 2 * math.Pi
+	checkPhases := func(tSec float64) [8]float32 {
+		t.Helper()
+		p4, p5 := glowBlobPhases(tSec)
+		got := [8]float32{p4[0], p4[1], p4[2], p4[3], p5[0], p5[1], p5[2], p5[3]}
+		for i, b := range glowBlobs {
+			for axis := range 2 {
+				var off, period float64
+				if axis == 0 {
+					off, period = b.phase, b.periodX
+				} else {
+					off, period = b.phase*1.3, b.periodY
+				}
+				want := math.Sin(twoPi*tSec/period + off)
+				have := math.Sin(float64(got[2*i+axis]))
+				if d := math.Abs(have - want); d > 1e-5 {
+					t.Fatalf("t=%v blob %d axis %d: sin(phase)=%v, CPU=%v (diff %v > 1e-5)", tSec, i, axis, have, want, d)
+				}
+			}
+		}
+		return got
+	}
+	checkPhases(1797600000.5)
+
+	// Right across midnight UTC the phases must not jump (0.2 s of drift on the fastest
+	// period, 89 s, is ~0.014 rad).
+	before := checkPhases(86399.9)
+	after := checkPhases(86400.1)
+	for i := range before {
+		d := float64(after[i]) - float64(before[i])
+		d = math.Mod(d+math.Pi, twoPi) - math.Pi
+		if math.Abs(d) > 0.05 {
+			t.Fatalf("phase %d jumped %v rad across midnight UTC", i, d)
+		}
+	}
+}
+
+// gpu_edge_fork.go: a live edge swipe opens the drawer mid-gesture on a right-edge leftward drag,
+// closes it on an in-drawer rightward drag, and swallows every gesture of the fired contact --
+// every kind, before and after its ContactUp, including the follow-mode Hold/Drag/Release of a
+// dashboard the close just revealed -- until a fresh first-finger ContactDown ends the swallow.
+// Vertical drags and multi-touch chords cancel an armed edge swipe, a reused ID 0 never arms while
+// another finger is still held, an add-on's page blocks edge swipes, and nightGlow or a sheet
+// blocks them entirely.
+func TestEdgeSwipeLiveOpenCloseAndSwallow(t *testing.T) {
+	newDisplay := func() *Display {
+		r := newRenderer(image.NewRGBA(image.Rect(0, 0, 1280, 800)))
+		return &Display{r: r, on: true, pageShown: pageID{phase: "idle"}}
+	}
+	d := newDisplay()
+
+	// Right-edge live drawer open: ~100 px of leftward travel (past the scaled 60 px trigger) opens
+	// the drawer without waiting for the finger lift, and every gesture of that contact is
+	// swallowed -- every kind, not just the release-time swipe.
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactDown, X: 1260, Y: 400})
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactMove, X: 1160, Y: 402})
+	if !d.drawer {
+		t.Fatal("right-edge leftward drag did not open the drawer mid-gesture")
+	}
+	for _, g := range []touch.Gesture{
+		{Kind: touch.SwipeLeft},
+		{Kind: touch.Hold, X: 1160, Y: 402, Moved: true},
+		{Kind: touch.Drag, X: 1160, Y: 402},
+		{Kind: touch.Release, X: 1160, Y: 402},
+		{Kind: touch.Tap},
+	} {
+		if !d.swallowEdgeSwipe(g) {
+			t.Fatalf("%v from the fired contact was not swallowed", g.Kind)
+		}
+	}
+	// A second finger landing while ID 0 is still down does not clear the swallow...
+	d.edgeSwipeContact(touch.Contact{ID: 1, Phase: touch.ContactDown, X: 600, Y: 400})
+	if !d.swallowEdgeSwipe(touch.Gesture{Kind: touch.SwipeLeft}) {
+		t.Fatal("a second finger down cleared the edge-swipe swallow")
+	}
+	d.edgeSwipeContact(touch.Contact{ID: 1, Phase: touch.ContactUp, X: 600, Y: 400})
+	// ...and neither does the fired contact's own ContactUp, which touch.go emits just before the
+	// release-time SwipeLeft (or the follow-mode Release).
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactUp, X: 1160, Y: 402})
+	if !d.swallowEdgeSwipe(touch.Gesture{Kind: touch.SwipeLeft}) {
+		t.Fatal("the swallow did not survive the fired contact's ContactUp")
+	}
+	// A fresh first-finger ContactDown, with no other finger down, ends the swallow.
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactDown, X: 600, Y: 400})
+	if d.swallowEdgeSwipe(touch.Gesture{Kind: touch.SwipeLeft}) {
+		t.Fatal("a fresh first finger did not clear the edge-swipe swallow")
+	}
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactUp, X: 600, Y: 400})
+
+	// Live drawer close over a dashboard: with the drawer in over the dashboard, ~120 px of
+	// rightward travel (past the scaled 65 px trigger) closes it mid-gesture and leaves the
+	// dashboard up.
+	d.dash, d.dashShowing, d.drawer = true, true, true
+	d.pageShown = pageID{phase: "idle", drawer: true, dash: true}
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactDown, X: 700, Y: 400})
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactMove, X: 820, Y: 405})
+	if d.drawer {
+		t.Fatal("rightward drag did not close the open drawer mid-gesture")
+	}
+	if !d.dashShowing {
+		t.Fatal("closing the drawer took the dashboard away too")
+	}
+	// The closing finger's follow-mode Hold/Drag/Release would otherwise leave the dashboard
+	// (a Hold at the left edge is edgeLeft -> leaveDashboard) or drag a dashboard tile: the
+	// swallow eats all of them before they reach dashGesture.
+	d.gesture(touch.Gesture{Kind: touch.Hold, X: 10, Y: 400, Moved: true})
+	d.gesture(touch.Gesture{Kind: touch.Drag, X: 200, Y: 400})
+	d.gesture(touch.Gesture{Kind: touch.Release, X: 200, Y: 400})
+	if !d.dash || !d.dashShowing {
+		t.Fatalf("follow-mode gestures after a live close reached the dashboard: dash=%v dashShowing=%v", d.dash, d.dashShowing)
+	}
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactUp, X: 820, Y: 405})
+
+	// An add-on's page on screen blocks edge swipes: every finger is the add-on's then.
+	d.r.zmu.Lock()
+	d.r.addon.pageAt.id = "weather"
+	d.r.zmu.Unlock()
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactDown, X: 1260, Y: 400})
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactMove, X: 1100, Y: 400})
+	if d.drawer {
+		t.Fatal("edge swipe opened the drawer over an add-on's page")
+	}
+	d.r.zmu.Lock()
+	d.r.addon.pageAt.id = ""
+	d.r.zmu.Unlock()
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactUp, X: 1100, Y: 400})
+
+	// A reused ID 0 never arms while another finger is still held: the chord's second half
+	// arriving at the right edge is not a fresh first finger.
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactDown, X: 600, Y: 400})
+	d.edgeSwipeContact(touch.Contact{ID: 1, Phase: touch.ContactDown, X: 600, Y: 500})
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactUp, X: 600, Y: 400})
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactDown, X: 1260, Y: 400})
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactMove, X: 1100, Y: 400})
+	if d.drawer {
+		t.Fatal("reused ID 0 armed an edge swipe while another finger was still held")
+	}
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactUp, X: 1100, Y: 400})
+	d.edgeSwipeContact(touch.Contact{ID: 1, Phase: touch.ContactUp, X: 600, Y: 500})
+
+	// A vertical drag cancels the armed edge swipe: the horizontal move that follows never fires.
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactDown, X: 1260, Y: 400})
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactMove, X: 1255, Y: 490})
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactMove, X: 1100, Y: 490})
+	if d.drawer {
+		t.Fatal("vertical drag opened the drawer (edge swipe not cancelled)")
+	}
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactUp, X: 1100, Y: 490})
+
+	// A multi-touch chord cancels the armed single-finger edge swipe.
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactDown, X: 1260, Y: 400})
+	d.edgeSwipeContact(touch.Contact{ID: 1, Phase: touch.ContactDown, X: 600, Y: 400})
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactMove, X: 1100, Y: 400})
+	if d.drawer {
+		t.Fatal("multi-touch chord opened the drawer (edge swipe not cancelled)")
+	}
+	d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactUp, X: 1100, Y: 400})
+	d.edgeSwipeContact(touch.Contact{ID: 1, Phase: touch.ContactUp, X: 600, Y: 400})
+
+	// nightGlow and the settings sheet both block edge swipes.
+	for _, blocker := range []struct {
+		name  string
+		set   func(*Display)
+		clear func(*Display)
+	}{
+		{"nightGlow", func(d *Display) { d.nightGlow = true }, func(d *Display) { d.nightGlow = false }},
+		{"sheet", func(d *Display) { d.sheet = true }, func(d *Display) { d.sheet = false }},
+	} {
+		d.drawer, d.pageShown = false, pageID{phase: "idle"}
+		blocker.set(d)
+		d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactDown, X: 1260, Y: 400})
+		d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactMove, X: 1100, Y: 400})
+		if d.drawer {
+			t.Fatalf("%s: edge swipe opened the drawer while blocked", blocker.name)
+		}
+		blocker.clear(d)
+		d.edgeSwipeContact(touch.Contact{ID: 0, Phase: touch.ContactUp, X: 1100, Y: 400})
+	}
+}
+
+// gpu_ui_fork.go: stripBucketH rounds content up to 512 px buckets, reuses a prevH that still fits
+// (so switching to a shorter tab never reallocates the GPU texture with glTexImage2D), grows when
+// the content no longer fits, and clamps at fxScrollMaxStripH.
+func TestStripBucketH(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		totalH, prev int
+		want         int
+	}{
+		{"empty content still gets the minimum bucket", 0, 0, 512},
+		{"rounds up to a 512 bucket", 500, 0, 512},
+		{"exact bucket fit (totalH+2 == 512)", 510, 0, 512},
+		{"one pixel past a bucket grows", 511, 0, 1024},
+		{"grows in 512 steps", 1200, 0, 1536},
+		{"reuses a prevH that still fits", 100, 512, 512},
+		{"reuses an exactly fitting prevH", 510, 512, 512},
+		{"grows when prevH is one pixel short", 510, 511, 512},
+		{"grows past a full bucket", 600, 512, 1024},
+		{"clamps at fxScrollMaxStripH", 5000, 0, fxScrollMaxStripH},
+		{"clamped content reuses a max-height prevH", 4094, 4096, 4096},
+		{"an oversized prevH is not reused", 100, 5000, 512},
+	} {
+		if got := stripBucketH(tc.totalH, tc.prev); got != tc.want {
+			t.Errorf("%s: stripBucketH(%d, %d) = %d, want %d", tc.name, tc.totalH, tc.prev, got, tc.want)
+		}
+	}
+}
+
+// gpu_ui_fork.go: the lazy strip's row helpers and strip-key hash behave on sub-ranges and over
+// changed content, the fxOwnerDrawerBG slot is owned exclusively (claiming it invalidates the
+// displaced feature's generation, other features cannot release it, and resetScroll releases it),
+// and the property that makes incremental rendering safe: drawing rows in lazy chunks whose top
+// divider rules live inside each row's own band produces the exact same pixels as one full pass.
+func TestLazyStripRendersViewportThenExtendsIncrementally(t *testing.T) {
+	// --- clearStripRows, copyRectRows and brightestRGBARows on sub-ranges ---
+	mk := func() *image.RGBA {
+		img := image.NewRGBA(image.Rect(0, 0, 16, 12))
+		for y := 0; y < 12; y++ {
+			for x := 0; x < 16; x++ {
+				off := img.PixOffset(x, y)
+				img.Pix[off], img.Pix[off+1], img.Pix[off+2], img.Pix[off+3] = uint8(y*10), uint8(x), 0, 255
+			}
+		}
+		return img
+	}
+
+	img := mk()
+	clearStripRows(img, 4, 8)
+	for y := 0; y < 12; y++ {
+		for x := 0; x < 16; x++ {
+			off := img.PixOffset(x, y)
+			if y >= 4 && y < 8 {
+				if img.Pix[off] != 0 || img.Pix[off+1] != 0 || img.Pix[off+2] != 0 || img.Pix[off+3] != 0 {
+					t.Fatalf("clearStripRows: row %d not cleared at x=%d", y, x)
+				}
+			} else if img.Pix[off] != uint8(y*10) || img.Pix[off+1] != uint8(x) || img.Pix[off+3] != 255 {
+				t.Fatalf("clearStripRows: row %d touched outside the cleared range at x=%d", y, x)
+			}
+		}
+	}
+	clearStripRows(img, 8, 4) // inverted range: nothing happens
+	clearStripRows(img, -20, 100)
+	for i := range img.Pix {
+		if img.Pix[i] != 0 {
+			t.Fatal("clearStripRows with an over-spanning range did not clear everything")
+		}
+	}
+	clearStripRows(nil, 0, 10) // nil image: no panic
+
+	src, dst := mk(), image.NewRGBA(image.Rect(0, 0, 16, 12))
+	for i := range dst.Pix {
+		dst.Pix[i] = 0xAA
+	}
+	copyRectRows(dst, src, 2, 10, 3, 7)
+	for y := 0; y < 12; y++ {
+		for x := 0; x < 16; x++ {
+			i := dst.PixOffset(x, y)
+			if y >= 3 && y < 7 && x >= 2 && x < 10 {
+				if !bytes.Equal(dst.Pix[i:i+4], src.Pix[i:i+4]) {
+					t.Fatalf("copyRectRows: (%d,%d) not copied", x, y)
+				}
+			} else {
+				for k := range 4 {
+					if dst.Pix[i+k] != 0xAA {
+						t.Fatalf("copyRectRows: (%d,%d) touched outside the copied range", x, y)
+					}
+				}
+			}
+		}
+	}
+	whole := image.NewRGBA(image.Rect(0, 0, 16, 12))
+	copyRectRows(whole, src, -20, 50, -20, 50) // over-spanning range clips to the intersection
+	if !bytes.Equal(whole.Pix, src.Pix) {
+		t.Fatal("copyRectRows with an over-spanning range did not copy everything")
+	}
+	noop := image.NewRGBA(image.Rect(0, 0, 16, 12))
+	copyRectRows(noop, src, 5, 5, 0, 10) // empty range: nothing copied
+	for i := range noop.Pix {
+		if noop.Pix[i] != 0 {
+			t.Fatal("copyRectRows with an empty range copied something")
+		}
+	}
+	copyRectRows(nil, src, 0, 10, 0, 10) // nil dst/src: no panic
+	copyRectRows(noop, nil, 0, 10, 0, 10)
+
+	bright := mk()
+	clearStripRows(bright, 4, 8)
+	if got := brightestRGBARows(bright, 3, 7); got != 30 {
+		t.Fatalf("brightestRGBARows(3, 7) = %d, want 30 (only intact row 3 counts)", got)
+	}
+	if got := brightestRGBARows(bright, 0, 3); got != 20 {
+		t.Fatalf("brightestRGBARows(0, 3) = %d, want 20", got)
+	}
+	if got := brightestRGBARows(bright, 8, 12); got != 110 {
+		t.Fatalf("brightestRGBARows(8, 12) = %d, want 110", got)
+	}
+	if got := brightestRGBARows(bright, 10, 100); got != 110 {
+		t.Fatalf("brightestRGBARows clamps y1: got %d, want 110", got)
+	}
+	if got := brightestRGBARows(bright, 5, 5); got != 0 {
+		t.Fatalf("brightestRGBARows of an empty range = %d, want 0", got)
+	}
+	if got := brightestRGBARows(nil, 0, 10); got != 255 {
+		t.Fatalf("brightestRGBARows(nil) = %d, want 255", got)
+	}
+
+	// --- hashRows differentiates note strings and row content ---
+	card := image.Rect(0, 0, 900, 700)
+	list := image.Rect(0, 100, 900, 690)
+	bg := color.RGBA{9, 8, 7, 255}
+	rows := []settingRow{
+		{id: "r1", label: "Brightness", kind: ctlValue, value: "60%"},
+		{id: "r2", label: "Night light", kind: ctlToggle, on: true},
+	}
+	base := hashRows("style", card, list, bg, rows, "note")
+	if hashRows("style", card, list, bg, rows, "note") != base {
+		t.Fatal("hashRows is not deterministic")
+	}
+	if hashRows("style", card, list, bg, rows, "other note") == base {
+		t.Fatal("hashRows ignores the note string")
+	}
+	more := append(slices.Clone(rows), settingRow{id: "r3", label: "More", kind: ctlValue})
+	if hashRows("style", card, list, bg, more, "note") == base {
+		t.Fatal("hashRows ignores a changed row list")
+	}
+	relabeled := slices.Clone(rows)
+	relabeled[1].label = "Night Light"
+	if hashRows("style", card, list, bg, relabeled, "note") == base {
+		t.Fatal("hashRows ignores a changed row label")
+	}
+	rekinded := slices.Clone(rows)
+	rekinded[0].kind = ctlToggle
+	if hashRows("style", card, list, bg, rekinded, "note") == base {
+		t.Fatal("hashRows ignores a changed row kind")
+	}
+	if hashRows("other style", card, list, bg, rows, "note") == base {
+		t.Fatal("hashRows ignores the style key")
+	}
+	if hashRows("style", card, list, color.RGBA{1, 2, 3, 255}, rows, "note") == base {
+		t.Fatal("hashRows ignores the background color")
+	}
+
+	// --- fxOwnerDrawerBG slot ownership on the shared t2 ---
+	var st gpuUIState
+	dev := &fakeFXPrewarmDev{gen: 1}
+	st.clock.glowGen = 7
+	st.claimSlot(fxTexOverlay, fxOwnerGlow)
+	st.dash.ovGen = 5
+	st.claimSlot(fxTexOverlay, fxOwnerDrawerBG)
+	if st.clock.glowGen != 0 {
+		t.Fatalf("glowGen = %d after the drawer backdrop claimed t2, want 0 (invalidated)", st.clock.glowGen)
+	}
+	if st.texOwner[fxTexOverlay] != fxOwnerDrawerBG {
+		t.Fatalf("texOwner[fxTexOverlay] = %v, want fxOwnerDrawerBG", st.texOwner[fxTexOverlay])
+	}
+	releasedBefore := len(dev.released)
+	st.releaseOwned(dev, fxTexOverlay, fxOwnerGlow)
+	if len(dev.released) != releasedBefore {
+		t.Fatalf("releaseOwned by fxOwnerGlow released %v, want nothing (slot is the drawer backdrop's)", dev.released[releasedBefore:])
+	}
+	if st.texOwner[fxTexOverlay] != fxOwnerDrawerBG {
+		t.Fatalf("texOwner[fxTexOverlay] = %v after Glow's releaseOwned, want still fxOwnerDrawerBG", st.texOwner[fxTexOverlay])
+	}
+	// A Dashboard-held t2 is invalidated the same way when the drawer backdrop claims it.
+	var st2 gpuUIState
+	st2.dash.ovGen = 5
+	st2.claimSlot(fxTexOverlay, fxOwnerDash)
+	st2.claimSlot(fxTexOverlay, fxOwnerDrawerBG)
+	if st2.dash.ovGen != 0 {
+		t.Fatalf("dash.ovGen = %d after the drawer backdrop claimed t2 from Dashboard, want 0", st2.dash.ovGen)
+	}
+	// resetScroll releases the drawer backdrop's slot cleanly.
+	st.drawerBGImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	st.drawerBGGen = 3
+	st.resetScroll(dev)
+	if st.texOwner[fxTexOverlay] != fxOwnerNone {
+		t.Fatalf("texOwner[fxTexOverlay] = %v after resetScroll, want fxOwnerNone", st.texOwner[fxTexOverlay])
+	}
+	if st.drawerBGImg != nil || st.drawerBGGen != 0 {
+		t.Fatalf("resetScroll left the drawer backdrop image/gen: img=%v gen=%d", st.drawerBGImg != nil, st.drawerBGGen)
+	}
+	bgReleased := false
+	for _, slot := range dev.released[releasedBefore:] {
+		if slot == fxTexOverlay {
+			bgReleased = true
+		}
+	}
+	if !bgReleased {
+		t.Fatalf("resetScroll released %v, want fxTexOverlay among them", dev.released[releasedBefore:])
+	}
+
+	// --- Chunked lazy rendering matches one full pass exactly ---
+	keepPalette(t)
+	applyTheme(current())
+	r := newRenderer(image.NewRGBA(image.Rect(0, 0, 1280, 800)))
+	r.useFont()
+	rows2 := []settingRow{
+		{id: "h1", label: "Display", kind: ctlHeading},
+		{id: "bright", label: "Brightness", sub: "How bright the screen looks", kind: ctlValue, value: "60%"},
+		{id: "night", label: "Night light", kind: ctlToggle, on: true},
+		{id: "long", label: "A setting whose label is long enough to wrap onto more than one line inside the card", sub: "with a sub-line underneath it as well", kind: ctlToggle},
+		{id: "check", label: "Check now", kind: ctlButton, button: "Check"},
+		{id: "vol", label: "Volume", sub: "Speaker and headphones", kind: ctlValue, value: "12"},
+	}
+	card2 := image.Rect(40, 0, 1240, 780)
+	var tops, heights []int
+	totalH := 0
+	for _, row := range rows2 {
+		rh := r.rowHeight(card2, row)
+		tops, heights = append(tops, totalH), append(heights, rh)
+		totalH += rh
+	}
+	texH := stripBucketH(totalH, 0)
+	stripRect := image.Rect(card2.Min.X, 0, card2.Max.X, texH)
+
+	// drawRows mirrors prepareLazyStrip's paintRange: the chunk clears its own y0..y1 band first
+	// (unless rendering fresh), and every row's top divider rule is drawn inside that row's own
+	// [top, top+rh) band, so adjacent chunks never overwrite each other's divider.
+	drawRows := func(img *image.RGBA, r0, r1 int, clear bool) {
+		y0 := tops[r0]
+		y1 := tops[r1-1] + heights[r1-1]
+		if r1 == len(rows2) {
+			y1 = min(y1+2, texH) // transparent guard rows, as in paintRange
+		}
+		if clear {
+			clearStripRows(img, y0, y1)
+		}
+		origDst, origPress := r.dst, r.press
+		r.dst, r.press.on = img, false
+		r.pending = r.pending[:0]
+		for i := r0; i < r1; i++ {
+			row := rows2[i]
+			top := tops[i]
+			if i > 0 && rows2[i-1].kind != ctlHeading && row.kind != ctlHeading {
+				r.rule(card2.Min.X+r.rowIn(), card2.Max.X-r.rowIn(), top, 0.6)
+			}
+			r.settingRow(card2, top, row)
+		}
+		r.dst, r.press = origDst, origPress
+	}
+
+	one := image.NewRGBA(stripRect)
+	drawRows(one, 0, len(rows2), false)
+
+	const mid = 3
+	two := image.NewRGBA(stripRect)
+	drawRows(two, 0, mid, false)         // first viewport-first chunk onto a fresh strip
+	drawRows(two, mid, len(rows2), true) // incremental downward extension chunk
+
+	if !bytes.Equal(one.Pix, two.Pix) {
+		for y := 0; y < texH; y++ {
+			for x := card2.Min.X; x < card2.Max.X; x++ {
+				i := one.PixOffset(x, y)
+				if !bytes.Equal(one.Pix[i:i+4], two.Pix[i:i+4]) {
+					t.Fatalf("chunked lazy strip differs from a single pass at (%d,%d): one=%v two=%v",
+						x, y, one.Pix[i:i+4], two.Pix[i:i+4])
+				}
+			}
+		}
+	}
 }
 
 func BenchmarkDrawerScrollShow8(b *testing.B) {

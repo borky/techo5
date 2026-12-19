@@ -219,7 +219,15 @@ func (r *paint) section(sec dashboard.Section, x, y, w int, pal dashPal, adj das
 	return y - top
 }
 
-func (r *paint) visible(top, bottom int) bool { return bottom > 0 && top < r.h }
+func (r *paint) visible(top, bottom int) bool {
+	switch r.dashVisMode {
+	case 1:
+		return false
+	case 2:
+		return true
+	}
+	return bottom > 0 && top < r.h
+}
 
 // block draws one block at x, y, w wide, and says how tall it is.
 func (r *paint) block(b dashboard.Block, x, y, w int, pal dashPal, adj dashAdjusting, tiles *[]dashTile) int {

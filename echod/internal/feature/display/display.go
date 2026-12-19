@@ -336,7 +336,8 @@ type Display struct {
 	drawerScroll int
 	drawerPick   string
 	// gpuUI holds fork-only OP_FX_* GPU compositor state (gpu_ui_fork.go).
-	gpuUI gpuUIState
+	gpuUI     gpuUIState
+	edgeSwipe edgeSwipeState
 	// appsPop is a panel's apps list open over the clock, from a tap on it (tablet_apps_panel.go).
 	appsPop bool
 	// appsPopAt is when the apps list was last opened or touched; it closes appsPopFor after.
@@ -727,6 +728,7 @@ func build() *Display {
 	// (touchHeld, portrait_panel.go). On every other device touchHeld gives back the function it got.
 	touch.Get().Gestures.Listen(touchHeld(d.gesture))
 	touch.Get().Contacts.Listen(touchHeld(d.panelContact))
+	touch.Get().Contacts.Listen(touchHeld(d.edgeSwipeContact))
 	touch.Get().Landed.Listen(touchHeld(d.fingerLanded))
 	touch.Get().Down.Listen(touchHeld(d.fingerDown))
 	touch.Get().Down.Listen(func(down bool) {
@@ -1467,6 +1469,9 @@ func (d *Display) gesture(g touch.Gesture) {
 		}
 	case touch.Drag:
 		d.pressMoved(g.X, g.Y)
+	}
+	if d.swallowEdgeSwipe(g) {
+		return
 	}
 	// A notification that came up at night waits for a touch (releaseNotice), but not for one that
 	// stops a ring: that one is for the alarm. The touch that releases it only releases: whoever
@@ -4028,6 +4033,7 @@ func (d *Display) frame() (next time.Duration) {
 	}
 	if d.clockKept(ckey, now, d.dev) {
 		if !d.r.skyKept {
+			d.gpuUI.prewarmStep(d.dev)
 			d.answerShots()
 			d.calmNext = time.Until(now.Truncate(idleFrame).Add(idleFrame))
 			return d.calmNext
@@ -4082,8 +4088,25 @@ func (d *Display) frame() (next time.Duration) {
 	}
 	d.shotPlain = s.redClockFace() || d.r.marked
 	unskinned(d.dev, d.shotPlain)
+	if d.r.flipBusy(now) {
+		if next, ok := d.tryGPUFlipClock(s, now); ok {
+			d.answerShots()
+			return next
+		}
+	} else {
+		d.releaseFlip(d.dev)
+	}
+	if next, ok := d.gpuCueAfterDraw(s, now); ok {
+		d.answerShots()
+		return next
+	}
 	if err := d.dev.Present(); err != nil {
 		slog.Warn("presenting the frame failed", "err", err)
+	} else {
+		d.gpuUI.markCanvasFresh(d.dev.GPUFXGen(), d.dev.CanvasSeq(), gpuSlideBackdropOK(s))
+		if !s.showVideo && s.phase == "idle" {
+			d.gpuUI.prewarmStep(d.dev)
+		}
 	}
 	d.answerShots()
 	if s.updateActive {

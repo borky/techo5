@@ -110,37 +110,59 @@ files it touches, so it can be carried across upstream updates.
     IPv6-only Wi-Fi never finds it. Tried on an Echo Show 5 1st gen (v1.6.70).
 
 - **GPU UI acceleration & display rendering speedups** (on `develop`). Uses `techo5-gpu`'s
-  `OP_FX_*` shader engine for 60 fps list scrolling and press feedback in Settings and the Drawer,
-  and 30 fps weather particle/droplet rendering on the clock backdrop and forecast page, alongside
-  shared CPU/caching optimizations that benefit every Show, Spot and Panel target.
+  `OP_FX_*` shader engine for 60 fps list scrolling, tab/section switching, drawer slide-in, drawn
+  dashboard scrolling, voice-turn Cue light, Glow/Flip clocks and 30 fps weather animations,
+  alongside live mid-gesture edge swipes and shared CPU/caching optimizations that benefit every
+  Show, Spot and Panel target.
   - *How:*
-    - *GPU FX bridge (`OP_FX_PROGRAM`, `OP_FX_TEXTURE`, `OP_FX_ITEMS`, `OP_FX_PRESENT`):* Settings
-      and Drawer render static chrome (`t0`) and a transparent premultiplied RGBA row strip (`t1`),
-      composited on the GPU (`fg.rgb * vis + base * (1 - fg.a * vis)`) with cubic ease-out
-      scrolling and GPU rounded press feedback (with a 90 ms scroll-start defer on scrollable rows).
-      Weather precipitation (rain, pouring, snow, sleet, hail and glass droplets) runs via
-      `OP_FX_ITEMS` + self-timed `OP_FX_PRESENT`, respecting minute/second/forecast boundaries,
-      monotonic `CanvasSeq()` skip guards and Adaptive Backlight ramp pacing (`LiftBusy()`).
+    - *GPU FX bridge (`OP_FX_PROGRAM`, `OP_FX_TEXTURE`, `OP_FX_PASS`, `OP_FX_ITEMS`,
+      `OP_FX_PRESENT`):* exposes `SetFXProgram`, `SetFXTexture`, `AllocFXTexture`,
+      `ReleaseFXTexture` (closes oversized memfds and replaces with 1×1 when menus/clocks close),
+      `SetFXPass`, `SetFXItems`, `PresentFX`, `CanvasSeq` and `LiftBusy`, with per-slot texture
+      ownership (`texOwner`) preventing cross-feature slot collisions and idle shader pre-warming
+      (`prewarmStep`) eliminating cold Panfrost compile hitches.
+    - *Settings & unified Drawer compositor:* keeps a stable 512 px bucketed row strip (`t1`) with
+      viewport-first lazy row rendering and partial `y0..y1` `glTexSubImage2D` uploads covering
+      scrollable, short and empty-note tabs/sections. Settings section switches incrementally
+      update only the cached left rail strip and card header band in `t0`. The Drawer caches its
+      premultiplied panel shell across opens, slides in over `canvas_tex` in 100 ms (resuming
+      smoothly on mid-slide wakes, falling back to `t2` once the clock backdrop expires), and
+      partial-uploads only the ~64 px tab bar on tab switches. Note: drawer slide-in runs over a
+      clean CPU/weather-presented `canvas_tex`, not over GPU Glow or GPU Dashboard frames.
+    - *Live edge-swipe opener/closer:* observes `touch.Contacts` to open the drawer from the right
+      edge, close an open drawer with a right swipe, or open the dashboard from the left edge
+      mid-gesture (~60 px travel) without waiting for finger lift, swallowing all remaining
+      gestures (including follow-mode `Hold`/`Drag`/`Release`) from that contact until a fresh
+      first-finger contact down.
+    - *GPU Dashboard, Cue light, Glow/Flip clocks & Weather:* 60 fps Drawn Dashboard scrolling
+      with tile press feedback (`dashVisMode` layout without mutating `r.h`, `onBackdrop` for
+      `card.glow` skins, live dimmers kept on CPU + `card_keep`); 60 fps Cue listening/thinking
+      light band (Rainbow and moving pages kept on CPU); GPU Glow clock (exact float64-modulo-2π
+      phases, per-minute foreground cache, alert badge preserved) and 60 fps Flip clock (blocked
+      under all overlays/drawers/style-name-tags, atlas reclaimed after flip); 30 fps weather
+      particles and glass droplets via `OP_FX_ITEMS`.
     - *Pipelined Adaptive Backlight:* on `kbase`+`fbdev` GPU helpers (`PresentsAhead()`), steady
       backlight-lift frames measure brightness in Go (`brightestRGB`) and use `PresentAhead`, while
       stepping frames remain synchronous before writing the backlight and DRM helpers keep
       `PresentMeasured`.
     - *Shared CPU & tab-swap speedups:* fixed-point `blendAt`/`blendSpan`, card-matching
       `scrollHintsOver`/`blendSpanFrom`, `blendSpan`-accelerated `roundShadowIn`, `roundBlendSkip`
-      and integer `cardTextureOverlay`, 4-pixel unrolled `dimAll`, `rowMetrics` layout cache,
-      `drawerShell`/`drawerBase` and `railStrips` tab-swap caches, and clock edge-swipe
-      `pressRefused` skipping wasted clock redraws outside real controls.
+      and integer `cardTextureOverlay`, 4-pixel unrolled `dimAll` and `blurUnder` (`skin_frost.go`),
+      `rowMetrics` layout cache, `drawerShell`/`drawerBase` and `railStrips` tab-swap caches, and
+      clock edge-swipe `pressRefused` skipping wasted clock redraws outside real controls.
   - *Why fork-only:* uses fork-isolated `*_fork.go` GPU FX paths tuned for the Echo Show's GPU
     helper while keeping upstream files lightly touched so merges remain straightforward.
   - *Turn it on:* automatic whenever `techo5-gpu` is active and supports `OP_FX_*`; older helpers,
     CPU-only boards, Spot, Dot and Panel fall back cleanly to the shared CPU path.
   - *Files:* new `echod/internal/hardware/gpu/fx_fork.go`,
     `echod/internal/hardware/screen/fx_fork.go`, `fx_other_fork.go`,
-    `echod/internal/feature/display/gpu_ui_fork.go`, `perf_drawer_test.go`; minimal hooks and
-    rendering speedups in `gpu.go`, `lift.go`, `screen_gpu.go`, `screen_gpu_test.go`, `display.go`,
-    `glass_fill.go`, `press.go`, `press_draw.go`, `press_page.go`, `render.go`, `render_drawer.go`,
-    `render_sheet.go`, `sheet_widgets.go`, `skin_cards.go`, `under_drawer.go`. Reviewed by Claude
-    Opus across three rounds; all must-fix findings addressed. Tried on an Echo Show 8 1st gen.
+    `echod/internal/feature/display/gpu_ui_fork.go`, `gpu_turn_fork.go`, `gpu_dash_fork.go`,
+    `gpu_clock_fork.go`, `gpu_edge_fork.go`, `perf_drawer_test.go`; minimal hooks and rendering
+    speedups in `gpu.go`, `lift.go`, `screen_gpu.go`, `screen_gpu_test.go`, `display.go`,
+    `drawn_cards.go`, `glass_fill.go`, `press.go`, `press_draw.go`, `press_page.go`, `render.go`,
+    `render_drawer.go`, `render_faces.go`, `render_night.go`, `render_sheet.go`, `sheet_widgets.go`,
+    `skin_cards.go`, `skin_frost.go`, `under_drawer.go`. Reviewed by Claude Opus across every
+    round; all must-fix findings addressed. Tried on an Echo Show 8 1st gen.
 
 ## Planned
 

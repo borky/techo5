@@ -354,22 +354,41 @@ func blurUnder(dst *image.RGBA, b image.Rectangle, radius int) []uint8 {
 	// Down: each small pixel the mean of the f*f (fewer at the edge) under it.
 	small := make([]float32, sw*sh*3)
 	sums := make([]uint32, sw*3)
+	fullBlocks := area.Dx() / f
+	remX := area.Dx() - fullBlocks*f
 	for sy := 0; sy < sh; sy++ {
 		clear(sums)
 		yA, yB := area.Min.Y+sy*f, min(area.Min.Y+(sy+1)*f, area.Max.Y)
 		for y := yA; y < yB; y++ {
 			row := dst.Pix[dst.PixOffset(area.Min.X, y):]
-			for x := 0; x < area.Dx(); x++ {
-				o, k := x*4, x/f*3
-				sums[k] += uint32(row[o])
-				sums[k+1] += uint32(row[o+1])
-				sums[k+2] += uint32(row[o+2])
+			for bx := 0; bx < fullBlocks; bx++ {
+				q := row[bx*16 : bx*16+16 : bx*16+16]
+				k := bx * 3
+				sums[k] += uint32(q[0]) + uint32(q[4]) + uint32(q[8]) + uint32(q[12])
+				sums[k+1] += uint32(q[1]) + uint32(q[5]) + uint32(q[9]) + uint32(q[13])
+				sums[k+2] += uint32(q[2]) + uint32(q[6]) + uint32(q[10]) + uint32(q[14])
+			}
+			if remX > 0 {
+				k := fullBlocks * 3
+				base := fullBlocks * 16
+				for rx := 0; rx < remX; rx++ {
+					o := base + rx*4
+					sums[k] += uint32(row[o])
+					sums[k+1] += uint32(row[o+1])
+					sums[k+2] += uint32(row[o+2])
+				}
 			}
 		}
 		out := small[sy*sw*3:]
-		for sx := 0; sx < sw; sx++ {
-			n := float32((yB - yA) * (min(area.Min.X+(sx+1)*f, area.Max.X) - (area.Min.X + sx*f)))
-			out[sx*3], out[sx*3+1], out[sx*3+2] = float32(sums[sx*3])/n, float32(sums[sx*3+1])/n, float32(sums[sx*3+2])/n
+		invFull := float32(1) / float32((yB-yA)*f)
+		for sx := 0; sx < fullBlocks; sx++ {
+			k := sx * 3
+			out[k], out[k+1], out[k+2] = float32(sums[k])*invFull, float32(sums[k+1])*invFull, float32(sums[k+2])*invFull
+		}
+		if remX > 0 {
+			k := fullBlocks * 3
+			invRem := float32(1) / float32((yB-yA)*remX)
+			out[k], out[k+1], out[k+2] = float32(sums[k])*invRem, float32(sums[k+1])*invRem, float32(sums[k+2])*invRem
 		}
 	}
 	// Three box passes each way; their variances add up to the blur's, so each is a third of it.

@@ -331,7 +331,7 @@ func (r *renderer) overlapStyle(s scene, box image.Rectangle) {
 // the clock page (the timers, the weather, the strips) is drawn over them. Over a photo there are
 // none: the photo is what is behind the clock then.
 func (r *renderer) glowGround(s scene) {
-	if s.slideshow != nil {
+	if s.slideshow != nil || r.transparentGround {
 		return
 	}
 	field := r.glow.glowField(r.w/glowCell+1, r.h/glowCell+1, s.now, walnut, [3]color.RGBA{amber, ember, lerp(dim, amber, 0.3)})

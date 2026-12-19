@@ -180,6 +180,108 @@ func (d *Display) SetFXTexture(slot uint32, img *image.RGBA, linear bool, y0, y1
 	return nil
 }
 
+// AllocFXTexture creates or resizes GPU texture slot (0..9) to w×h zeroed pixels (for OP_FX_PASS
+// render targets) without allocating a Go image.RGBA.
+func (d *Display) AllocFXTexture(slot uint32, w, h int, linear bool) error {
+	if slot >= FXMaxTextures || w <= 0 || h <= 0 || w > maxSide || h > maxSide {
+		return errors.New("gpu: invalid FX texture bounds")
+	}
+	if err := d.reopen(nil); err != nil {
+		return err
+	}
+	need := w * h * 4
+	if err := sized(&d.fx.tex[slot], "techo5-fx-tex", need); err != nil {
+		return err
+	}
+	b := d.fx.tex[slot]
+	clear(b.mem[:need])
+	var flags uint32
+	if linear {
+		flags = 1
+	}
+	mu.Lock()
+	fds := b.fdFor()
+	mu.Unlock()
+	_, hlp, err := callRunning(request{
+		op: opFXTexture,
+		a:  [7]uint32{slot, uint32(w), uint32(h), flags, 0, 0},
+	}, fds, replyWait)
+	if err != nil {
+		return err
+	}
+	mu.Lock()
+	b.sent = hlp
+	mu.Unlock()
+	return nil
+}
+
+// ReleaseFXTexture replaces a large GPU texture slot with a 1×1 pixel and closes the old memfd on
+// both sides so closed menus/lists immediately return their RAM on memory-tight boards.
+func (d *Display) ReleaseFXTexture(slot uint32) {
+	if slot >= FXMaxTextures {
+		return
+	}
+	b := d.fx.tex[slot]
+	if b == nil || len(b.mem) <= 4 {
+		return
+	}
+	b.close()
+	d.fx.tex[slot] = nil
+	if err := d.reopen(nil); err != nil {
+		return
+	}
+	if err := sized(&d.fx.tex[slot], "techo5-fx-tex", 4); err != nil {
+		return
+	}
+	nb := d.fx.tex[slot]
+	clear(nb.mem[:4])
+	mu.Lock()
+	fds := nb.fdFor()
+	mu.Unlock()
+	_, hlp, err := callRunning(request{
+		op: opFXTexture,
+		a:  [7]uint32{slot, 1, 1, 0, 0, 0},
+	}, fds, replyWait)
+	if err == nil {
+		mu.Lock()
+		nb.sent = hlp
+		mu.Unlock()
+	}
+}
+
+// SetFXPass runs a compiled FXPass shader into target texture slot toSlot (optionally restricted to
+// rect; empty rect renders the whole texture) and queues it for self-timed FX redraws.
+func (d *Display) SetFXPass(progSlot, toSlot uint32, params [][4]float32, reads uint32, rect image.Rectangle) error {
+	if progSlot >= FXMaxPrograms || toSlot >= FXMaxTextures || (reads>>toSlot&1) != 0 || len(params) > FXMaxParams {
+		return errors.New("gpu: invalid FX pass arguments")
+	}
+	if err := d.reopen(nil); err != nil {
+		return err
+	}
+	pfds, pb, err := d.writeFXParams(params)
+	if err != nil {
+		return err
+	}
+	var a4, a5 uint32
+	if !rect.Empty() {
+		a4 = uint32(rect.Min.X) | uint32(rect.Min.Y)<<16
+		a5 = uint32(rect.Max.X) | uint32(rect.Max.Y)<<16
+	}
+	_, hlp, err := callRunning(request{
+		op: opFXPass,
+		a:  [7]uint32{progSlot, toSlot, uint32(len(params)), reads, a4, a5},
+	}, pfds, replyWait)
+	if err != nil {
+		return err
+	}
+	if pb != nil {
+		mu.Lock()
+		pb.sent = hlp
+		mu.Unlock()
+	}
+	return nil
+}
+
 func (d *Display) writeFXParams(params [][4]float32) ([]int, *buffer, error) {
 	if len(params) == 0 {
 		return nil, nil, nil

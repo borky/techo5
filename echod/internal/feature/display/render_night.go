@@ -336,6 +336,7 @@ func (r *renderer) flipCard(card image.Rectangle, i, inset int, now time.Time) {
 		face := r.flipFaceKept(card, shown, inset)
 		draw.Draw(r.dst, card, face, face.Rect.Min, draw.Over)
 	} else {
+		r.flipSlots[i] = flipCardSlot{rect: card, inset: inset, from: from, shown: shown, active: true}
 		r.flipTurning(card, from, shown, inset, p)
 	}
 	hinges := r.flipKept(card, "\x00hinges", 0, func(card image.Rectangle) {

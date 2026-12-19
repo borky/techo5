@@ -69,6 +69,39 @@ func (d *Device) SetFXTexture(slot uint32, img *image.RGBA, linear bool, y0, y1 
 	return d.gpu.SetFXTexture(slot, img, linear, y0, y1)
 }
 
+// AllocFXTexture creates or resizes a GPU render-target texture slot to w×h.
+func (d *Device) AllocFXTexture(slot uint32, w, h int, linear bool) error {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil || (d.yielded && !d.videoSuspended) {
+		return ErrNoGPU
+	}
+	return d.gpu.AllocFXTexture(slot, w, h, linear)
+}
+
+// ReleaseFXTexture shrinks a GPU texture slot to 1×1 to reclaim memfd and GL memory.
+func (d *Device) ReleaseFXTexture(slot uint32) {
+	if d == nil {
+		return
+	}
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil || (d.yielded && !d.videoSuspended) {
+		return
+	}
+	d.gpu.ReleaseFXTexture(slot)
+}
+
+// SetFXPass runs a compiled FXPass shader into target texture toSlot on the running helper.
+func (d *Device) SetFXPass(progSlot, toSlot uint32, params [][4]float32, reads uint32, rect image.Rectangle) error {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil || (d.yielded && !d.videoSuspended) {
+		return ErrNoGPU
+	}
+	return d.gpu.SetFXPass(progSlot, toSlot, params, reads, rect)
+}
+
 // SetFXItems uploads a batch of instanced quads for the next PresentFX call.
 func (d *Device) SetFXItems(progSlot, set uint32, items [][12]float32, params [][4]float32, reads uint32) error {
 	d.yieldMu.Lock()

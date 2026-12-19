@@ -47,6 +47,8 @@ type paint struct {
 	// indicator follows the circle's edge.
 	fc    *sheetFaces
 	round bool
+	// dashVisMode overrides visible() for fork GPU dashboard strip measure/draw without mutating h.
+	dashVisMode uint8
 
 	// rowCard is the card the rows are planned for, when a round panel's rows may take more than one
 	// line (row_wrap.go); empty on the Show, whose rows keep one line each.

@@ -452,6 +452,10 @@ type renderer struct {
 	ink  clockInk
 	// flipPics is the flip clock's card faces and hinges, each drawn once and kept (flipKept).
 	flipPics map[flipKey]*image.RGBA
+	// Fork-only GPU hooks: transparentGround renders Glow clock foreground over transparent pixels;
+	// flipSlots records turning cards for 60 fps GPU flip animation.
+	transparentGround bool
+	flipSlots         [5]flipCardSlot
 	// cornered is whether the day style in hand is drawn small in a corner at the foot (Clock
 	// position), for the frame in hand.
 	cornered bool
@@ -778,6 +782,7 @@ func (r *renderer) draw(s scene) {
 	defer func() { r.appsDrawn.Store(r.appsNext) }()
 	r.useFont()
 	r.marked, r.footAt, r.lcarsDrawn = false, 0, false
+	r.flipSlots = [5]flipCardSlot{}
 	r.press = s.press
 	// The button offered by the frame before is not this frame's, whatever this one does: every return
 	// below, the early ones of a video and of Rainbow's kept page alike, publishes the frame as it was
@@ -871,7 +876,9 @@ func (r *renderer) draw(s scene) {
 		r.redClockPage(s)
 		return
 	}
-	if !r.customKept {
+	if r.transparentGround {
+		clear(r.dst.Pix)
+	} else if !r.customKept {
 		fillCanvas(r.dst, walnut)
 	}
 
