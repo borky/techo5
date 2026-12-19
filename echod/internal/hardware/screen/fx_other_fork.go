@@ -1,0 +1,27 @@
+//go:build panel
+
+package screen
+
+import (
+	"errors"
+	"image"
+)
+
+// Stubs for TECHO5 Panel (Android) where techo5-gpu is not used.
+
+var errNoPanelGPU = errors.New("screen: the GPU is not drawing the panel")
+
+func (d *Device) GPUFXGen() uint64  { return 0 }
+func (d *Device) CanvasSeq() uint64 { return 0 }
+func (d *Device) LiftBusy() bool    { return false }
+
+func (d *Device) SetFXProgram(slot, kind uint32, src string) error { return errNoPanelGPU }
+func (d *Device) SetFXTexture(slot uint32, img *image.RGBA, linear bool, y0, y1 int) error {
+	return errNoPanelGPU
+}
+func (d *Device) SetFXItems(progSlot, set uint32, items [][12]float32, params [][4]float32, reads uint32) error {
+	return errNoPanelGPU
+}
+func (d *Device) PresentFX(skipCanvas bool, progSlot uint32, params [][4]float32, reads, everyMs, untilMs uint32, top int) bool {
+	return false
+}

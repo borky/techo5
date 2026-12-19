@@ -5,11 +5,13 @@ package display
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"strconv"
 	"strings"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/skinpack"
 )
 
 // The drawer: a swipe in from the right edge brings Cameras, Radio, Announce and Call over the clock,
@@ -104,9 +106,121 @@ func tabLabel(id int) string {
 	return drawerTabLabels()[id]
 }
 
+type drawerShellKey struct {
+	underGen       uint64
+	tabsMask       uint8
+	g, a, t, d, rl color.RGBA
+	dark           bool
+	w, h           int
+	font           fontKey
+	lang           string
+	skin           string
+	pack           *skinpack.Pack
+}
+
+type drawerBaseKey struct {
+	shell drawerShellKey
+	tab   int
+}
+
+// drawerChrome draws (or copies from cache) the dimmed backdrop, drawer panel chrome, close button
+// and segmented tab strip, and registers their static tap zones. It returns the panel rect, the
+// scrollable list rect, and the cached-base backing slice (or nil if uncached).
+func (r *renderer) drawerChrome(s scene, underDimmed bool) (panel, list image.Rectangle, basePix []byte) {
+	fc := r.faces()
+	panel = image.Rect(r.w-r.cardIn()-r.drawerW(), r.cardIn(), r.w-r.cardIn(), r.h-r.cardIn())
+	r.addZone(zone{r: image.Rect(0, 0, panel.Min.X-r.s(4), r.h), kind: zoneDone}) // the dimmed clock closes it
+
+	pad := r.s(22)
+	seg := image.Rect(panel.Min.X+pad, panel.Min.Y+r.s(18), panel.Min.X+pad+r.drawerSeg(), panel.Min.Y+r.s(64))
+	ids := shownTabIDs()
+	half := seg.Dx() / len(ids)
+	var tabsMask uint8
+	for i, id := range ids {
+		tabsMask |= 1 << uint(id)
+		r.addZone(zone{r: image.Rect(seg.Min.X+i*half, seg.Min.Y-r.s(8), seg.Min.X+(i+1)*half, seg.Max.Y+r.s(8)), kind: zoneTab, opt: id})
+	}
+	side := r.s(46)
+	c := image.Rect(panel.Max.X-pad-side, seg.Min.Y, panel.Max.X-pad, seg.Max.Y)
+	r.addZone(zone{r: c.Inset(-r.s(10)), kind: zoneDone})
+
+	sk := skin()
+	skey := drawerShellKey{
+		underGen: r.under.gen, tabsMask: tabsMask,
+		g: walnut, a: amber, t: cream, d: dim, rl: ember, dark: dark(),
+		w: r.w, h: r.h, font: r.faceKey(), lang: screenLang(), skin: sk, pack: skinPackOf(sk),
+	}
+	key := drawerBaseKey{shell: skey, tab: s.drawerTab}
+	canCache := underDimmed && r.under.gen != 0
+	if canCache && r.drawerBase != nil && r.drawerBase.Rect == r.dst.Rect && r.drawerBaseKey == key {
+		copy(r.dst.Pix, r.drawerBase.Pix)
+		basePix = r.drawerBase.Pix
+	} else {
+		pressOn := r.press.on
+		r.press.on = false
+		segRad := r.sf(23)
+		if canCache && r.drawerShell != nil && r.drawerShell.Rect == r.dst.Rect && r.drawerShellKey == skey {
+			copy(r.dst.Pix, r.drawerShell.Pix)
+		} else {
+			crad := r.cardRadius(panel, r.cardRad())
+			r.roundShadow(panel, crad, r.sf(26), r.s(8), shadowAlpha()*1.2)
+			r.cardTwo(panel, r.cardRad(), surface(3), surface(2))
+			r.roundHighlight(panel, crad)
+
+			// Close, a round button with an ×.
+			r.roundShadow(c, segRad, r.sf(6), r.s(2), shadowAlpha()*0.5)
+			r.roundFill(c, segRad, surface(7), surface(5))
+			r.roundHighlight(c, segRad)
+			cx, cy := float64(c.Min.X)+float64(c.Dx())/2, float64(c.Min.Y)+float64(c.Dy())/2
+			arm, pen := r.sf(7), r.sf(26)/10 // 2.6 at the size this was drawn for
+			r.aaLine(cx-arm, cy-arm, cx+arm, cy+arm, pen, cream)
+			r.aaLine(cx-arm, cy+arm, cx+arm, cy-arm, pen, cream)
+			r.rule(panel.Min.X+pad, panel.Max.X-pad, panel.Min.Y+r.headerH()-r.s(2), 1)
+			if canCache {
+				if r.drawerShell == nil || r.drawerShell.Rect != r.dst.Rect {
+					r.drawerShell = image.NewRGBA(r.dst.Rect)
+				}
+				copy(r.drawerShell.Pix, r.dst.Pix)
+				r.drawerShellKey = skey
+			}
+		}
+
+		// Cameras | Radio, a segmented switch with the open one raised.
+		r.roundFill(seg, segRad, surface(1), surface(1))
+		r.roundStroke(seg, segRad, r.sf(1), ember)
+		inset, tabRad := r.s(4), r.sf(19)
+		for i, id := range ids {
+			name := tabLabel(id)
+			b := image.Rect(seg.Min.X+i*half+inset, seg.Min.Y+inset, seg.Min.X+(i+1)*half-inset, seg.Max.Y-inset)
+			fg, face := lerp(dim, cream, 0.3), fc.nav
+			if id == s.drawerTab {
+				r.roundShadow(b, tabRad, r.sf(8), r.s(3), shadowAlpha()*0.8)
+				r.roundFill(b, tabRad, shift(amber, 14), shift(amber, -14))
+				r.roundHighlight(b, tabRad)
+				fg, face = onAccent(), fc.navBold
+			}
+			// No shrinking to fit here: the strip scales with the type, so a name that fits its pill on
+			// one panel fits it on the other. Shrinking instead of scaling was what made these look wrong.
+			r.text(face, name, b.Min.X+(b.Dx()-r.width(face, name))/2, b.Min.Y+b.Dy()/2+r.s(9), fg)
+		}
+		r.press.on = pressOn
+		if canCache {
+			if r.drawerBase == nil || r.drawerBase.Rect != r.dst.Rect {
+				r.drawerBase = image.NewRGBA(r.dst.Rect)
+			}
+			copy(r.drawerBase.Pix, r.dst.Pix)
+			r.drawerBaseKey = key
+			basePix = r.drawerBase.Pix
+		}
+	}
+	list = image.Rect(panel.Min.X, panel.Min.Y+r.headerH(), panel.Max.X, panel.Max.Y-r.s(8))
+	return panel, list, basePix
+}
+
 func (r *renderer) drawer(s scene) {
 	fc := r.faces()
 	r.pending = r.pending[:0]
+	underDimmed := r.underDimmed
 	if r.underDimmed {
 		r.underDimmed = false // put back dimmed already (under_drawer.go)
 	} else {
@@ -117,52 +231,7 @@ func (r *renderer) drawer(s scene) {
 	r.press = s.press
 	r.press.on = s.press.on && s.drawerPick == ""
 
-	panel := image.Rect(r.w-r.cardIn()-r.drawerW(), r.cardIn(), r.w-r.cardIn(), r.h-r.cardIn())
-	r.addZone(zone{r: image.Rect(0, 0, panel.Min.X-r.s(4), r.h), kind: zoneDone}) // the dimmed clock closes it
-	crad := r.cardRadius(panel, r.cardRad())
-	r.roundShadow(panel, crad, r.sf(26), r.s(8), shadowAlpha()*1.2)
-	r.cardTwo(panel, r.cardRad(), surface(3), surface(2))
-	r.roundHighlight(panel, crad)
-
-	// Cameras | Radio, a segmented switch with the open one raised.
-	pad := r.s(22)
-	seg := image.Rect(panel.Min.X+pad, panel.Min.Y+r.s(18), panel.Min.X+pad+r.drawerSeg(), panel.Min.Y+r.s(64))
-	segRad := r.sf(23)
-	r.roundFill(seg, segRad, surface(1), surface(1))
-	r.roundStroke(seg, segRad, r.sf(1), ember)
-	ids := shownTabIDs()
-	half := seg.Dx() / len(ids)
-	inset, tabRad := r.s(4), r.sf(19)
-	for i, id := range ids {
-		name := tabLabel(id)
-		b := image.Rect(seg.Min.X+i*half+inset, seg.Min.Y+inset, seg.Min.X+(i+1)*half-inset, seg.Max.Y-inset)
-		fg, face := lerp(dim, cream, 0.3), fc.nav
-		if id == s.drawerTab {
-			r.roundShadow(b, tabRad, r.sf(8), r.s(3), shadowAlpha()*0.8)
-			r.roundFill(b, tabRad, shift(amber, 14), shift(amber, -14))
-			r.roundHighlight(b, tabRad)
-			fg, face = onAccent(), fc.navBold
-		}
-		// No shrinking to fit here: the strip scales with the type, so a name that fits its pill on
-		// one panel fits it on the other. Shrinking instead of scaling was what made these look wrong.
-		r.text(face, name, b.Min.X+(b.Dx()-r.width(face, name))/2, b.Min.Y+b.Dy()/2+r.s(9), fg)
-		r.addZone(zone{r: image.Rect(seg.Min.X+i*half, seg.Min.Y-r.s(8), seg.Min.X+(i+1)*half, seg.Max.Y+r.s(8)), kind: zoneTab, opt: id})
-	}
-
-	// Close, a round button with an ×.
-	side := r.s(46)
-	c := image.Rect(panel.Max.X-pad-side, seg.Min.Y, panel.Max.X-pad, seg.Max.Y)
-	r.roundShadow(c, segRad, r.sf(6), r.s(2), shadowAlpha()*0.5)
-	r.roundFill(c, segRad, surface(7), surface(5))
-	r.roundHighlight(c, segRad)
-	cx, cy := float64(c.Min.X)+float64(c.Dx())/2, float64(c.Min.Y)+float64(c.Dy())/2
-	arm, pen := r.sf(7), r.sf(26)/10 // 2.6 at the size this was drawn for
-	r.aaLine(cx-arm, cy-arm, cx+arm, cy+arm, pen, cream)
-	r.aaLine(cx-arm, cy+arm, cx+arm, cy-arm, pen, cream)
-	r.addZone(zone{r: c.Inset(-r.s(10)), kind: zoneDone})
-	r.rule(panel.Min.X+pad, panel.Max.X-pad, panel.Min.Y+r.headerH()-r.s(2), 1)
-
-	list := image.Rect(panel.Min.X, panel.Min.Y+r.headerH(), panel.Max.X, panel.Max.Y-r.s(8))
+	panel, list, basePix := r.drawerChrome(s, underDimmed)
 	rows, note := drawerRows(s)
 	if len(rows) == 0 && note != "" {
 		y := list.Min.Y + r.s(50)
@@ -171,10 +240,16 @@ func (r *renderer) drawer(s scene) {
 			y += r.s(36)
 		}
 	}
-	// The frame as it is before the rows, to put back over what of them falls outside the list: kept in
-	// a buffer of the renderer's own, not a new copy of the screen each frame.
-	r.drawerUnder = append(r.drawerUnder[:0], r.dst.Pix...)
-	maxScroll := r.rowList(panel, list, rows, s.drawerScroll, surface(2), r.drawerUnder)
+	// The frame as it is before the rows, to put back over what of them falls outside the list:
+	// reuse drawerBase when cached rather than copying the whole screen every frame.
+	var under []byte
+	if basePix != nil {
+		under = basePix
+	} else {
+		r.drawerUnder = append(r.drawerUnder[:0], r.dst.Pix...)
+		under = r.drawerUnder
+	}
+	maxScroll := r.rowList(panel, list, rows, s.drawerScroll, surface(2), under)
 
 	pickMax := 0
 	if s.drawerPick != "" {

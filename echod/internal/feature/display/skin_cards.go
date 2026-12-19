@@ -112,9 +112,12 @@ func (r *paint) cardTwoDraw(b image.Rectangle, rad float64, top, bottom color.RG
 		step := r.s(2)
 		alpha := p.Card.Shadow * shadowAlpha() / 4
 		black := color.RGBA{0, 0, 0, 255}
+		// The card's solid fill (or opaque frost copy) immediately overwrites its interior, so skip
+		// blending the 4 shadow passes across the covered center.
+		covered := b.Inset(int(math.Ceil(rad)) + 2)
 		for i := 1; i <= 4; i++ {
 			grow := i * step
-			r.roundBlend(drop.Inset(-grow), rad+float64(grow), black, alpha)
+			r.roundBlendSkip(drop.Inset(-grow), rad+float64(grow), black, alpha, covered)
 		}
 	}
 	if frosted && r.frost(b, rad) {
@@ -214,26 +217,69 @@ func (r *paint) cardTextureOverlay(b image.Rectangle, rad float64, tex *image.NR
 	x0, y0, x1, y1 := rectF(b)
 	corner := min(int(math.Ceil(rad))+1, b.Dx()/2)
 	area := b.Intersect(r.dst.Rect)
+	if area.Empty() {
+		return
+	}
+	leftEnd := min(b.Min.X+corner, area.Max.X)
+	rightStart := max(b.Max.X-corner, area.Min.X)
 	for y := area.Min.Y; y < area.Max.Y; y++ {
 		ty := (y - b.Min.Y) % th
 		rowOff := ty * tex.Stride
+		dstRowOff := (y - r.dst.Rect.Min.Y) * r.dst.Stride
 		py := float64(y) + 0.5
 		inCornerRow := y < b.Min.Y+corner || y >= b.Max.Y-corner
-		for x := area.Min.X; x < area.Max.X; x++ {
-			cov := 1.0
-			if inCornerRow && (x < b.Min.X+corner || x >= b.Max.X-corner) {
-				cov = clamp01(0.5 - rrDist(float64(x)+0.5, py, x0, y0, x1, y1, rad))
+		midStart, midEnd := area.Min.X, area.Max.X
+		if inCornerRow {
+			for x := area.Min.X; x < leftEnd; x++ {
+				cov := clamp01(0.5 - rrDist(float64(x)+0.5, py, x0, y0, x1, y1, rad))
 				if cov <= 0 {
 					continue
 				}
+				off := rowOff + ((x-b.Min.X)%tw)*4
+				ta := tex.Pix[off+3]
+				if ta == 0 {
+					continue
+				}
+				r.blendAt(x, y, color.RGBA{tex.Pix[off], tex.Pix[off+1], tex.Pix[off+2], 255}, cov*float64(ta)/255)
 			}
-			off := rowOff + ((x-b.Min.X)%tw)*4
-			ta := tex.Pix[off+3]
-			if ta == 0 {
-				continue
+			for x := rightStart; x < area.Max.X; x++ {
+				cov := clamp01(0.5 - rrDist(float64(x)+0.5, py, x0, y0, x1, y1, rad))
+				if cov <= 0 {
+					continue
+				}
+				off := rowOff + ((x-b.Min.X)%tw)*4
+				ta := tex.Pix[off+3]
+				if ta == 0 {
+					continue
+				}
+				r.blendAt(x, y, color.RGBA{tex.Pix[off], tex.Pix[off+1], tex.Pix[off+2], 255}, cov*float64(ta)/255)
 			}
-			tc := color.RGBA{tex.Pix[off], tex.Pix[off+1], tex.Pix[off+2], 255}
-			r.blendAt(x, y, tc, cov*float64(ta)/255)
+			midStart, midEnd = max(leftEnd, area.Min.X), min(rightStart, area.Max.X)
+		}
+		tx := (midStart - b.Min.X) % tw
+		dstOff := dstRowOff + (midStart-r.dst.Rect.Min.X)*4
+		for x := midStart; x < midEnd; x++ {
+			off := rowOff + tx*4
+			ta := uint32(tex.Pix[off+3])
+			if ta == 255 {
+				p := r.dst.Pix[dstOff : dstOff+4 : dstOff+4]
+				p[0], p[1], p[2], p[3] = tex.Pix[off], tex.Pix[off+1], tex.Pix[off+2], 255
+			} else if ta > 0 {
+				inv := 255 - ta
+				p := r.dst.Pix[dstOff : dstOff+4 : dstOff+4]
+				v0 := uint32(p[0])*inv + uint32(tex.Pix[off])*ta + 128
+				v1 := uint32(p[1])*inv + uint32(tex.Pix[off+1])*ta + 128
+				v2 := uint32(p[2])*inv + uint32(tex.Pix[off+2])*ta + 128
+				p[0] = uint8((v0 + (v0 >> 8)) >> 8)
+				p[1] = uint8((v1 + (v1 >> 8)) >> 8)
+				p[2] = uint8((v2 + (v2 >> 8)) >> 8)
+				p[3] = 255
+			}
+			tx++
+			if tx == tw {
+				tx = 0
+			}
+			dstOff += 4
 		}
 	}
 }
@@ -241,7 +287,12 @@ func (r *paint) cardTextureOverlay(b image.Rectangle, rad float64, tex *image.NR
 // roundBlend lays a rounded rectangle over the canvas in c at opacity alpha with anti-aliased
 // corners. Each pixel in b is blended at most once.
 func (r *paint) roundBlend(b image.Rectangle, rad float64, c color.RGBA, alpha float64) {
-	if b.Empty() || alpha <= 0 {
+	r.roundBlendSkip(b, rad, c, alpha, image.Rectangle{})
+}
+
+// roundBlendSkip is roundBlend leaving covered untouched, for shadows drawn under an opaque fill.
+func (r *paint) roundBlendSkip(b image.Rectangle, rad float64, c color.RGBA, alpha float64, covered image.Rectangle) {
+	if b.Empty() || !(alpha > 0) {
 		return
 	}
 	x0, y0, x1, y1 := rectF(b)
@@ -251,6 +302,19 @@ func (r *paint) roundBlend(b image.Rectangle, rad float64, c color.RGBA, alpha f
 	yMax := min(b.Max.Y, r.dst.Rect.Max.Y)
 	xLeftEnd := b.Min.X + corner
 	xRightStart := b.Max.X - corner
+	hasCovered := !covered.Empty()
+	blendMid := func(y, lo, hi int) {
+		if hasCovered && y >= covered.Min.Y && y < covered.Max.Y {
+			if covered.Min.X > lo {
+				r.blendSpan(y, lo, min(hi, covered.Min.X), c, alpha)
+			}
+			if covered.Max.X < hi {
+				r.blendSpan(y, max(lo, covered.Max.X), hi, c, alpha)
+			}
+			return
+		}
+		r.blendSpan(y, lo, hi, c, alpha)
+	}
 	for y := yMin; y < yMax; y++ {
 		py := float64(y) + 0.5
 		inCornerRow := y < b.Min.Y+corner || y >= b.Max.Y-corner
@@ -260,9 +324,7 @@ func (r *paint) roundBlend(b image.Rectangle, rad float64, c color.RGBA, alpha f
 					r.blendAt(x, y, c, cov*alpha)
 				}
 			}
-			for x := max(xLeftEnd, r.dst.Rect.Min.X); x < min(xRightStart, r.dst.Rect.Max.X); x++ {
-				r.blendAt(x, y, c, alpha)
-			}
+			blendMid(y, xLeftEnd, xRightStart)
 			for x := max(xRightStart, r.dst.Rect.Min.X); x < min(b.Max.X, r.dst.Rect.Max.X); x++ {
 				if cov := clamp01(0.5 - rrDist(float64(x)+0.5, py, x0, y0, x1, y1, rad)); cov > 0 {
 					r.blendAt(x, y, c, cov*alpha)
@@ -270,9 +332,7 @@ func (r *paint) roundBlend(b image.Rectangle, rad float64, c color.RGBA, alpha f
 			}
 			continue
 		}
-		for x := max(b.Min.X, r.dst.Rect.Min.X); x < min(b.Max.X, r.dst.Rect.Max.X); x++ {
-			r.blendAt(x, y, c, alpha)
-		}
+		blendMid(y, b.Min.X, b.Max.X)
 	}
 }
 

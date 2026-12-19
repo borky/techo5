@@ -6,6 +6,7 @@ import (
 	"errors"
 	"image"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -405,4 +406,179 @@ func TestSetTintConcurrentWithVideoResume(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+// Steady Adaptive Backlight (no backlight ramp step on this frame) measures brightness on the CPU
+// and uses pipelined PresentAhead on helpers that answer early (kbase), while staying on
+// PresentMeasured on DRM helpers and whenever a backlight step is written after the frame.
+func TestGPULiftPresentAheadAndStepping(t *testing.T) {
+	resetLit := func(t *testing.T, asked int) string {
+		t.Helper()
+		bl := filepath.Join(t.TempDir(), "brightness")
+		lit.mu.Lock()
+		oldHeld, oldLowSince, oldLowTop := lit.held, lit.lowSince, lit.lowTop
+		oldPath, oldTop, oldAsked, oldWritten := lit.path, lit.top, lit.asked, lit.written
+		oldGain, oldPos, oldStepped, oldManual := lit.gain, lit.pos, lit.stepped, lit.manual
+		lit.held, lit.lowSince, lit.lowTop = 255, time.Time{}, 0
+		lit.gain, lit.pos, lit.stepped, lit.manual = 1, 1, time.Time{}, true
+		lit.mu.Unlock()
+		t.Cleanup(func() {
+			lit.mu.Lock()
+			lit.held, lit.lowSince, lit.lowTop = oldHeld, oldLowSince, oldLowTop
+			lit.path, lit.top, lit.asked, lit.written = oldPath, oldTop, oldAsked, oldWritten
+			lit.gain, lit.pos, lit.stepped, lit.manual = oldGain, oldPos, oldStepped, oldManual
+			lit.mu.Unlock()
+		})
+		if err := lit.setBacklight(bl, 1023, asked); err != nil {
+			t.Fatal(err)
+		}
+		return bl
+	}
+
+	t.Run("steady kbase uses PresentAhead", func(t *testing.T) {
+		old := gpuPresentsAhead
+		gpuPresentsAhead = func() bool { return true }
+		t.Cleanup(func() { gpuPresentsAhead = old })
+
+		d, _ := gpuDevice(t, gputest.Config{Panel: "4x8"})
+		resetLit(t, 200)
+		t.Cleanup(func() { d.SetLift(false) })
+		d.SetLift(true)
+
+		canvas := d.Canvas()
+		for i := 0; i < len(canvas.Pix); i += 4 {
+			canvas.Pix[i], canvas.Pix[i+1], canvas.Pix[i+2], canvas.Pix[i+3] = 40, 120, 80, 255
+		}
+		if err := d.Present(); err != nil {
+			t.Fatal(err)
+		}
+		if !d.gpuPath.ahead {
+			t.Fatal("steady Adaptive Backlight on kbase did not use PresentAhead")
+		}
+		lit.mu.Lock()
+		lowTop := lit.lowTop
+		lit.mu.Unlock()
+		if lowTop != 120 {
+			t.Fatalf("measured brightest RGB = %d, want 120", lowTop)
+		}
+	})
+
+	t.Run("DRM stays on PresentMeasured", func(t *testing.T) {
+		old := gpuPresentsAhead
+		gpuPresentsAhead = func() bool { return false }
+		t.Cleanup(func() { gpuPresentsAhead = old })
+
+		d, _ := gpuDevice(t, gputest.Config{Panel: "4x8"})
+		resetLit(t, 200)
+		t.Cleanup(func() { d.SetLift(false) })
+		d.SetLift(true)
+
+		if err := d.Present(); err != nil {
+			t.Fatal(err)
+		}
+		if d.gpuPath.ahead {
+			t.Fatal("DRM helper with Adaptive Backlight should stay on PresentMeasured")
+		}
+	})
+
+	t.Run("stepping frame stays synchronous and writes backlight", func(t *testing.T) {
+		old := gpuPresentsAhead
+		gpuPresentsAhead = func() bool { return true }
+		t.Cleanup(func() { gpuPresentsAhead = old })
+
+		d, _ := gpuDevice(t, gputest.Config{Panel: "4x8"})
+		bl := resetLit(t, 200)
+		t.Cleanup(func() { d.SetLift(false) })
+		d.SetLift(true)
+
+		// Put held at 128 and pos just above the 199/200 raw boundary so this Present takes a step.
+		lit.mu.Lock()
+		lit.held = 128
+		lit.pos = 199.0001 / 200.0
+		lit.stepped = time.Now().Add(-50 * time.Millisecond)
+		lit.mu.Unlock()
+
+		if err := d.Present(); err != nil {
+			t.Fatal(err)
+		}
+		if d.gpuPath.ahead {
+			t.Fatal("stepping frame left gpuPath.ahead true; backlight write must follow a synchronous present")
+		}
+		if got := readRaw(t, bl); got >= 200 {
+			t.Fatalf("backlight raw = %d, want stepped below 200", got)
+		}
+	})
+
+	t.Run("steady lifted late failure reaches Settle", func(t *testing.T) {
+		old := gpuPresentsAhead
+		gpuPresentsAhead = func() bool { return true }
+		t.Cleanup(func() { gpuPresentsAhead = old })
+
+		d, _ := gpuDevice(t, gputest.Config{Panel: "4x8", Late: syscall.EIO})
+		resetLit(t, 200)
+		t.Cleanup(func() { d.SetLift(false) })
+		d.SetLift(true)
+
+		// Steady lifted state (gain > 1, already settled at target so no step runs).
+		lit.mu.Lock()
+		lit.held = 200
+		f := liftTarget(200, 200)
+		raw := int(f*200 + 0.5)
+		lit.pos = f
+		lit.written = raw
+		lit.gain = liftGain(200, raw)
+		lit.mu.Unlock()
+
+		if err := d.Present(); err != nil {
+			t.Fatal(err)
+		}
+		if !d.gpuPath.ahead {
+			t.Fatal("steady lifted frame did not use PresentAhead")
+		}
+		if err := d.Settle(); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("Settle after failed steady lifted frame = %v, want EIO", err)
+		}
+		if d.gpu != nil {
+			t.Fatal("still on GPU after Settle reported failure")
+		}
+	})
+}
+
+func TestBrightestRGB(t *testing.T) {
+	if got := brightestRGB(nil); got != 255 {
+		t.Fatalf("nil = %d, want 255", got)
+	}
+	full := image.NewRGBA(image.Rect(0, 0, 8, 4))
+	for i := 0; i < len(full.Pix); i += 4 {
+		full.Pix[i], full.Pix[i+1], full.Pix[i+2], full.Pix[i+3] = 10, 20, 30, 255
+	}
+	// Put a brighter pixel outside the sub-image and a moderate one inside it.
+	full.Pix[full.PixOffset(0, 0)] = 240
+	full.Pix[full.PixOffset(3, 2)+2] = 185
+	sub := full.SubImage(image.Rect(2, 1, 6, 3)).(*image.RGBA)
+	if got := brightestRGB(sub); got != 185 {
+		t.Fatalf("sub-image brightestRGB = %d, want 185", got)
+	}
+	if got := brightestRGB(full); got != 240 {
+		t.Fatalf("full brightestRGB = %d, want 240", got)
+	}
+}
+
+func TestCanvasSeqTracksUploads(t *testing.T) {
+	d, _ := gpuDevice(t, gputest.Config{Panel: "4x8"})
+	s0 := d.CanvasSeq()
+	if err := d.Present(); err != nil {
+		t.Fatal(err)
+	}
+	s1 := d.CanvasSeq()
+	if s1 <= s0 {
+		t.Fatalf("Present did not bump CanvasSeq: %d -> %d", s0, s1)
+	}
+	if err := d.PresentFrame(make([]byte, 4*8*4), image.Rectangle{}); err != nil {
+		t.Fatal(err)
+	}
+	s2 := d.CanvasSeq()
+	if s2 <= s1 {
+		t.Fatalf("PresentFrame did not bump CanvasSeq: %d -> %d", s1, s2)
+	}
 }

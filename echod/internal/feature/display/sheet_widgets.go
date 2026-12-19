@@ -117,9 +117,72 @@ type paint struct {
 	// press is the finger the frame in hand shows a press under (press_draw.go). Only the Show sets it.
 	press pressView
 
+	// rowCache caches Show row height and wrapped text lines across rowList / settingRow / scroll
+	// frames for the active font, scale and card width.
+	rowCache rowMeasureCache
+
 	// oneTint is drawing the night clock, whose text is all in the one color it is drawn in: an emoji
 	// too, in shades of it rather than its own colors (lib/fonts, DrawStringTinted).
 	oneTint bool
+}
+
+type rowMeasureKey struct {
+	kind                  controlKind
+	label, sub, value, bt string
+	bold, locked, hasMark bool
+}
+
+type rowMeasure struct {
+	h            int
+	labels, subs []string
+}
+
+type rowMeasureCache struct {
+	font  fontKey
+	fc    *sheetFaces
+	sNum  int
+	sDen  int
+	cardW int
+	items map[rowMeasureKey]rowMeasure
+}
+
+const rowMeasureMax = 512
+
+// rowMetrics returns a Show row's height and wrapped label/sub lines, cached per (font, scale,
+// card width, row text/controls) so scrolling and multi-pass rowList measurement do not repeat
+// font kerning on every frame.
+func (p *paint) rowMetrics(card image.Rectangle, row settingRow) (h int, labels, subs []string) {
+	if row.kind == ctlHeading {
+		return p.s(headHBase), nil, nil
+	}
+	if p.planned() {
+		return p.planRow(p.rowCard, row).h, nil, nil
+	}
+	fk := p.faceKey()
+	cw := card.Dx()
+	c := &p.rowCache
+	if c.items == nil || c.font != fk || c.fc != p.fc || c.sNum != p.sNum || c.sDen != p.sDen || c.cardW != cw {
+		c.font, c.fc, c.sNum, c.sDen, c.cardW = fk, p.fc, p.sNum, p.sDen, cw
+		c.items = make(map[rowMeasureKey]rowMeasure, 64)
+	}
+	key := rowMeasureKey{
+		kind: row.kind, label: row.label, sub: row.sub, value: row.value, bt: row.button,
+		bold: row.bold, locked: row.locked, hasMark: row.mark != nil,
+	}
+	if m, ok := c.items[key]; ok {
+		return m.h, m.labels, m.subs
+	}
+	h = p.rowH()
+	if p.stacked(card, row) {
+		h += p.s(stackStep)
+	}
+	labels, subs = p.wordLines(card, row)
+	h += p.extraLines(row, labels, subs)
+	if len(c.items) >= rowMeasureMax {
+		c.items = make(map[rowMeasureKey]rowMeasure, 64)
+	}
+	c.items[key] = rowMeasure{h: h, labels: labels, subs: subs}
+	return h, labels, subs
 }
 
 // s scales a fixed size to this screen. Every size written as a literal in this package is in the
@@ -161,18 +224,8 @@ const rowMarkW = 58
 // and a Show row whose words take more lines, or whose button stands over its chip, is taller. It is
 // measured on the card the row is drawn on, the settings card's or the drawer's narrower panel.
 func (p *paint) rowHeight(card image.Rectangle, row settingRow) int {
-	if row.kind == ctlHeading {
-		return p.s(headHBase)
-	}
-	if p.planned() {
-		return p.planRow(p.rowCard, row).h
-	}
-	h := p.rowH()
-	if p.stacked(card, row) {
-		h += p.s(stackStep)
-	}
-	labels, subs := p.wordLines(card, row)
-	return h + p.extraLines(row, labels, subs)
+	h, _, _ := p.rowMetrics(card, row)
+	return h
 }
 
 // extraLines is how much taller a Show row is for the lines its words take past one each.
@@ -567,7 +620,7 @@ func (r *paint) rowList(card, list image.Rectangle, rows []settingRow, scroll in
 		top += h
 	}
 	if maxScroll > 0 {
-		r.restore(under, image.Rect(card.Min.X, 0, card.Max.X, list.Min.Y-1))
+		r.restore(under, image.Rect(card.Min.X, 0, card.Max.X, list.Min.Y))
 		r.restore(under, image.Rect(card.Min.X, list.Max.Y, card.Max.X, r.h))
 		// A row half off the end of the list keeps only the part inside it; one clipped away
 		// entirely is dropped, since a zone with no area is a tap target nobody can hit.
@@ -578,7 +631,7 @@ func (r *paint) rowList(card, list image.Rectangle, rows []settingRow, scroll in
 			}
 		}
 		r.pending = kept
-		r.scrollHints(list, scroll, maxScroll, bg)
+		r.scrollHintsOver(list, scroll, maxScroll, bg, under)
 	}
 	return maxScroll
 }
@@ -598,15 +651,27 @@ func (r *paint) restore(under []uint8, b image.Rectangle) {
 // scrollHints fades a scrolled list into its edges where there is more, and draws a thin bar where
 // the view sits in the whole.
 func (r *paint) scrollHints(list image.Rectangle, scroll, maxScroll int, bg color.RGBA) {
+	r.scrollHintsOver(list, scroll, maxScroll, bg, nil)
+}
+
+func (r *paint) scrollHintsOver(list image.Rectangle, scroll, maxScroll int, bg color.RGBA, under []uint8) {
 	fade := r.s(26)
+	x0, x1 := list.Min.X+r.s(8), list.Max.X-r.s(8)
+	useUnder := len(under) == len(r.dst.Pix)
 	for i := range fade {
-		a := 1 - float64(i)/float64(fade)
-		for x := list.Min.X + r.s(8); x < list.Max.X-r.s(8); x++ {
-			if scroll > 0 {
-				r.blendAt(x, list.Min.Y+i, bg, a*0.9)
+		a := (1 - float64(i)/float64(fade)) * 0.9
+		if scroll > 0 {
+			if useUnder {
+				r.blendSpanFrom(list.Min.Y+i, x0, x1, under, a)
+			} else {
+				r.blendSpan(list.Min.Y+i, x0, x1, bg, a)
 			}
-			if scroll < maxScroll {
-				r.blendAt(x, list.Max.Y-1-i, bg, a*0.9)
+		}
+		if scroll < maxScroll {
+			if useUnder {
+				r.blendSpanFrom(list.Max.Y-1-i, x0, x1, under, a)
+			} else {
+				r.blendSpan(list.Max.Y-1-i, x0, x1, bg, a)
 			}
 		}
 	}
@@ -758,7 +823,23 @@ func (r *paint) fit(face font.Face, text string, room int) string {
 func (r *paint) dimAll(by float64) {
 	k := uint32((1 - by) * 256)
 	p := r.dst.Pix
-	for i := 0; i+3 < len(p); i += 4 {
+	n := len(p) &^ 15
+	for i := 0; i < n; i += 16 {
+		q := p[i : i+16 : i+16]
+		q[0] = uint8(uint32(q[0]) * k >> 8)
+		q[1] = uint8(uint32(q[1]) * k >> 8)
+		q[2] = uint8(uint32(q[2]) * k >> 8)
+		q[4] = uint8(uint32(q[4]) * k >> 8)
+		q[5] = uint8(uint32(q[5]) * k >> 8)
+		q[6] = uint8(uint32(q[6]) * k >> 8)
+		q[8] = uint8(uint32(q[8]) * k >> 8)
+		q[9] = uint8(uint32(q[9]) * k >> 8)
+		q[10] = uint8(uint32(q[10]) * k >> 8)
+		q[12] = uint8(uint32(q[12]) * k >> 8)
+		q[13] = uint8(uint32(q[13]) * k >> 8)
+		q[14] = uint8(uint32(q[14]) * k >> 8)
+	}
+	for i := n; i+3 < len(p); i += 4 {
 		p[i] = uint8(uint32(p[i]) * k >> 8)
 		p[i+1] = uint8(uint32(p[i+1]) * k >> 8)
 		p[i+2] = uint8(uint32(p[i+2]) * k >> 8)
@@ -775,11 +856,10 @@ func (r *paint) settingRow(card image.Rectangle, top int, row settingRow) {
 	if row.bold {
 		face = fc.labelBold
 	}
-	rh := r.rowHeight(card, row)
+	rh, labels, subs := r.rowMetrics(card, row)
 	right, cy := card.Max.X-r.s(26), top+rh/2
 	var labelEnd int
 	var plan rowPlan
-	var labels, subs []string
 	planned := r.planned()
 	fullLabel := row.label
 	if planned {
@@ -793,7 +873,6 @@ func (r *paint) settingRow(card image.Rectangle, top int, row settingRow) {
 			cy = top + plan.controlY
 		}
 	} else {
-		labels, subs = r.wordLines(card, row)
 		row.label, row.sub, labelEnd = r.rowWords(card, row, face)
 	}
 	var base int
@@ -1295,16 +1374,24 @@ func lerp(a, b color.RGBA, t float64) color.RGBA {
 
 // blendAt lays c over the pixel at (x, y) with coverage a.
 func (r *paint) blendAt(x, y int, c color.RGBA, a float64) {
-	if a <= 0 || !(image.Point{x, y}).In(r.dst.Rect) {
+	rect := r.dst.Rect
+	if !(a > 0) || x < rect.Min.X || x >= rect.Max.X || y < rect.Min.Y || y >= rect.Max.Y {
 		return
 	}
-	a = math.Min(a, 1)
-	i := r.dst.PixOffset(x, y)
+	i := (y-rect.Min.Y)*r.dst.Stride + (x-rect.Min.X)*4
 	p := r.dst.Pix[i : i+4 : i+4]
-	p[0] = uint8(float64(p[0])*(1-a) + float64(c.R)*a + 0.5)
-	p[1] = uint8(float64(p[1])*(1-a) + float64(c.G)*a + 0.5)
-	p[2] = uint8(float64(p[2])*(1-a) + float64(c.B)*a + 0.5)
-	p[3] = 255
+	if a >= 1 {
+		p[0], p[1], p[2], p[3] = c.R, c.G, c.B, 255
+		return
+	}
+	k := uint32(a*65536 + 0.5)
+	inv := 65536 - k
+	p[0] = uint8((uint32(p[0])*inv + uint32(c.R)*k + 32768) >> 16)
+	p[1] = uint8((uint32(p[1])*inv + uint32(c.G)*k + 32768) >> 16)
+	p[2] = uint8((uint32(p[2])*inv + uint32(c.B)*k + 32768) >> 16)
+	if p[3] != 255 {
+		p[3] = uint8((uint32(p[3])*inv + 255*k + 32768) >> 16)
+	}
 }
 
 // rrDist is the signed distance from (px, py) to the rounded rectangle x0..x1, y0..y1 of radius
@@ -1441,30 +1528,59 @@ func (r *paint) roundShadowIn(b image.Rectangle, rad, blur float64, dy int, alph
 	black := color.RGBA{0, 0, 0, 255}
 	covered := b.Inset(int(rad) + 2)
 	area := image.Rect(b.Min.X-pad, b.Min.Y+dy-pad, b.Max.X+pad, b.Max.Y+dy+pad).Intersect(clip)
-	for y := area.Min.Y; y < area.Max.Y; y++ {
-		// Along the straight stretch of the row the distance is the row's alone (shadowFlat): it is
-		// worked out once, by rrDist at the stretch's first pixel, rather than at every pixel of it.
-		flatFrom, flatTo := shadowFlat(float64(y)+0.5, x0, y0, x1, y1, rad)
-		flatD := 0.0
-		if flatFrom <= flatTo {
-			flatD = rrDist(float64(flatFrom)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)
+	hasCov := !covered.Empty()
+	blendSeg := func(y, sx0, sx1, flatFrom, flatTo int, flatA float64) {
+		if sx0 >= sx1 {
+			return
 		}
-		for x := area.Min.X; x < area.Max.X; x++ {
-			if y >= covered.Min.Y && y < covered.Max.Y && x == covered.Min.X {
-				x = covered.Max.X // jump the covered middle of the row
+		if mask == nil && flatFrom <= flatTo {
+			f0 := max(sx0, flatFrom)
+			f1 := min(sx1, flatTo+1)
+			if f0 < f1 {
+				for x := sx0; x < f0; x++ {
+					d := rrDist(float64(x)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)
+					f := 1 - clamp01((d+blur*0.3)/(blur*1.3))
+					r.blendAt(x, y, black, alpha*f*f)
+				}
+				r.blendSpan(y, f0, f1, black, flatA)
+				for x := f1; x < sx1; x++ {
+					d := rrDist(float64(x)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)
+					f := 1 - clamp01((d+blur*0.3)/(blur*1.3))
+					r.blendAt(x, y, black, alpha*f*f)
+				}
+				return
 			}
-			var d float64
+		}
+		for x := sx0; x < sx1; x++ {
+			var a float64
 			if x >= flatFrom && x <= flatTo {
-				d = flatD
+				a = flatA
 			} else {
-				d = rrDist(float64(x)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)
+				d := rrDist(float64(x)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)
+				f := 1 - clamp01((d+blur*0.3)/(blur*1.3))
+				a = alpha * f * f
 			}
-			f := 1 - clamp01((d+blur*0.3)/(blur*1.3))
-			a := alpha * f * f
 			if mask != nil {
 				a *= mask(x, y)
 			}
 			r.blendAt(x, y, black, a)
+		}
+	}
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		// Along the straight stretch of the row the distance is the row's alone (shadowFlat): it is
+		// worked out once, by rrDist at the stretch's first pixel, rather than at every pixel of it.
+		flatFrom, flatTo := shadowFlat(float64(y)+0.5, x0, y0, x1, y1, rad)
+		flatA := 0.0
+		if flatFrom <= flatTo {
+			flatD := rrDist(float64(flatFrom)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)
+			f := 1 - clamp01((flatD+blur*0.3)/(blur*1.3))
+			flatA = alpha * f * f
+		}
+		if hasCov && y >= covered.Min.Y && y < covered.Max.Y {
+			blendSeg(y, area.Min.X, min(area.Max.X, covered.Min.X), flatFrom, flatTo, flatA)
+			blendSeg(y, max(area.Min.X, covered.Max.X), area.Max.X, flatFrom, flatTo, flatA)
+		} else {
+			blendSeg(y, area.Min.X, area.Max.X, flatFrom, flatTo, flatA)
 		}
 	}
 }

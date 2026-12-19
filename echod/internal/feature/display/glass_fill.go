@@ -29,21 +29,54 @@ func (r *paint) glassFill(b image.Rectangle, rad float64, c color.RGBA, aTop, aB
 
 // blendSpan blends c over a row from x0 to x1 at opacity a, in fixed point.
 func (r *paint) blendSpan(y, x0, x1 int, c color.RGBA, a float64) {
-	if a <= 0 || y < r.dst.Rect.Min.Y || y >= r.dst.Rect.Max.Y {
+	if !(a > 0) || y < r.dst.Rect.Min.Y || y >= r.dst.Rect.Max.Y {
 		return
 	}
 	x0, x1 = max(x0, r.dst.Rect.Min.X), min(x1, r.dst.Rect.Max.X)
 	if x0 >= x1 {
 		return
 	}
-	k := uint32(math.Min(a, 1)*256 + 0.5)
-	inv := 256 - k
-	cr, cg, cb := uint32(c.R)*k, uint32(c.G)*k, uint32(c.B)*k
+	if a >= 1 {
+		r.span(y, x0, x1, c)
+		return
+	}
+	k := uint32(a*65536 + 0.5)
+	inv := 65536 - k
+	cr, cg, cb, ca := uint32(c.R)*k+32768, uint32(c.G)*k+32768, uint32(c.B)*k+32768, 255*k+32768
 	row := r.dst.Pix[r.dst.PixOffset(x0, y):r.dst.PixOffset(x1, y)]
 	for i := 0; i < len(row); i += 4 {
-		row[i] = uint8((uint32(row[i])*inv + cr) >> 8)
-		row[i+1] = uint8((uint32(row[i+1])*inv + cg) >> 8)
-		row[i+2] = uint8((uint32(row[i+2])*inv + cb) >> 8)
+		row[i] = uint8((uint32(row[i])*inv + cr) >> 16)
+		row[i+1] = uint8((uint32(row[i+1])*inv + cg) >> 16)
+		row[i+2] = uint8((uint32(row[i+2])*inv + cb) >> 16)
+		if row[i+3] != 255 {
+			row[i+3] = uint8((uint32(row[i+3])*inv + ca) >> 16)
+		}
+	}
+}
+
+// blendSpanFrom blends pixels from under (a full-screen buffer matching r.dst) over row y from x0
+// to x1 at opacity a, so scroll edge fades preserve card gradients and skin-pack textures.
+func (r *paint) blendSpanFrom(y, x0, x1 int, under []uint8, a float64) {
+	if !(a > 0) || y < r.dst.Rect.Min.Y || y >= r.dst.Rect.Max.Y || len(under) != len(r.dst.Pix) {
+		return
+	}
+	x0, x1 = max(x0, r.dst.Rect.Min.X), min(x1, r.dst.Rect.Max.X)
+	if x0 >= x1 {
+		return
+	}
+	start, end := r.dst.PixOffset(x0, y), r.dst.PixOffset(x1, y)
+	if a >= 1 {
+		copy(r.dst.Pix[start:end], under[start:end])
+		return
+	}
+	k := uint32(a*65536 + 0.5)
+	inv := 65536 - k
+	dst := r.dst.Pix[start:end]
+	src := under[start:end]
+	for i := 0; i < len(dst); i += 4 {
+		dst[i] = uint8((uint32(dst[i])*inv + uint32(src[i])*k + 32768) >> 16)
+		dst[i+1] = uint8((uint32(dst[i+1])*inv + uint32(src[i+1])*k + 32768) >> 16)
+		dst[i+2] = uint8((uint32(dst[i+2])*inv + uint32(src[i+2])*k + 32768) >> 16)
 	}
 }
 

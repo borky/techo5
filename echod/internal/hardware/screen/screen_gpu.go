@@ -36,11 +36,12 @@ var (
 // gpuState is the GPU path's: the display (kept while the cores draw, for the retry), whether it is
 // drawing, and when to try it again.
 type gpuState struct {
-	disp    *gpu.Display
-	since   time.Time     // when it last took the panel
-	retryAt time.Time     // when to try it again, while the cores draw; zero: never
-	wait    time.Duration // the wait after the last failure
-	ahead   bool          // the last frame was presented ahead, and may not be on the panel yet
+	disp      *gpu.Display
+	since     time.Time     // when it last took the panel
+	retryAt   time.Time     // when to try it again, while the cores draw; zero: never
+	wait      time.Duration // the wait after the last failure
+	ahead     bool          // the last frame was presented ahead, and may not be on the panel yet
+	canvasSeq uint64        // bumped whenever the helper's canvas texture is overwritten
 }
 
 // useGPU moves the canvas into the helper's shared memory, and has the helper drive the panel when it
@@ -179,6 +180,61 @@ func samePix(a, b *image.RGBA) bool {
 	return a != nil && b != nil && len(a.Pix) > 0 && len(b.Pix) > 0 && &a.Pix[0] == &b.Pix[0]
 }
 
+// gpuPresentsAhead reports whether the active GPU helper answers PresentAhead early (the kbase
+// framebuffer path). Variable for tests.
+var gpuPresentsAhead = gpu.PresentsAhead
+
+// brightestRGB returns the highest red, green or blue byte in src (0..255), exiting early at 255.
+func brightestRGB(src *image.RGBA) int {
+	if src == nil {
+		return 255
+	}
+	w, h := src.Rect.Dx(), src.Rect.Dy()
+	if w <= 0 || h <= 0 {
+		return 0
+	}
+	var top byte
+	if src.Stride == w*4 {
+		pix := src.Pix[:h*src.Stride]
+		for i := 0; i+2 < len(pix); i += 4 {
+			r, g, b := pix[i], pix[i+1], pix[i+2]
+			if r > top {
+				top = r
+			}
+			if g > top {
+				top = g
+			}
+			if b > top {
+				top = b
+			}
+			if top == 255 {
+				return 255
+			}
+		}
+		return int(top)
+	}
+	rowBytes := w * 4
+	for y := range h {
+		row := src.Pix[y*src.Stride : y*src.Stride+rowBytes]
+		for i := 0; i+2 < len(row); i += 4 {
+			r, g, b := row[i], row[i+1], row[i+2]
+			if r > top {
+				top = r
+			}
+			if g > top {
+				top = g
+			}
+			if b > top {
+				top = b
+			}
+			if top == 255 {
+				return 255
+			}
+		}
+	}
+	return int(top)
+}
+
 // presentGPU is Present on the GPU; false when there is no GPU path, or it just failed and the
 // framebuffer takes over from this frame.
 func (d *Device) presentGPU() bool {
@@ -195,23 +251,29 @@ func (d *Device) presentGPU() bool {
 		// Any call on the display waits for a frame given ahead before it, and fails if that frame
 		// did: once this one is presented, only a frame given ahead now is left for settleGPU.
 		d.gpuPath.ahead = false
-		if measure {
+		if measure && (lit.stepping || !gpuPresentsAhead()) {
+			// Either a backlight step follows this frame (must stay synchronous), or the helper
+			// does not answer PresentAhead early (DRM boards, where the helper's NEON brightest()
+			// is faster than scanning in Go).
 			return d.gpu.PresentMeasured(src)
 		}
-		if lit.gain != 1 {
-			// The lift is on its way out: each step's backlight is written once its frame is on the
-			// panel (lit.present, whose lock this runs under).
+		if lit.stepping {
 			return -1, d.gpu.Present(src)
 		}
-		// Nothing waits for this frame: the next is drawn while it goes to the panel, as on the
-		// cores, where the turn onto the page happens meanwhile.
+		// Steady gain on a helper that answers PresentAhead early: measure in Go when Adaptive
+		// Backlight wants it so the next frame draws while the GPU renders and flips this one.
+		top := -1
+		if measure {
+			top = brightestRGB(src)
+		}
 		d.gpuPath.ahead = true
-		return -1, d.gpu.PresentAhead(src)
+		return top, d.gpu.PresentAhead(src)
 	})
 	if err != nil {
 		d.leaveGPU(err)
 		return false
 	}
+	d.gpuPath.canvasSeq++
 	return true
 }
 
@@ -247,6 +309,7 @@ func (d *Device) presentFrameGPU(frame []byte, over image.Rectangle) bool {
 		d.leaveGPU(err)
 		return false
 	}
+	d.gpuPath.canvasSeq++
 	return true
 }
 
@@ -263,8 +326,10 @@ func (d *Device) presentMM21GPU(frame []byte, f gpu.MM21, over image.Rectangle) 
 	})
 	if err != nil {
 		d.leaveGPU(err)
+		return err
 	}
-	return err
+	d.gpuPath.canvasSeq++
+	return nil
 }
 
 // UsingGPU is whether the GPU is drawing the panel now: a decoder's frames (PresentMM21) can only be

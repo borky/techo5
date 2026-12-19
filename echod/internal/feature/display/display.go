@@ -335,6 +335,8 @@ type Display struct {
 	drawerTab    int
 	drawerScroll int
 	drawerPick   string
+	// gpuUI holds fork-only OP_FX_* GPU compositor state (gpu_ui_fork.go).
+	gpuUI gpuUIState
 	// appsPop is a panel's apps list open over the clock, from a tap on it (tablet_apps_panel.go).
 	appsPop bool
 	// appsPopAt is when the apps list was last opened or touched; it closes appsPopFor after.
@@ -4030,6 +4032,11 @@ func (d *Display) frame() (next time.Duration) {
 			d.calmNext = time.Until(now.Truncate(idleFrame).Add(idleFrame))
 			return d.calmNext
 		}
+		if next, ok := d.tryGPUWeatherFX(s, now, true); ok {
+			d.answerShots()
+			d.calmNext = next
+			return d.calmNext
+		}
 		if d.r.skyAgain(s) {
 			if err := d.dev.Present(); err != nil {
 				slog.Warn("presenting the frame failed", "err", err)
@@ -4039,10 +4046,21 @@ func (d *Display) frame() (next time.Duration) {
 			return d.calmNext
 		}
 	}
+	if next, ok := d.tryGPUUI(s, now); ok {
+		return next
+	}
 	d.clockDrawn, d.clockDrawnAt = ckey, now
 	d.r.draw(s)
 	if !d.r.plainDrawn {
 		d.clockDrawn = "" // something drew instead of the clock: its frames are not the clock's to keep
+	}
+	if d.r.skyKept {
+		d.gpuUI.weatherBaseOK = false
+		if next, ok := d.tryGPUWeatherFX(s, now, false); ok {
+			d.answerShots()
+			d.calmNext = next
+			return d.calmNext
+		}
 	}
 	if every, ok := d.r.packOverEvery(s); ok {
 		// An add-on's pictures over the page, as fast as their frames play (render_pack_over.go). Set

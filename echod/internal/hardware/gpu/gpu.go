@@ -45,11 +45,18 @@ var (
 // 2026-12-06). Waiting past the hard stop lets the helper's job be stopped and answered first.
 const kbaseWait = 8 * time.Second
 
+var kbaseGPU bool
+
 func init() {
 	if _, err := os.Stat("/dev/mali0"); err == nil {
+		kbaseGPU = true
 		replyWait, liftWait = kbaseWait, kbaseWait
 	}
 }
+
+// PresentsAhead reports whether the helper answers OP_PRESENT early (the framebuffer/kbase path,
+// where PresentAhead overlaps the next frame's draw with the GPU draw and framebuffer copy).
+func PresentsAhead() bool { return kbaseGPU }
 
 // helperPath is where the root filesystem puts the helper; the 2nd gen Show 8's carries it and Mesa.
 var helperPath = "/usr/local/bin/techo5-gpu"
@@ -456,6 +463,9 @@ type Display struct {
 
 	// gain is the lift last asked for (SetLift), given again to a restarted helper.
 	gain float64
+
+	// fx holds fork-only OP_FX_* shared buffers and helper generation (fx_fork.go).
+	fx fxState
 }
 
 // NewDisplay makes a canvas of w x h in memory the helper can share, to be turned a quarter turn onto
@@ -505,6 +515,7 @@ func (d *Display) Release(reason error) {
 			b.sent = nil
 		}
 	}
+	d.fx.resetSent()
 }
 
 // Close releases the panel and frees the display's buffers, the canvas too: nothing may draw on it after.
@@ -516,6 +527,7 @@ func (d *Display) Close() {
 		}
 	}
 	d.canvas, d.staging, d.frame, d.mm, d.colorBuf = nil, nil, nil, nil, nil
+	d.fx.close()
 }
 
 // Staging is a picture of the canvas's size in memory the helper can share, for a copy of the canvas

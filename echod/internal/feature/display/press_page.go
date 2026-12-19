@@ -86,5 +86,34 @@ func (d *Display) pressScene(s *scene, now time.Time) {
 // card over the page is not the control under it. A card waiting under the call or ringing page is not
 // drawn there, and the finger is on that page's buttons, which show the press.
 func (d *Display) pressRefused(at image.Point, shown pageID) bool {
-	return !shown.call && !shown.ring && d.cardAt(at)
+	if !shown.call && !shown.ring && d.cardAt(at) {
+		return true
+	}
+	// Edge swipe bands on the plain idle clock (top = settings, right = drawer, left = dashboard)
+	// trigger a wasted full-clock redraw when no clock control sits under the finger, delaying
+	// opening the sidepanel. Skip the rule while any overlay missing from pageID is up, and never
+	// refuse a point that hits a real clock control (Call button, badge, weather, timers, date,
+	// next-up card, or playing word).
+	if d.r != nil && shown.phase == "idle" && !shown.call && !shown.ring && !shown.pin && !shown.ask &&
+		!shown.videoAsk && !shown.video && !shown.pairing && !shown.wifi && !shown.qr && !shown.camTest &&
+		!shown.sheet && !shown.camera && !shown.alert && !shown.calendar && !shown.deck && !shown.radar &&
+		!shown.weather && !shown.dash && !shown.playing && !shown.strip && !shown.drawer && !shown.saver &&
+		!shown.sunrise && !shown.redClock && shown.custom == "" {
+		d.mu.Lock()
+		extraUp := d.appsPop || d.vslider.open || d.photoHide != nil
+		d.mu.Unlock()
+		if !extraUp && !d.addonFaceShowing() {
+			edge := d.r.drawerEdge()
+			if at.Y < topEdge || at.X < edge || at.X >= d.r.w-edge {
+				onControl := at.In(d.r.callButtonRect().Inset(-d.r.s(12))) ||
+					d.r.badgeTapped(at) || d.r.weatherTapped(at) || d.r.timersTapped(at) ||
+					d.r.dateTapped(at) || d.r.nextCardAtPoint(at) || d.r.nextTapped(at) ||
+					at.In(d.r.playingButton())
+				if !onControl {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

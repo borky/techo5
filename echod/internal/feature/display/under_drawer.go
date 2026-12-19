@@ -29,6 +29,7 @@ type underKept struct {
 	pix []byte
 	at  time.Time
 	key string
+	gen uint64
 }
 
 // underDrawer draws the page with page, or, under the drawer, puts back the page kept from a frame
@@ -46,7 +47,8 @@ func (r *renderer) underDrawer(s scene, page func()) {
 	}
 	page()
 	r.dimAll(underDim)
-	r.under = underKept{pix: append(r.under.pix[:0], r.dst.Pix...), at: s.now, key: key}
+	r.underSeq++
+	r.under = underKept{pix: append(r.under.pix[:0], r.dst.Pix...), at: s.now, key: key, gen: r.underSeq}
 }
 
 // underKey is what the page under the drawer is drawn for, beyond the time: which page it is, the

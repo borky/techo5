@@ -96,28 +96,49 @@ func (r *renderer) settingsBase(sel category, title, blurb string) {
 	fc := r.faces()
 	r.settingsShell()
 
-	// The rail: each category a label with its icon, the chosen one raised in the accent.
-	for c := category(0); c < categories; c++ {
-		top := r.navTop() + int(c)*(r.navH()+r.navGap())
-		pill := image.Rect(r.s(12), top, r.railW()-r.s(10), top+r.navH())
-		fg, face := lerp(dim, cream, 0.3), fc.nav
-		if c == sel {
-			rad := r.sf(14)
-			r.roundShadow(pill, rad, r.sf(14), r.s(5), shadowAlpha())
-			r.roundFill(pill, rad, shift(amber, 16), shift(amber, -16))
-			r.roundHighlight(pill, rad)
-			// The card floats above the rail: its shadow falls across the raised one's end, which the
-			// kept shell (drawn before the rail) cannot hold, so that sliver is laid on again here.
-			px0, py0, px1, py1 := rectF(pill)
-			next := r.nextCard(r.w, r.h)
-			r.roundShadowIn(next, r.cardRadius(next, r.cardRad()), r.sf(22), r.s(8), shadowAlpha(), pill.Inset(-1), func(x, y int) float64 {
-				return clamp01(0.5 - rrDist(float64(x)+0.5, float64(y)+0.5, px0, py0, px1, py1, rad))
-			})
-			fg, face = onAccent(), fc.navBold
+	// Cache each category's left rail strip (railW x h) so swapping between categories avoids
+	// redrawing all 6 vector icons, pill shadow and card-edge shadow on every tab switch.
+	railKey := baseKey{g: walnut, a: amber, t: cream, d: dim, rl: ember, w: r.w, h: r.h, font: r.faceKey(), lang: screenLang(), skin: sk, pack: skinPackOf(sk)}
+	if r.railKey != railKey {
+		r.railStrips = [categories]*image.RGBA{}
+		r.railKey = railKey
+	}
+	railRect := image.Rect(0, 0, min(r.railW()+r.s(12), r.w), r.h)
+	if strip := r.railStrips[sel]; strip != nil && strip.Rect == railRect {
+		rowBytes := railRect.Dx() * 4
+		for y := 0; y < railRect.Dy(); y++ {
+			copy(r.dst.Pix[y*r.dst.Stride:y*r.dst.Stride+rowBytes], strip.Pix[y*strip.Stride:y*strip.Stride+rowBytes])
 		}
-		r.icon(c, r.s(12+30), top+r.navH()/2, fg)
-		// Cut rather than run off the pill into the card, as a long name could at a large text size.
-		r.text(face, r.fit(face, tr(categoryNameKeys[c]), pill.Max.X-r.s(12+58+6)), r.s(12+58), top+r.navH()/2+r.s(9), fg)
+	} else {
+		// The rail: each category a label with its icon, the chosen one raised in the accent.
+		for c := category(0); c < categories; c++ {
+			top := r.navTop() + int(c)*(r.navH()+r.navGap())
+			pill := image.Rect(r.s(12), top, r.railW()-r.s(10), top+r.navH())
+			fg, face := lerp(dim, cream, 0.3), fc.nav
+			if c == sel {
+				rad := r.sf(14)
+				r.roundShadow(pill, rad, r.sf(14), r.s(5), shadowAlpha())
+				r.roundFill(pill, rad, shift(amber, 16), shift(amber, -16))
+				r.roundHighlight(pill, rad)
+				// The card floats above the rail: its shadow falls across the raised one's end, which the
+				// kept shell (drawn before the rail) cannot hold, so that sliver is laid on again here.
+				px0, py0, px1, py1 := rectF(pill)
+				next := r.nextCard(r.w, r.h)
+				r.roundShadowIn(next, r.cardRadius(next, r.cardRad()), r.sf(22), r.s(8), shadowAlpha(), pill.Inset(-1), func(x, y int) float64 {
+					return clamp01(0.5 - rrDist(float64(x)+0.5, float64(y)+0.5, px0, py0, px1, py1, rad))
+				})
+				fg, face = onAccent(), fc.navBold
+			}
+			r.icon(c, r.s(12+30), top+r.navH()/2, fg)
+			// Cut rather than run off the pill into the card, as a long name could at a large text size.
+			r.text(face, r.fit(face, tr(categoryNameKeys[c]), pill.Max.X-r.s(12+58+6)), r.s(12+58), top+r.navH()/2+r.s(9), fg)
+		}
+		strip := image.NewRGBA(railRect)
+		rowBytes := railRect.Dx() * 4
+		for y := 0; y < railRect.Dy(); y++ {
+			copy(strip.Pix[y*strip.Stride:y*strip.Stride+rowBytes], r.dst.Pix[y*r.dst.Stride:y*r.dst.Stride+rowBytes])
+		}
+		r.railStrips[sel] = strip
 	}
 	card := r.nextCard(r.w, r.h)
 	room := card.Dx() - 2*r.rowIn()

@@ -5,6 +5,7 @@ package display
 import (
 	"image"
 	"image/color"
+	"time"
 )
 
 // A press shown under the finger. Nearly everything on these screens acts when the finger lifts, and
@@ -30,6 +31,9 @@ type pressView struct {
 	shown bool
 	// seq is which press this is (pressState.seq), for letting go of it after the frame.
 	seq uint64
+	// down and since let GPU scroll lists avoid flashing a press tint during the first moments of a swipe.
+	down  bool
+	since time.Time
 }
 
 // pressed is whether the finger of the frame in hand is on the button drawn in b.

@@ -19,9 +19,10 @@ import (
 // backlight times each pixel's transmission, and the panel's transmission follows its code to the power
 // 2.2: a backlight at raw/asked of what was asked and a gain of (asked/raw)^(1/2.2) on every code
 // cancel exactly. Nothing is lost while the canvas's brightest red, green or blue value times the gain
-// stays at 255 or under, so that value (measured by techo5-gpu as it draws, 0.6 ms a frame on the Show
-// 8) sets how far the backlight goes down: a canvas reaching 233 (the theme's text) gives 18%, one with
-// the weather's sun (247) 7%, and anything with white in it nothing.
+// stays at 255 or under, so that value (measured by techo5-gpu on DRM and stepping frames, or in Go
+// before PresentAhead on steady framebuffer/kbase frames) sets how far the backlight goes down: a
+// canvas reaching 233 (the theme's text) gives 18%, one with the weather's sun (247) 7%, and
+// anything with white in it nothing.
 //
 // The gain is drawn by the GPU into the frame it belongs to (dithered, so it cannot band), and the
 // backlight is written as soon as that frame's page flip is done: the two change within a millisecond
@@ -84,6 +85,7 @@ type lifter struct {
 	lowTop   int
 
 	canvas   bool      // the panel shows the canvas alone, which a ramp can draw again
+	stepping bool      // true inside presentAt's show callback when a backlight write follows it
 	drawn    time.Time // the last present
 	ramping  bool      // the ramp's goroutine is running
 	disabled bool      // the helper cannot lift
@@ -238,7 +240,9 @@ func (l *lifter) presentAt(now time.Time, canvas bool, show func(measure bool) (
 			l.rest = 0
 		}
 	}
+	l.stepping = step
 	top, err := show(l.on && l.disp != nil && !l.disabled)
+	l.stepping = false
 	if err != nil {
 		return err
 	}

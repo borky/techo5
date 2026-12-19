@@ -404,10 +404,15 @@ type scene struct {
 // building a face at each size is not something to do per frame.
 type renderer struct {
 	// under is the page kept under the drawer (under_drawer.go), underDimmed whether the frame under
-	// way has it put back dimmed already, and drawerUnder the drawer's copy of the frame before its rows.
-	under       underKept
-	underDimmed bool
-	drawerUnder []byte
+	// way has it put back dimmed already, and drawerShell/drawerBase/drawerUnder keep the drawer chrome.
+	under          underKept
+	underSeq       uint64
+	underDimmed    bool
+	drawerUnder    []byte
+	drawerShell    *image.RGBA
+	drawerShellKey drawerShellKey
+	drawerBase     *image.RGBA
+	drawerBaseKey  drawerBaseKey
 	// sheetFrames counts the settings screens drawn, under zmu, for a held stepper to tell a frame
 	// drawn since its step from one that was under way already (zoneFrameAt). The Show's alone: the
 	// Spot's settings have no held stepper.
@@ -654,9 +659,12 @@ type renderer struct {
 	base    *image.RGBA
 	baseKey baseKey
 
-	// shell keeps what every category of the settings screen shares, for as long as the theme holds.
-	shell    *image.RGBA
-	shellKey baseKey
+	// shell keeps what every category of the settings screen shares, for as long as the theme holds;
+	// railStrips caches each category's left rail strip so category swaps avoid redrawing all 6 icons.
+	shell      *image.RGBA
+	shellKey   baseKey
+	railStrips [categories]*image.RGBA
+	railKey    baseKey
 }
 
 // The two large answers at the foot of a page that demands one: Stop and Snooze, Decline and
@@ -757,7 +765,10 @@ func (r *renderer) draw(s scene) {
 	if !s.showDrawer {
 		// What the drawer keeps (under_drawer.go, its copy of the frame) is let go with it, whichever
 		// page comes up after.
-		r.under, r.drawerUnder = underKept{}, nil
+		r.under, r.drawerUnder, r.drawerShell, r.drawerShellKey, r.drawerBase, r.drawerBaseKey = underKept{}, nil, nil, drawerShellKey{}, nil, drawerBaseKey{}
+	}
+	if !s.showSheet {
+		r.railStrips = [categories]*image.RGBA{}
 	}
 	// Published at the very end, after every overlay: cleared here, it left the list without its
 	// fingers for as long as each frame took to draw. A finger coming down asks for a frame (the press,

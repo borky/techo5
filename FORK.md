@@ -109,6 +109,39 @@ files it touches, so it can be carried across upstream updates.
     that cast once stays paired through YouTube. The phone discovers it over IPv4 SSDP only, so an
     IPv6-only Wi-Fi never finds it. Tried on an Echo Show 5 1st gen (v1.6.70).
 
+- **GPU UI acceleration & display rendering speedups** (on `develop`). Uses `techo5-gpu`'s
+  `OP_FX_*` shader engine for 60 fps list scrolling and press feedback in Settings and the Drawer,
+  and 30 fps weather particle/droplet rendering on the clock backdrop and forecast page, alongside
+  shared CPU/caching optimizations that benefit every Show, Spot and Panel target.
+  - *How:*
+    - *GPU FX bridge (`OP_FX_PROGRAM`, `OP_FX_TEXTURE`, `OP_FX_ITEMS`, `OP_FX_PRESENT`):* Settings
+      and Drawer render static chrome (`t0`) and a transparent premultiplied RGBA row strip (`t1`),
+      composited on the GPU (`fg.rgb * vis + base * (1 - fg.a * vis)`) with cubic ease-out
+      scrolling and GPU rounded press feedback (with a 90 ms scroll-start defer on scrollable rows).
+      Weather precipitation (rain, pouring, snow, sleet, hail and glass droplets) runs via
+      `OP_FX_ITEMS` + self-timed `OP_FX_PRESENT`, respecting minute/second/forecast boundaries,
+      monotonic `CanvasSeq()` skip guards and Adaptive Backlight ramp pacing (`LiftBusy()`).
+    - *Pipelined Adaptive Backlight:* on `kbase`+`fbdev` GPU helpers (`PresentsAhead()`), steady
+      backlight-lift frames measure brightness in Go (`brightestRGB`) and use `PresentAhead`, while
+      stepping frames remain synchronous before writing the backlight and DRM helpers keep
+      `PresentMeasured`.
+    - *Shared CPU & tab-swap speedups:* fixed-point `blendAt`/`blendSpan`, card-matching
+      `scrollHintsOver`/`blendSpanFrom`, `blendSpan`-accelerated `roundShadowIn`, `roundBlendSkip`
+      and integer `cardTextureOverlay`, 4-pixel unrolled `dimAll`, `rowMetrics` layout cache,
+      `drawerShell`/`drawerBase` and `railStrips` tab-swap caches, and clock edge-swipe
+      `pressRefused` skipping wasted clock redraws outside real controls.
+  - *Why fork-only:* uses fork-isolated `*_fork.go` GPU FX paths tuned for the Echo Show's GPU
+    helper while keeping upstream files lightly touched so merges remain straightforward.
+  - *Turn it on:* automatic whenever `techo5-gpu` is active and supports `OP_FX_*`; older helpers,
+    CPU-only boards, Spot, Dot and Panel fall back cleanly to the shared CPU path.
+  - *Files:* new `echod/internal/hardware/gpu/fx_fork.go`,
+    `echod/internal/hardware/screen/fx_fork.go`, `fx_other_fork.go`,
+    `echod/internal/feature/display/gpu_ui_fork.go`, `perf_drawer_test.go`; minimal hooks and
+    rendering speedups in `gpu.go`, `lift.go`, `screen_gpu.go`, `screen_gpu_test.go`, `display.go`,
+    `glass_fill.go`, `press.go`, `press_draw.go`, `press_page.go`, `render.go`, `render_drawer.go`,
+    `render_sheet.go`, `sheet_widgets.go`, `skin_cards.go`, `under_drawer.go`. Reviewed by Claude
+    Opus across three rounds; all must-fix findings addressed. Tried on an Echo Show 8 1st gen.
+
 ## Planned
 
 - Nothing at the moment. (A louder, livelier speaker on the Echo Show 5 1st gen is now Stock volume
