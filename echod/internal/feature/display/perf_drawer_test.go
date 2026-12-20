@@ -539,30 +539,30 @@ func (f *fakeFXPrewarmDev) ReleaseFXTexture(slot uint32) {
 func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	var st gpuUIState
 	dev := &fakeFXPrewarmDev{gen: 1}
-	// Twelve steps are the whole ladder (case 0..11), compiling all fourteen shader slots
-	// (fxProgScroll..fxProgFace, 0..13), including the camera and face programs.
-	for range 12 {
+	// Thirteen steps are the whole ladder (case 0..12), compiling all fifteen shader slots
+	// (fxProgScroll..fxProgOverlay, 0..14), including the camera, face, and Mode B overlay programs.
+	for range 13 {
 		st.prewarmStep(dev)
 	}
 	for _, slot := range []uint32{
 		fxProgScroll, fxProgPassthrough, fxProgWeatherItems, fxProgCue,
 		fxProgDash, fxProgGlow, fxProgFlip, fxProgDrawerSlide,
 		fxProgVolume, fxProgCrossfade, fxProgSheetDial, fxProgTurnVis,
-		fxProgCamera, fxProgFace,
+		fxProgCamera, fxProgFace, fxProgOverlay,
 	} {
 		if _, ok := dev.compiled[slot]; !ok {
 			t.Fatalf("prewarmStep did not compile shader slot %d", slot)
 		}
 	}
 	if !st.scrollOK || !st.weatherOK || !st.cueOK || !st.dashOK || !st.glowOK || !st.flipOK || !st.slideOK ||
-		!st.volOK || !st.xfadeOK || !st.dialOK || !st.turnVisOK || !st.camOK || !st.faceOK {
+		!st.volOK || !st.xfadeOK || !st.dialOK || !st.turnVisOK || !st.camOK || !st.faceOK || !st.overlayOK {
 		t.Fatal("expected all shader OK flags set after prewarm")
 	}
-	// A thirteenth step is a no-op, a new GPU generation restarts the ladder from step 0, and gen 0
+	// A fourteenth step is a no-op, a new GPU generation restarts the ladder from step 0, and gen 0
 	// or the disabled generation are skipped entirely.
 	st.prewarmStep(dev)
-	if st.prewarmIdx != 12 {
-		t.Fatalf("prewarmIdx = %d after the full ladder, want 12 (no further steps)", st.prewarmIdx)
+	if st.prewarmIdx != 13 {
+		t.Fatalf("prewarmIdx = %d after the full ladder, want 13 (no further steps)", st.prewarmIdx)
 	}
 	dev.gen = 2
 	st.prewarmStep(dev)
@@ -678,6 +678,15 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	st.markCanvasFresh(3, 0, true)
 	if st.isCanvasFresh(3, 0) {
 		t.Fatal("seq 0 marked fresh")
+	}
+	// Mode B overlay canvas must never satisfy isCanvasFresh or isCanvasSlideOK so page(c)-reading
+	// shaders (drawer slide-in, volume HUD, cue) cannot mistake transparent overlays for a base page.
+	st.markCanvasOverlay(1, 9)
+	if st.canvasKind != canvasKindOverlay {
+		t.Fatalf("canvasKind = %v, want canvasKindOverlay", st.canvasKind)
+	}
+	if st.isCanvasFresh(1, 9) || st.isCanvasSlideOK(1, 9) {
+		t.Fatal("markCanvasOverlay must reject both isCanvasFresh and isCanvasSlideOK")
 	}
 
 	// --- The new slot owners: picker, library, volume, media, controls, turn visualiser ---

@@ -77,6 +77,7 @@ func (r *paint) blendSpanFrom(y, x0, x1 int, under []uint8, a float64) {
 		dst[i] = uint8((uint32(dst[i])*inv + uint32(src[i])*k + 32768) >> 16)
 		dst[i+1] = uint8((uint32(dst[i+1])*inv + uint32(src[i+1])*k + 32768) >> 16)
 		dst[i+2] = uint8((uint32(dst[i+2])*inv + uint32(src[i+2])*k + 32768) >> 16)
+		dst[i+3] = uint8((uint32(dst[i+3])*inv + uint32(src[i+3])*k + 32768) >> 16)
 	}
 }
 

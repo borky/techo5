@@ -616,14 +616,33 @@ func TestGPUYTAppSlotsZonesAndBlockers(t *testing.T) {
 		{"showCamera", func(s scene) scene { s.showCamera = true; return s }},
 		{"showSheet", func(s scene) scene { s.showSheet = true; return s }},
 		{"showVideo", func(s scene) scene { s.showVideo = true; return s }},
-		{"showVolume", func(s scene) scene { s.showVolume = true; return s }},
 		{"cue", func(s scene) scene { s.cue = "replying"; return s }},
-		{"popup", func(s scene) scene { s.popup = &hass.Event{}; return s }},
-		{"showNotification", func(s scene) scene { s.showNotification = true; return s }},
+		{"volSlider", func(s scene) scene { s.volSlider.open = true; return s }},
+		{"appsPop", func(s scene) scene { s.appsPop = true; return s }},
+		{"notifyPulse", func(s scene) scene { s.showNotification = true; s.notifyPulse = 0.5; return s }},
 	}
 	for _, b := range blockers {
 		if !gpuYTAppBlocked(b.set(clean)) {
 			t.Errorf("%s must block the GPU YouTube path", b.name)
+		}
+	}
+	// Transient Mode B overlays must stay on the GPU YouTube path and activate Mode B compositing.
+	modeBOverlays := []struct {
+		name string
+		set  func(scene) scene
+	}{
+		{"showVolume", func(s scene) scene { s.showVolume = true; return s }},
+		{"popup", func(s scene) scene { s.popup = &hass.Event{}; return s }},
+		{"showNotification", func(s scene) scene { s.showNotification = true; return s }},
+		{"streaming", func(s scene) scene { s.streaming = true; return s }},
+	}
+	for _, ov := range modeBOverlays {
+		sc := ov.set(clean)
+		if gpuYTAppBlocked(sc) {
+			t.Errorf("%s should compose via Mode B over GPU YouTube instead of blocking", ov.name)
+		}
+		if !gpuOverlayActive(sc) {
+			t.Errorf("%s must activate Mode B overlay compositing", ov.name)
 		}
 	}
 

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 )
 
@@ -81,6 +82,12 @@ func (g *gpuUIState) resetVolume(dev interface{ ReleaseFXTexture(uint32) }) {
 func (d *Display) tryGPUVolume(s scene, now time.Time) (time.Duration, bool) {
 	if !s.showVolume && !s.volSlider.open {
 		d.gpuUI.resetVolume(d.dev)
+		return 0, false
+	}
+	// Defer plain showVolume on Mode B scrolling pages so scrolling continues at 60 fps underneath
+	// the volume bar instead of freezing on the last CPU canvas.
+	if !s.volSlider.open && (s.showSheet || s.showDrawer || s.ytapp != nil ||
+		(s.showDash && s.dashMode == config.DashboardDrawn)) {
 		return 0, false
 	}
 	// Require a fresh clean canvas_tex from the current second (so the clock/timers/music behind

@@ -5,8 +5,12 @@ package screen
 import (
 	"errors"
 	"image"
+	"log/slog"
 	"math"
+	"syscall"
 	"time"
+
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 )
 
 // Fork-only GPU FX surface on screen.Device, bridging to gpu.Display's OP_FX_* helpers while
@@ -49,6 +53,19 @@ func (d *Device) LiftBusy() bool {
 	return math.Abs(lit.pos-lit.targetLocked(time.Now())) > 1e-6
 }
 
+// GPUCaps returns the active GPU helper's negotiated capability flags and hardware limits.
+func (d *Device) GPUCaps() gpu.Caps {
+	if d == nil {
+		return gpu.Caps{}
+	}
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil {
+		return gpu.Caps{}
+	}
+	return d.gpu.Caps()
+}
+
 // SetFXProgram compiles a shader into slot on the running GPU helper.
 func (d *Device) SetFXProgram(slot, kind uint32, src string) error {
 	d.yieldMu.Lock()
@@ -59,6 +76,16 @@ func (d *Device) SetFXProgram(slot, kind uint32, src string) error {
 	return d.gpu.SetFXProgram(slot, kind, src)
 }
 
+// SetFXProgramEx compiles a shader into slot with optional v2 idle LIFT/TONE variant precompilation.
+func (d *Device) SetFXProgramEx(slot, kind uint32, src string, precompileVariants bool) error {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil || (d.yielded && !d.videoSuspended) {
+		return ErrNoGPU
+	}
+	return d.gpu.SetFXProgramEx(slot, kind, src, precompileVariants)
+}
+
 // SetFXTexture uploads img (or rows y0..y1) into GPU texture slot on the running helper.
 func (d *Device) SetFXTexture(slot uint32, img *image.RGBA, linear bool, y0, y1 int) error {
 	d.yieldMu.Lock()
@@ -67,6 +94,17 @@ func (d *Device) SetFXTexture(slot uint32, img *image.RGBA, linear bool, y0, y1 
 		return ErrNoGPU
 	}
 	return d.gpu.SetFXTexture(slot, img, linear, y0, y1)
+}
+
+// SetFXTextureRowsOnly uploads only rows y0..y1 into an existing same-size texture slot, returning
+// gpu.ErrSurfaceLost if the slot was recreated or resized.
+func (d *Device) SetFXTextureRowsOnly(slot uint32, img *image.RGBA, linear bool, y0, y1 int) error {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil || (d.yielded && !d.videoSuspended) {
+		return ErrNoGPU
+	}
+	return d.gpu.SetFXTextureRowsOnly(slot, img, linear, y0, y1)
 }
 
 // AllocFXTexture creates or resizes a GPU render-target texture slot to w×h.
@@ -102,6 +140,17 @@ func (d *Device) SetFXPass(progSlot, toSlot uint32, params [][4]float32, reads u
 	return d.gpu.SetFXPass(progSlot, toSlot, params, reads, rect)
 }
 
+// SetFXPassEx runs an offscreen pass into toSlot with optional v2 one-shot and items-to-texture
+// flattening flags.
+func (d *Device) SetFXPassEx(progSlot, toSlot uint32, params [][4]float32, reads uint32, rect image.Rectangle, oneShot, withItems bool) error {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil || (d.yielded && !d.videoSuspended) {
+		return ErrNoGPU
+	}
+	return d.gpu.SetFXPassEx(progSlot, toSlot, params, reads, rect, oneShot, withItems)
+}
+
 // SetFXItems uploads a batch of instanced quads for the next PresentFX call.
 func (d *Device) SetFXItems(progSlot, set uint32, items [][12]float32, params [][4]float32, reads uint32) error {
 	d.yieldMu.Lock()
@@ -110,6 +159,46 @@ func (d *Device) SetFXItems(progSlot, set uint32, items [][12]float32, params []
 		return ErrNoGPU
 	}
 	return d.gpu.SetFXItems(progSlot, set, items, params, reads)
+}
+
+const fxSlotMaxFails = 3
+
+// fxSlotBlockedLocked reports whether progSlot has been blacklisted for gen after repeated
+// consecutive helper refusals. Caller must hold d.yieldMu.
+func (d *Device) fxSlotBlockedLocked(gen uint64, progSlot uint32) bool {
+	if gen == 0 || progSlot >= gpu.FXMaxPrograms {
+		return false
+	}
+	if d.gpuPath.fxFailGen != gen {
+		d.gpuPath.fxFailGen = gen
+		d.gpuPath.fxFails = [gpu.FXMaxPrograms]uint8{}
+		return false
+	}
+	return d.gpuPath.fxFails[progSlot] >= fxSlotMaxFails
+}
+
+// handleFXPresentError decides whether a PresentFX error means the GPU helper/panel failed (calling
+// leaveGPU) or a single FX shader slot was refused (keeping the helper alive and blacklisting the
+// slot after fxSlotMaxFails consecutive refusals). Caller must hold d.yieldMu.
+func (d *Device) handleFXPresentError(err error, gen uint64, progSlot uint32, prevAhead, prevAheadFX bool) {
+	var st *gpu.StatusError
+	if errors.As(err, &st) && !(prevAhead && !prevAheadFX) && st.Errno != syscall.ENODEV {
+		if gen != 0 && progSlot < gpu.FXMaxPrograms {
+			if d.gpuPath.fxFailGen != gen {
+				d.gpuPath.fxFailGen = gen
+				d.gpuPath.fxFails = [gpu.FXMaxPrograms]uint8{}
+			}
+			if d.gpuPath.fxFails[progSlot] < fxSlotMaxFails {
+				d.gpuPath.fxFails[progSlot]++
+			}
+			slog.Warn("screen: GPU FX present refused; keeping helper alive",
+				"slot", progSlot, "fails", d.gpuPath.fxFails[progSlot], "disabled", d.gpuPath.fxFails[progSlot] >= fxSlotMaxFails, "err", err)
+			return
+		}
+		slog.Warn("screen: GPU FX present refused; keeping helper alive", "slot", progSlot, "err", err)
+		return
+	}
+	d.leaveGPU(err)
 }
 
 // PresentFX presents through a compiled FX shader on the GPU. Returns false if the GPU path is
@@ -132,16 +221,23 @@ func (d *Device) PresentFX(skipCanvas bool, progSlot uint32, params [][4]float32
 		d.leaveGPU(errors.New("screen: the lift found the GPU helper gone"))
 		return false
 	}
+	gen := d.gpu.FXGen()
+	if d.fxSlotBlockedLocked(gen, progSlot) {
+		return false
+	}
 	began := time.Now()
 	src := d.canvas
+	prevAhead, prevAheadFX := d.gpuPath.ahead, d.gpuPath.aheadWasFX
 	err := lit.present(false, func(measure bool) (int, error) {
 		d.gpuPath.ahead = false
+		d.gpuPath.aheadWasFX = false
 		ahead := !lit.stepping && gpuPresentsAhead()
 		if err := d.gpu.PresentFX(src, skipCanvas, ahead, progSlot, params, reads, everyMs, untilMs); err != nil {
 			return -1, err
 		}
 		if ahead {
 			d.gpuPath.ahead = true
+			d.gpuPath.aheadWasFX = true
 		}
 		if !measure {
 			return -1, nil
@@ -149,11 +245,14 @@ func (d *Device) PresentFX(skipCanvas bool, progSlot uint32, params [][4]float32
 		if top >= 0 {
 			return top, nil
 		}
-		return brightestRGB(src), nil
+		return 255, nil
 	})
 	if err != nil {
-		d.leaveGPU(err)
+		d.handleFXPresentError(err, gen, progSlot, prevAhead, prevAheadFX)
 		return false
+	}
+	if gen != 0 && progSlot < gpu.FXMaxPrograms && d.gpuPath.fxFailGen == gen {
+		d.gpuPath.fxFails[progSlot] = 0
 	}
 	if !skipCanvas {
 		d.gpuPath.canvasSeq++

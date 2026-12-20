@@ -1,6 +1,10 @@
 package rainbow
 
-import "testing"
+import (
+	"image"
+	"image/color"
+	"testing"
+)
 
 // TestReadyForGPUAndSettled pins the two gates the GPU perimeter glow checks around a Rainbow turn:
 // ReadyForGPU, asked BEFORE Begin so a GPU probe never steals the first lit frame's entry capture
@@ -80,5 +84,50 @@ func TestReadyForGPUAndSettled(t *testing.T) {
 	s.src = nil
 	if !s.ReadyForGPU() || !s.Settled() {
 		t.Fatal("not ready/settled again once src is cleared")
+	}
+}
+
+func TestRainbowDotPremultipliedAlpha(t *testing.T) {
+	trans := image.NewRGBA(image.Rect(0, 0, 48, 48))
+	dot(trans, 24, 24, 10, 0.7)
+
+	nonZero := 0
+	for y := 0; y < 48; y++ {
+		for x := 0; x < 48; x++ {
+			i := trans.PixOffset(x, y)
+			r, g, b, a := trans.Pix[i], trans.Pix[i+1], trans.Pix[i+2], trans.Pix[i+3]
+			if r > a || g > a || b > a {
+				t.Fatalf("non-premultiplied pixel at (%d,%d): RGBA(%d,%d,%d,%d)", x, y, r, g, b, a)
+			}
+			if a > 0 {
+				nonZero++
+			}
+		}
+	}
+	if nonZero == 0 {
+		t.Fatal("dot wrote no alpha onto transparent canvas")
+	}
+
+	bg := color.RGBA{40, 80, 120, 255}
+	opaque := image.NewRGBA(image.Rect(0, 0, 48, 48))
+	for i := 0; i+3 < len(opaque.Pix); i += 4 {
+		opaque.Pix[i], opaque.Pix[i+1], opaque.Pix[i+2], opaque.Pix[i+3] = bg.R, bg.G, bg.B, 255
+	}
+	dot(opaque, 24, 24, 10, 0.7)
+
+	for y := 0; y < 48; y++ {
+		for x := 0; x < 48; x++ {
+			i := trans.PixOffset(x, y)
+			sr, sg, sb, sa := uint32(trans.Pix[i]), uint32(trans.Pix[i+1]), uint32(trans.Pix[i+2]), uint32(trans.Pix[i+3])
+			inv := 255 - sa
+			cr := int(sr + (uint32(bg.R)*inv+127)/255)
+			cg := int(sg + (uint32(bg.G)*inv+127)/255)
+			cb := int(sb + (uint32(bg.B)*inv+127)/255)
+			for _, d := range []int{cr - int(opaque.Pix[i]), cg - int(opaque.Pix[i+1]), cb - int(opaque.Pix[i+2])} {
+				if d < -2 || d > 2 {
+					t.Fatalf("pixel (%d,%d) diff %d exceeds tolerance", x, y, d)
+				}
+			}
+		}
 	}
 }

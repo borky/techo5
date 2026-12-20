@@ -298,6 +298,14 @@ func (r *roundRenderer) listeningDot(s roundScene) {
 	r.discAt(x, y, 6, roomHeard(colRoomHeard))
 }
 
+func (r *roundRenderer) listeningDotRect(s roundScene) image.Rectangle {
+	if !s.listening {
+		return image.Rectangle{}
+	}
+	x, y, rad := center+26, center-(rimIn+rimOut)/2, 11
+	return image.Rect(x-rad, y-rad, x+rad+1, y+rad+1).Intersect(r.dst.Rect)
+}
+
 // watchedDark is the frame of a dark face while the camera is streamed or the room is listened to:
 // black, and the marks.
 func (r *roundRenderer) watchedDark() {

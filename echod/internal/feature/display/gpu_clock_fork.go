@@ -362,7 +362,8 @@ func (d *Display) tryGPUFlipClock(s scene, now time.Time) (time.Duration, bool) 
 		atlasH = max(atlasH, sl.rect.Dy())
 		n++
 	}
-	if n == 0 || atlasW <= 0 || atlasH <= 0 || atlasW > fxScrollMaxStripH || atlasH > fxScrollMaxStripH {
+	maxTex := gpuMaxTexLimit(d.dev, fxScrollMaxStripH)
+	if n == 0 || atlasW <= 0 || atlasH <= 0 || atlasW > maxTex || atlasH > maxTex {
 		return 0, false
 	}
 	gen := d.gpuUI.ensureFlipProgram(d.dev)

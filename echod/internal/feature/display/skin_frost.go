@@ -122,7 +122,7 @@ func (r *paint) frost(b image.Rectangle, rad float64) bool {
 				continue
 			}
 			i, j := o+4*x, po+4*x
-			for k := 0; k < 3; k++ {
+			for k := 0; k < 4; k++ {
 				r.dst.Pix[i+k] = uint8(float64(r.dst.Pix[i+k])*(1-cov) + float64(pix[j+k])*cov + 0.5)
 			}
 		}

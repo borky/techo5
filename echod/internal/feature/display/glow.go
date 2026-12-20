@@ -96,13 +96,15 @@ func (g *glowBuffers) stretch(dst *image.RGBA, field *image.RGBA, mask *image.Al
 				if k == 0 {
 					continue
 				}
+				ca := uint32(255)
 				if k != 255 {
 					kk := uint32(k)
 					cr = (cr*kk + uint32(px[o])*(255-kk)) / 255
 					cg = (cg*kk + uint32(px[o+1])*(255-kk)) / 255
 					cb = (cb*kk + uint32(px[o+2])*(255-kk)) / 255
+					ca = (255*kk + uint32(px[o+3])*(255-kk)) / 255
 				}
-				px[o], px[o+1], px[o+2], px[o+3] = uint8(cr), uint8(cg), uint8(cb), 255
+				px[o], px[o+1], px[o+2], px[o+3] = uint8(cr), uint8(cg), uint8(cb), uint8(ca)
 			}
 		}
 	}

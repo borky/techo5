@@ -72,6 +72,9 @@ func (r *roundRenderer) videoFace(s roundScene) (over image.Rectangle) {
 	if s.videoControls && s.video.Active() {
 		over = r.videoControlsSpot(s)
 	}
+	if dot := r.listeningDotRect(s); !dot.Empty() {
+		over = over.Union(dot)
+	}
 	return over
 }
 

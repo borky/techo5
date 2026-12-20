@@ -116,10 +116,11 @@ func turnShade(dst *image.RGBA, patch image.Rectangle, most, flat float64, excep
 			// The row is clear of the card: the mask alone.
 			for i, s := range mask {
 				k := keep[s]
-				p := row[i*4 : i*4+3 : i*4+3]
+				p := row[i*4 : i*4+4 : i*4+4]
 				p[0] = uint8(uint32(p[0]) * k >> 8)
 				p[1] = uint8(uint32(p[1]) * k >> 8)
 				p[2] = uint8(uint32(p[2]) * k >> 8)
+				p[3] = uint8(255 - ((255 - uint32(p[3])) * k >> 8))
 			}
 			continue
 		}
@@ -136,10 +137,11 @@ func turnShade(dst *image.RGBA, patch image.Rectangle, most, flat float64, excep
 					k = 256 - (256-k)*soft[n]>>8
 				}
 			}
-			p := row[i*4 : i*4+3 : i*4+3]
+			p := row[i*4 : i*4+4 : i*4+4]
 			p[0] = uint8(uint32(p[0]) * k >> 8)
 			p[1] = uint8(uint32(p[1]) * k >> 8)
 			p[2] = uint8(uint32(p[2]) * k >> 8)
+			p[3] = uint8(255 - ((255 - uint32(p[3])) * k >> 8))
 		}
 	}
 }

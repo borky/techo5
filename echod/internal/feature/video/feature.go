@@ -626,7 +626,7 @@ func (f *Feature) restart(s *session, to time.Duration, aspect Aspect, why strin
 		return ErrNotSeekable
 	}
 	ns := newSession(s.id, req, s.u, f.scr, f.panelW, f.panelH)
-	ns.fallback, ns.noHW = f.fallbackSW, s.noHW
+	ns.fallback, ns.noHW, ns.noSWNV12 = f.fallbackSW, s.noHW, s.noSWNV12
 	ns.info, ns.rate, ns.sound, ns.probed = info, FrameRate(info.FPS), info.AudioIndex >= 0, true
 	ns.aspect = aspect
 	// Paused, it starts paused: a pause held before the sound comes is handed to its track when it
@@ -657,6 +657,7 @@ func (f *Feature) restart(s *session, to time.Duration, aspect Aspect, why strin
 func (f *Feature) fallbackSW(s *session) bool {
 	s.mu.Lock()
 	info, req, aspect := s.info, s.req, s.aspect
+	dropNV12 := s.swNV12 || s.presentFailed
 	s.mu.Unlock()
 	_, _, started := s.numbers()
 	req.Start = 0
@@ -672,7 +673,7 @@ func (f *Feature) fallbackSW(s *session) bool {
 	}
 	ns := newSession(s.id, req, s.u, f.scr, f.panelW, f.panelH)
 	ns.info, ns.rate, ns.sound, ns.probed = info, FrameRate(info.FPS), info.AudioIndex >= 0, true
-	ns.aspect, ns.wallPaused, ns.noHW = aspect, paused, true
+	ns.aspect, ns.wallPaused, ns.noHW, ns.noSWNV12 = aspect, paused, true, dropNV12
 	ns.ended, ns.changed, ns.fallback = f.sessionEnded, func() { f.Changed.Emit(struct{}{}) }, f.fallbackSW
 	f.cur = ns
 	insecure := config.Get().Diag.InsecureTLS
@@ -720,6 +721,12 @@ func (f *Feature) Refit(id uint64) (Aspect, error) {
 		f.Changed.Emit(struct{}{})
 		return next, nil
 	}
+	if s.nv12RefitLocked(next) {
+		s.mu.Unlock()
+		slog.Info("video: refitted on GPU", "id", id, "aspect", next)
+		f.Changed.Emit(struct{}{})
+		return next, nil
+	}
 	dur := s.info.Duration
 	s.mu.Unlock()
 	if dur <= 0 {
@@ -733,8 +740,17 @@ func (f *Feature) Refit(id uint64) (Aspect, error) {
 }
 
 // Refittable is whether video id's way of taking the screen can be changed (Refit) now, and whether
-// that is known yet: as Seekable, which is what a change once it has started needs.
-func (f *Feature) Refittable(id uint64) (ok, known bool) { return f.Seekable(id) }
+// that is known yet: always true once an NV12 GPU stream is active (instant crop/dst change, even
+// on live streams), else Seekable.
+func (f *Feature) Refittable(id uint64) (ok, known bool) {
+	f.mu.Lock()
+	s := f.cur
+	f.mu.Unlock()
+	if s != nil && s.id == id && !s.stream && s.swNV12Active() {
+		return true, true
+	}
+	return f.Seekable(id)
+}
 
 // endRoom is how far short of a video's end a seek to (or past) the end lands: the decoder started at
 // the very end has no frame to show, which is a video that failed, and one started past it starts the

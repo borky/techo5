@@ -74,14 +74,11 @@ func (g *gpuUIState) resetYTApp(dev interface{ ReleaseFXTexture(uint32) }) {
 	}
 }
 
-// gpuYTAppBlocked checks every overlay/page blocker except s.ytapp != nil itself.
+// gpuYTAppBlocked checks full-screen takeovers and higher-precedence pages (transient Mode B
+// overlays like streaming/listening dot, volume bar, call bar, notifications, reminders, popups,
+// announcements, and update dialog composite over GPU YouTube via Mode B).
 func gpuYTAppBlocked(s scene) bool {
-	return s.showVideo || s.redClockFace() || s.callPageUp() || s.ring.any() || s.pin.open ||
-		s.setupAsking || s.showVideoAsk || s.portal != nil || s.bt.Pairing || s.qrscan != nil ||
-		s.camtest != nil || s.updateActive || s.streaming || s.listening || s.showVolume ||
-		s.volSlider.open || s.cue != "" || s.callOverPage() || rainbowHere(s) ||
-		s.showNotification || s.showReminder || s.showAnnouncement || s.popup != nil ||
-		s.appsPop || s.showWifi || s.announceRecording || s.photoHide != nil ||
+	return gpuTakeoverBlocked(s) ||
 		s.showSheet || s.showCamera || s.showAlert || s.showCalendar || s.addonPage != nil
 }
 
@@ -147,7 +144,7 @@ func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 
 	viewRect := st.chromeView
 	sp := r.ytGridMetrics(viewRect, len(v.items), v.loadingMore)
-	if sp.rows == 0 || sp.totalH <= 0 || sp.totalH > fxScrollMaxStripH {
+	if sp.rows == 0 || sp.totalH <= 0 || sp.totalH > gpuMaxTexLimit(d.dev, fxScrollMaxStripH) {
 		d.gpuUI.resetYTApp(d.dev)
 		return 0, false
 	}
@@ -185,14 +182,14 @@ func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 	if d.dev.LiftBusy() {
 		everyMs, untilMs = 0, 0
 	}
-	if !d.dev.PresentFX(true, fxProgScroll, params, reads, everyMs, untilMs, top) {
+	nextCap, ok := d.presentFXModeB(s, gen, fxProgScroll, params, reads, everyMs, untilMs, top, st.chromePortal, true, false, true)
+	if !ok {
 		return 0, false
 	}
-	r.clearGPUOverlays(st.chromePortal, true)
-	r.ytappDrawn.Store(true)
-	d.gpuUI.clearCanvasFresh()
-	d.clockDrawn = ""
 	next := 500 * time.Millisecond
+	if nextCap > 0 && nextCap < next {
+		next = nextCap
+	}
 	if d.dev.LiftBusy() {
 		next = min(next, fxLiftPace)
 	}
@@ -261,7 +258,7 @@ func (d *Display) prepareYTAppStrip(gen uint64, styleKey string, view image.Rect
 		if canSub {
 			prevTexH = st.stripTexH
 		}
-		texH := stripBucketH(sp.totalH, prevTexH)
+		texH := stripBucketHLimit(sp.totalH, prevTexH, gpuMaxTexLimit(d.dev, fxScrollMaxStripH))
 		stripRect := image.Rect(0, 0, view.Dx(), texH)
 		if st.stripImg == nil || st.stripImg.Rect != stripRect {
 			st.stripImg = image.NewRGBA(stripRect)

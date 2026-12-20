@@ -791,8 +791,8 @@ func dot(dst *image.RGBA, cx, cy, rad float64, alpha float32) {
 			if a <= 0 {
 				continue
 			}
-			p := dst.Pix[y*dst.Stride+x*4 : y*dst.Stride+x*4+3]
-			for c := range 3 {
+			p := dst.Pix[y*dst.Stride+x*4 : y*dst.Stride+x*4+4]
+			for c := range 4 {
 				p[c] = clamp8(float32(p[c])*(1-a) + 255*a)
 			}
 		}

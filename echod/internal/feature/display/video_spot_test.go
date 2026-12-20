@@ -53,6 +53,8 @@ func TestTheSpotVideoFace(t *testing.T) {
 		// An add-on's video with its controls: back arrow and Home, five buttons on the chord.
 		"video-spot-addon-home": {video: addon, showVideo: true, videoLive: true, videoControls: true,
 			videoSeek: seekView{route: seekVideo, id: 3, dur: playing.Dur}},
+		// Room listening indicator must remain inside r.videoOver even with controls hidden.
+		"video-spot-listening": {video: playing, showVideo: true, videoLive: true, listening: true},
 	}
 	for name, s := range scenes {
 		s.now, s.phase = at, "idle"

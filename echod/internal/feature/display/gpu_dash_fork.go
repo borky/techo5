@@ -130,7 +130,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time) (time.Duration, bool) 
 		d.gpuUI.resetDash(d.dev)
 		return 0, false
 	}
-	if s.dashAdjust.entity != "" || gpuBaseBlocked(s) || s.showCamera || s.showAlert || s.showCalendar ||
+	if s.dashAdjust.entity != "" || gpuTakeoverBlocked(s) || s.ytapp != nil || s.showCamera || s.showAlert || s.showCalendar ||
 		s.addonPage != nil || s.custom.name != "" || s.showCast || s.showDeck || s.showRadar ||
 		s.showWeather || s.eq != nil {
 		return 0, false
@@ -213,7 +213,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time) (time.Duration, bool) 
 			most = max(most, h)
 		}
 		totalH := most + gap
-		if totalH <= r.h || totalH > dashMaxStripH(r.w) {
+		if totalH <= r.h || totalH > gpuMaxTexLimit(d.dev, dashMaxStripH(r.w)) {
 			d.gpuUI.dash.refusedKey = stripKey
 			d.gpuUI.dash.refusedGen = gen
 			return 0, false
@@ -293,8 +293,8 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time) (time.Duration, bool) 
 	}
 
 	// Upload static overlay (left-edge handle + header pill) into t2 when changed or displaced.
-	ovKey := fmt.Sprintf("dashov|%v|%v|%v|%s|%v|%v|%v|%dx%d|%v|%s|%s",
-		s.dashHide, s.nightDim, s.muted, s.linkDown, s.addonListening, s.unlitMute, dark(), r.w, r.h, fk, screenLang(), sk)
+	ovKey := fmt.Sprintf("dashov|%v|%v|%v|%s|%v|%v|%v|%v|%dx%d|%v|%s|%s",
+		s.dashHide, s.nightDim, s.muted, s.linkDown, s.addonListening, s.unlitMute, s.micOffSaid(), dark(), r.w, r.h, fk, screenLang(), sk)
 	if d.gpuUI.dash.ovGen != gen || d.gpuUI.dash.ovKey != ovKey || d.gpuUI.dash.ovImg == nil ||
 		d.gpuUI.texOwner[fxTexOverlay] != fxOwnerDash {
 		if d.gpuUI.dash.ovImg == nil || d.gpuUI.dash.ovImg.Rect != r.dst.Rect {
@@ -413,13 +413,14 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time) (time.Duration, bool) 
 	if d.dev.LiftBusy() {
 		everyMs, untilMs = 0, 0
 	}
-	if !d.dev.PresentFX(true, fxProgDash, params, reads, everyMs, untilMs, top) {
+	nextCap, ok := d.presentFXModeB(s, gen, fxProgDash, params, reads, everyMs, untilMs, top, d.gpuUI.dash.portalPill, true, false, false)
+	if !ok {
 		return 0, false
 	}
-	r.clearGPUOverlays(d.gpuUI.dash.portalPill, true)
-	d.gpuUI.clearCanvasFresh()
-	d.clockDrawn = ""
 	next := time.Second
+	if nextCap > 0 && nextCap < next {
+		next = nextCap
+	}
 	if d.dev.LiftBusy() {
 		next = min(next, fxLiftPace)
 	}

@@ -3,6 +3,7 @@
 package display
 
 import (
+	"image"
 	"image/color"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/babymon"
@@ -31,6 +32,21 @@ func (r *renderer) streamingDot(s scene) {
 		r.disc(x, y, r.s(7), c.col)
 		x -= r.s(26)
 	}
+}
+
+// streamingDotRect returns the bounding rectangle of the privacy dots drawn by streamingDot,
+// or an empty rectangle when neither indicator is active.
+func (r *renderer) streamingDotRect(s scene) image.Rectangle {
+	var rect image.Rectangle
+	x, y, rad := r.w-r.s(20), r.s(20), r.s(10)+2
+	for _, on := range []bool{s.streaming, s.listening} {
+		if !on {
+			continue
+		}
+		rect = rect.Union(image.Rect(x-rad, y-rad, x+rad+1, y+rad+1))
+		x -= r.s(26)
+	}
+	return rect.Intersect(r.dst.Rect)
 }
 
 // watchedDark is the frame of a dark panel while something is sent out of the room: black, and the dots.

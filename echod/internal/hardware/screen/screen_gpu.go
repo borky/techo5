@@ -36,12 +36,15 @@ var (
 // gpuState is the GPU path's: the display (kept while the cores draw, for the retry), whether it is
 // drawing, and when to try it again.
 type gpuState struct {
-	disp      *gpu.Display
-	since     time.Time     // when it last took the panel
-	retryAt   time.Time     // when to try it again, while the cores draw; zero: never
-	wait      time.Duration // the wait after the last failure
-	ahead     bool          // the last frame was presented ahead, and may not be on the panel yet
-	canvasSeq uint64        // bumped whenever the helper's canvas texture is overwritten
+	disp       *gpu.Display
+	since      time.Time     // when it last took the panel
+	retryAt    time.Time     // when to try it again, while the cores draw; zero: never
+	wait       time.Duration // the wait after the last failure
+	ahead      bool          // the last frame was presented ahead, and may not be on the panel yet
+	aheadWasFX bool          // whether that ahead frame came from PresentFX (vs canvas Present)
+	canvasSeq  uint64        // bumped whenever the helper's canvas texture is overwritten
+	fxFailGen  uint64
+	fxFails    [gpu.FXMaxPrograms]uint8
 }
 
 // useGPU moves the canvas into the helper's shared memory, and has the helper drive the panel when it
@@ -251,6 +254,7 @@ func (d *Device) presentGPU() bool {
 		// Any call on the display waits for a frame given ahead before it, and fails if that frame
 		// did: once this one is presented, only a frame given ahead now is left for settleGPU.
 		d.gpuPath.ahead = false
+		d.gpuPath.aheadWasFX = false
 		if measure && (lit.stepping || !gpuPresentsAhead()) {
 			// Either a backlight step follows this frame (must stay synchronous), or the helper
 			// does not answer PresentAhead early (DRM boards, where the helper's NEON brightest()
@@ -352,6 +356,9 @@ func (d *Device) leaveGPU(err error) {
 	}
 	d.gpu = nil
 	g.ahead = false
+	g.aheadWasFX = false
+	g.fxFailGen = 0
+	g.fxFails = [gpu.FXMaxPrograms]uint8{}
 	d.pageOnShow()
 	useLift(nil)
 	d.tintTable = tintTable(d.tint) // a tint the pipeline was showing is drawn on the cores now

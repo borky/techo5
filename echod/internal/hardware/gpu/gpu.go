@@ -54,9 +54,17 @@ func init() {
 	}
 }
 
-// PresentsAhead reports whether the helper answers OP_PRESENT early (the framebuffer/kbase path,
-// where PresentAhead overlaps the next frame's draw with the GPU draw and framebuffer copy).
-func PresentsAhead() bool { return kbaseGPU }
+// PresentsAhead reports whether the active GPU helper answers OP_PRESENT early (the fbdev
+// scanout path, where PresentAhead overlaps the next frame's draw with the GPU draw and copy).
+func PresentsAhead() bool {
+	mu.Lock()
+	h := running
+	mu.Unlock()
+	if h != nil {
+		return h.caps.PresentsAhead()
+	}
+	return kbaseGPU
+}
 
 // helperPath is where the root filesystem puts the helper; the 2nd gen Show 8's carries it and Mesa.
 var helperPath = "/usr/local/bin/techo5-gpu"
@@ -110,6 +118,7 @@ type helper struct {
 	cmd  *exec.Cmd
 	sock int
 	name string
+	caps Caps
 	done chan struct{} // closed once the process has exited
 }
 
@@ -222,7 +231,12 @@ func ensure() (*helper, error) {
 		return nil, fmt.Errorf("gpu: hello: %w", err)
 	}
 	h.name = cstring(r.wire.text[:])
-	slog.Info("gpu up", "renderer", h.name)
+	if err := h.probeCaps(); err != nil {
+		h.stop()
+		failed = time.Now()
+		return nil, fmt.Errorf("gpu: caps: %w", err)
+	}
+	slog.Info("gpu up", "renderer", h.name, "abi", h.caps.ABIVersion, "max_tex", h.caps.MaxTexSize, "programs", h.caps.MaxPrograms)
 	running = h
 	return h, nil
 }
@@ -288,7 +302,7 @@ func Stop(reason error) {
 // call sends one request, with fds attached, and waits for its reply. A reply carrying a descriptor
 // (a dmabuf of the GPU's) has it in r.fd; else r.fd is -1.
 func (h *helper) call(req request, fds []int) (reply, error) {
-	return h.callWait(req, fds, replyWait)
+	return h.callWait(req, fds, h.effectiveWait(replyWait))
 }
 
 func (h *helper) callWait(req request, fds []int, wait time.Duration) (reply, error) {
@@ -379,7 +393,7 @@ func callOn(req request, fds []int, wait time.Duration, start bool) (reply, *hel
 	if err != nil {
 		return reply{}, nil, err
 	}
-	r, err := h.callWait(req, fds, wait)
+	r, err := h.callWait(req, fds, h.effectiveWait(wait))
 	if broken(err) {
 		drop(err)
 	}
@@ -617,6 +631,9 @@ func (d *Display) open(b *buffer, start bool) error {
 	}
 	b.sent, d.shown = h, b
 	d.panel = image.Pt(int(r.wire.a[0]), int(r.wire.a[1]))
+	if r.wire.a[2] > 0 {
+		h.caps.RefreshHz = r.wire.a[2]
+	}
 	if !fresh {
 		return nil
 	}
@@ -972,6 +989,7 @@ type MM21 struct {
 	Nearest    bool            // nearest sampling, else bilinear
 	Linear     bool            // the frame is packed NV12 (Y, then Cb Cr, BufW x BufH, both even), de-tiled by the
 	// CPU, not MM21: the GPU filters it itself, which is far cheaper than detiling in the shader
+	SkipOverlay bool // v2 CAP_VIDEO_SKIP_OVER: reuse canvas_tex already uploaded when over controls are unchanged
 }
 
 func (f MM21) valid() error {
@@ -1055,6 +1073,9 @@ func (d *Display) PresentMM21(frame []byte, f MM21, over image.Rectangle) error 
 	}
 	mu.Lock()
 	fds := d.mm.fdFor()
+	if f.SkipOverlay && !over.Empty() && running != nil && running.caps.VideoSkipOverlay() {
+		a[1] |= 1 << 30
+	}
 	mu.Unlock()
 	op := uint32(opPresentMM21)
 	if f.Linear {

@@ -8,7 +8,7 @@ import "image"
 // panel: its crop scaled (nearest) to its place, converted with the frame's matrix and range. It is for
 // screenshots; the panel never goes through here.
 func PaintNV12(img *image.RGBA, fr *Frame) {
-	m := fr.NV12
+	m := NV12For(fr)
 	if m == nil || m.Dst.Dx() <= 0 || m.Dst.Dy() <= 0 || len(fr.Pix) < m.BufW*m.BufH*3/2 {
 		return
 	}

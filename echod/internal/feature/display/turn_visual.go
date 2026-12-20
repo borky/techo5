@@ -57,7 +57,7 @@ func turnPut(dst *image.RGBA, x, y int, c color.RGBA, a float64) {
 	p[0] = uint8(float64(p[0])*(1-a) + float64(c.R)*a + 0.5)
 	p[1] = uint8(float64(p[1])*(1-a) + float64(c.G)*a + 0.5)
 	p[2] = uint8(float64(p[2])*(1-a) + float64(c.B)*a + 0.5)
-	p[3] = 255
+	p[3] = uint8(float64(p[3])*(1-a) + 255*a + 0.5)
 }
 
 // turnLine draws a soft line w wide from x0, y0 to x1, y1.

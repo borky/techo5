@@ -72,6 +72,8 @@ type session struct {
 	// noHW keeps the session off the hardware decoder: set on the one that replaced a session whose hardware
 	// decode failed, so a failing helper is not tried again and again.
 	noHW bool
+	// noSWNV12 disables the GPU linear-NV12 software decode path after a mid-video GPU present failure.
+	noSWNV12 bool
 
 	// Pipe-fed hardware-only video.stream session (stream.go): no URL, no network, no CPU fallback.
 	stream bool
@@ -113,7 +115,11 @@ type session struct {
 	gen           int
 	newFrame      func() *Frame
 	hw            bool
-	presentFailed bool          // the screen could not show a hardware frame; the cores take over
+	swNV12        bool          // software ffmpeg decoding directly to linear NV12 for GPU presentation
+	nv12BufW      int           // pinned NV12 frame width for swNV12
+	nv12BufH      int           // pinned NV12 frame height for swNV12
+	nv12Spec      gpu.MM21      // live GPU crop/dst placement for swNV12 (updated atomically on Refit)
+	presentFailed bool          // the screen could not show a GPU frame; the cores take over
 	hwBase        time.Duration // what is taken off a packet's time to be the video's time (a seek's start)
 
 	// The clock. With sound, it is how far the room has heard (media.Player.Heard) until the sound runs
@@ -451,6 +457,9 @@ func (s *session) play(insecure bool) (error, bool) {
 // error returned is of starting; the one beside the decoder is how the picture ended.
 func (s *session) decode(d Decoding) (*decoder, error, error) {
 	if dec, readErr, ok := s.decodeHW(d); ok {
+		return dec, readErr, nil
+	}
+	if dec, readErr, ok := s.decodeSWNV12(d); ok {
 		return dec, readErr, nil
 	}
 	dec, err := start(s.ctx, DecodeArgs(d), true, s.sound)

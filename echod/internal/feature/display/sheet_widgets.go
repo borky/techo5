@@ -829,7 +829,7 @@ func (r *paint) fit(face font.Face, text string, room int) string {
 
 // dimAll darkens the whole frame, for something drawn over it.
 func (r *paint) dimAll(by float64) {
-	k := uint32((1 - by) * 256)
+	k := uint32(clamp01(1-by) * 256)
 	p := r.dst.Pix
 	n := len(p) &^ 15
 	for i := 0; i < n; i += 16 {
@@ -837,20 +837,25 @@ func (r *paint) dimAll(by float64) {
 		q[0] = uint8(uint32(q[0]) * k >> 8)
 		q[1] = uint8(uint32(q[1]) * k >> 8)
 		q[2] = uint8(uint32(q[2]) * k >> 8)
+		q[3] = uint8(255 - ((255 - uint32(q[3])) * k >> 8))
 		q[4] = uint8(uint32(q[4]) * k >> 8)
 		q[5] = uint8(uint32(q[5]) * k >> 8)
 		q[6] = uint8(uint32(q[6]) * k >> 8)
+		q[7] = uint8(255 - ((255 - uint32(q[7])) * k >> 8))
 		q[8] = uint8(uint32(q[8]) * k >> 8)
 		q[9] = uint8(uint32(q[9]) * k >> 8)
 		q[10] = uint8(uint32(q[10]) * k >> 8)
+		q[11] = uint8(255 - ((255 - uint32(q[11])) * k >> 8))
 		q[12] = uint8(uint32(q[12]) * k >> 8)
 		q[13] = uint8(uint32(q[13]) * k >> 8)
 		q[14] = uint8(uint32(q[14]) * k >> 8)
+		q[15] = uint8(255 - ((255 - uint32(q[15])) * k >> 8))
 	}
 	for i := n; i+3 < len(p); i += 4 {
 		p[i] = uint8(uint32(p[i]) * k >> 8)
 		p[i+1] = uint8(uint32(p[i+1]) * k >> 8)
 		p[i+2] = uint8(uint32(p[i+2]) * k >> 8)
+		p[i+3] = uint8(255 - ((255 - uint32(p[i+3])) * k >> 8))
 	}
 }
 

@@ -1,0 +1,246 @@
+//go:build !dot && !spot
+
+package display
+
+import (
+	"image"
+	"image/color"
+	"testing"
+	"time"
+
+	"github.com/HuskerMinion/techo5/echod/internal/feature/alarm"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
+)
+
+func TestModeBOverlayBandScanAndClear(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 320, 200))
+	var zeroRow []byte
+
+	// Empty transparent canvas yields zero bands.
+	bands, hash, top := scanOverlayBands(img, &zeroRow)
+	if len(bands) != 0 || hash != 0 || top != 0 {
+		t.Fatalf("empty canvas: bands=%v hash=%x top=%d, want all zero", bands, hash, top)
+	}
+
+	// Paint a top-right small dot (x=290..305, y=8..22) and a bottom bar (x=20..300, y=150..185),
+	// plus a second tiny patch 3 rows below the dot (should coalesce into band 0 because gap <= 4).
+	fillRect := func(r image.Rectangle, c color.RGBA) {
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			for x := r.Min.X; x < r.Max.X; x++ {
+				img.SetRGBA(x, y, c)
+			}
+		}
+	}
+	fillRect(image.Rect(290, 8, 305, 22), color.RGBA{200, 40, 20, 255})
+	fillRect(image.Rect(285, 25, 300, 30), color.RGBA{120, 120, 120, 255}) // gap = 3 rows -> merges
+	fillRect(image.Rect(20, 150, 300, 185), color.RGBA{50, 220, 80, 255})
+
+	bands, hash1, top := scanOverlayBands(img, &zeroRow)
+	if len(bands) != 2 {
+		t.Fatalf("got %d bands %v, want 2", len(bands), bands)
+	}
+	if bands[0] != image.Rect(285, 8, 305, 30) {
+		t.Fatalf("band[0] = %v, want (285,8)-(305,30)", bands[0])
+	}
+	if bands[1] != image.Rect(20, 150, 300, 185) {
+		t.Fatalf("band[1] = %v, want (20,150)-(300,185)", bands[1])
+	}
+	if top != 220 {
+		t.Fatalf("top = %d, want 220", top)
+	}
+
+	// Hash must be stable across repeated scans and change when a single pixel changes.
+	_, hash2, _ := scanOverlayBands(img, &zeroRow)
+	if hash1 != hash2 {
+		t.Fatal("scanOverlayBands hash not deterministic")
+	}
+	img.SetRGBA(25, 155, color.RGBA{51, 220, 80, 255})
+	_, hash3, _ := scanOverlayBands(img, &zeroRow)
+	if hash3 == hash1 {
+		t.Fatal("scanOverlayBands hash did not change after pixel edit")
+	}
+
+	// clearOverlayBands clears every painted pixel so a subsequent scan returns 0 bands.
+	clearOverlayBands(img, bands)
+	bandsAfter, _, _ := scanOverlayBands(img, &zeroRow)
+	if len(bandsAfter) != 0 {
+		t.Fatalf("bands after clearOverlayBands = %v, want empty", bandsAfter)
+	}
+
+	// More than overlayMaxBands separated spans must merge cleanly to <= overlayMaxBands.
+	for i := 0; i < 12; i++ {
+		y := i * 16
+		fillRect(image.Rect(10+i, y, 30+i, y+4), color.RGBA{80, 80, 80, 255})
+	}
+	clamped, _, _ := scanOverlayBands(img, &zeroRow)
+	if len(clamped) != overlayMaxBands {
+		t.Fatalf("got %d bands for 12 spans, want clamped %d", len(clamped), overlayMaxBands)
+	}
+	if clamped[overlayMaxBands-1].Max.Y < 11*16+4 {
+		t.Fatalf("clamped final band %v did not include bottom span", clamped[overlayMaxBands-1])
+	}
+}
+
+func TestModeBOverlayClassificationAndCanvasKind(t *testing.T) {
+	at := time.Date(2026, 12, 20, 14, 0, 0, 0, time.Local)
+	base := scene{now: at, phase: "idle"}
+	if gpuTakeoverBlocked(base) || gpuOverlayActive(base) {
+		t.Fatal("clean idle scene unexpectedly blocked or overlay-active")
+	}
+
+	// Mode B overlays must activate gpuOverlayActive without triggering gpuTakeoverBlocked.
+	modeBCases := []struct {
+		name string
+		mod  func(*scene)
+	}{
+		{"streaming", func(s *scene) { s.streaming = true }},
+		{"listening", func(s *scene) { s.listening = true }},
+		{"updateActive", func(s *scene) { s.updateActive = true }},
+		{"showVolume", func(s *scene) { s.showVolume = true }},
+		{"callOverPage", func(s *scene) { s.call = phone.State{Phase: phone.Talking}; s.callBar = callBarDetails }},
+		{"announceRecording", func(s *scene) { s.announceRecording = true }},
+		{"showAnnouncement", func(s *scene) { s.showAnnouncement = true }},
+		{"showReminder", func(s *scene) { s.showReminder = true }},
+		{"showNotification_steady", func(s *scene) { s.showNotification = true; s.notifyPulse = 0 }},
+		{"popup", func(s *scene) { s.popup = &hass.Event{Summary: "Standup"} }},
+	}
+	for _, tc := range modeBCases {
+		s := base
+		tc.mod(&s)
+		if !gpuOverlayActive(s) {
+			t.Errorf("gpuOverlayActive(%s) = false, want true", tc.name)
+		}
+		if gpuTakeoverBlocked(s) {
+			t.Errorf("gpuTakeoverBlocked(%s) = true, want false (should compose via Mode B)", tc.name)
+		}
+		if !gpuBaseBlocked(s) {
+			t.Errorf("gpuBaseBlocked(%s) = false, want true for non-Mode-B callers", tc.name)
+		}
+	}
+
+	// Full-screen / input-taking / per-frame-pulsing states must stay in gpuTakeoverBlocked.
+	takeoverCases := []struct {
+		name string
+		mod  func(*scene)
+	}{
+		{"showVideo", func(s *scene) { s.showVideo = true }},
+		{"callPageUp", func(s *scene) { s.call = phone.State{Phase: phone.Talking} }},
+		{"ring", func(s *scene) { s.ring.alarm = &alarm.Ring{Label: "Alarm"} }},
+		{"volSlider", func(s *scene) { s.volSlider.open = true }},
+		{"cue", func(s *scene) { s.cue = "listening" }},
+		{"appsPop", func(s *scene) { s.appsPop = true }},
+		{"photoHide", func(s *scene) { s.photoHide = &photoHideView{} }},
+		{"notifyPulse", func(s *scene) {
+			s.showNotification = true
+			s.notification = notify.Notification{Critical: true}
+			s.notifyPulse = 0.7
+		}},
+	}
+	for _, tc := range takeoverCases {
+		s := base
+		tc.mod(&s)
+		if !gpuTakeoverBlocked(s) {
+			t.Errorf("gpuTakeoverBlocked(%s) = false, want true", tc.name)
+		}
+	}
+
+	// shouldSlideDrawer must reject when any Mode B overlay or header pill is active, or when
+	// canvasKind is canvasKindOverlay.
+	var st gpuUIState
+	st.markCanvasFresh(1, 5, true)
+	cleanDrawer := scene{now: at, phase: "idle", showDrawer: true}
+	if !st.shouldSlideDrawer(cleanDrawer, 1, 5, true) {
+		t.Fatal("clean drawer open over clean page should allow slide-in")
+	}
+	ovDrawer := cleanDrawer
+	ovDrawer.streaming = true
+	if st.shouldSlideDrawer(ovDrawer, 1, 5, true) {
+		t.Fatal("drawer slide-in should be rejected when a Mode B overlay is active")
+	}
+	st.markCanvasOverlay(1, 5)
+	if st.shouldSlideDrawer(cleanDrawer, 1, 5, true) {
+		t.Fatal("drawer slide-in should be rejected over a canvasKindOverlay canvas")
+	}
+}
+
+func TestModeBDrawOverlaysZOrderAndHitBoxes(t *testing.T) {
+	keepPalette(t)
+	at := time.Date(2026, 12, 20, 14, 15, 0, 0, time.Local)
+	img := image.NewRGBA(image.Rect(0, 0, 960, 480))
+	r := newRenderer(img)
+	clear(img.Pix)
+
+	s := scene{
+		now:        at,
+		phase:      "idle",
+		streaming:  true,
+		linkDown:   linkPortal,
+		call:       phone.State{Phase: phone.Talking, Peer: "Kitchen", Since: at.Add(-45 * time.Second)},
+		callBar:    callBarDetails,
+		popup:      &hass.Event{Summary: "Dentist", Start: at.Add(15 * time.Minute), End: at.Add(time.Hour)},
+		showVolume: true,
+		volume:     5,
+		volumeOf:   10,
+	}
+
+	r.callBarNext, r.hangNext = image.Rectangle{}, image.Rectangle{}
+	r.setPopupAt(image.Rectangle{})
+	r.setPortalPill(image.Rectangle{})
+	r.drawModeBOverlays(s, true)
+	r.publishCallBar()
+
+	// Verify all three Mode B interactive hit boxes were published.
+	if !r.callBarDrawn() {
+		t.Fatal("callBarAt not published after drawModeBOverlays")
+	}
+	if !r.popupTapped(r.popupBox().Min.Add(image.Pt(20, 20))) {
+		t.Fatal("popupAt not published after drawModeBOverlays")
+	}
+	if r.portalPillAt().Empty() {
+		t.Fatal("portalPill not published after drawModeBOverlays")
+	}
+
+	// Verify strict premultiplied alpha across the entire transparent overlay canvas and non-empty bands.
+	for y := 0; y < 480; y++ {
+		for x := 0; x < 960; x++ {
+			i := img.PixOffset(x, y)
+			cr, cg, cb, ca := img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3]
+			if cr > ca || cg > ca || cb > ca {
+				t.Fatalf("non-premultiplied Mode B pixel at (%d,%d): RGBA(%d,%d,%d,%d)", x, y, cr, cg, cb, ca)
+			}
+		}
+	}
+	var zeroRow []byte
+	bands, hash, top := scanOverlayBands(img, &zeroRow)
+	if len(bands) == 0 || hash == 0 || top == 0 {
+		t.Fatalf("expected non-empty overlay bands, got bands=%v hash=%x top=%d", bands, hash, top)
+	}
+
+	// Verify Opus S1: notification buttons show their pressed appearance in Mode B when r.press = s.press.
+	btnNote := notify.Notification{
+		Title:   "Doorbell",
+		Message: "Someone is at the door",
+		Buttons: []notify.Button{{Label: "Dismiss", ID: "dismiss"}, {Label: "Open", ID: "open"}},
+	}
+	btns := r.notifyButtons(btnNote)
+	if len(btns) == 0 {
+		t.Fatal("expected notification button geometry")
+	}
+	ns := scene{now: at, phase: "idle", showNotification: true, notification: btnNote}
+	clear(img.Pix)
+	r.press = pressView{}
+	r.drawModeBOverlays(ns, false)
+	_, hashUnpressed, _ := scanOverlayBands(img, &zeroRow)
+
+	nsPressed := ns
+	nsPressed.press = pressView{on: true, at: btns[0].Min.Add(image.Pt(10, 10))}
+	clear(img.Pix)
+	r.press = nsPressed.press
+	r.drawModeBOverlays(nsPressed, false)
+	_, hashPressed, _ := scanOverlayBands(img, &zeroRow)
+	if hashPressed == hashUnpressed {
+		t.Fatal("pressed notification button in Mode B produced identical pixels to unpressed state")
+	}
+}

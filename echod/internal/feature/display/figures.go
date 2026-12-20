@@ -165,10 +165,11 @@ func (p *paint) overlapLay(m *image.Alpha, origin image.Point, c color.RGBA, und
 					a = a * (255 - (255-overlapInk)*uint32(under.Pix[under.PixOffset(q.X, q.Y)])/255) / 255
 				}
 			}
-			px := p.dst.Pix[di+4*i : di+4*i+3 : di+4*i+3]
+			px := p.dst.Pix[di+4*i : di+4*i+4 : di+4*i+4]
 			for k, v := range ink {
 				px[k] = uint8((uint32(px[k])*(255-a) + v*a + 127) / 255)
 			}
+			px[3] = uint8((uint32(px[3])*(255-a) + 255*a + 127) / 255)
 		}
 	}
 }

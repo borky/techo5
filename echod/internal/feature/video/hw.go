@@ -635,7 +635,7 @@ func paramNALs(codec int, au []byte) []byte {
 // picture goes on on the cores from here.
 func (s *session) hwPresentFailed() {
 	s.mu.Lock()
-	if !s.hw || s.presentFailed {
+	if (!s.hw && !s.swNV12) || s.presentFailed {
 		s.mu.Unlock()
 		return
 	}

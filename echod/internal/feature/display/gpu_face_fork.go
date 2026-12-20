@@ -128,15 +128,19 @@ vec3 fx(vec2 c) {
 }
 `
 
+func gpuFaceTurnBlocked(s scene) bool {
+	return !turnShown(s) || s.eq == nil || s.eq.wave || s.eq.style != "face" ||
+		s.showDrawer || s.showVideo || s.showVolume || s.volSlider.open || s.press.on ||
+		s.callOverPage() || s.showNotification || s.showReminder || s.showAnnouncement ||
+		s.popup != nil || s.pin.open || s.showVideoAsk || s.portal != nil ||
+		s.qrscan != nil || s.camtest != nil || s.updateActive || s.streaming || s.listening ||
+		s.addonPage != nil || s.ytapp != nil || s.custom.name != "" || s.showCast ||
+		s.appsPop || s.announceRecording || s.photoHide != nil
+}
+
 // tryGPUFaceTurn accelerates the Face voice-turn screen (s.eq.style == "face") on GPU at 60 fps.
 func (d *Display) tryGPUFaceTurn(s scene, now time.Time) (time.Duration, bool) {
-	if s.eq == nil || s.eq.wave || s.eq.style != "face" ||
-		s.showDrawer || s.showSheet || s.showVideo || s.showCamera || s.showRadar ||
-		s.showVolume || s.volSlider.open || s.press.on || s.callPageUp() || s.callOverPage() || s.ring.any() ||
-		s.showNotification || s.showReminder || s.showAnnouncement || s.popup != nil ||
-		s.pin.open || s.setupAsking || s.showVideoAsk || s.portal != nil || s.bt.Pairing ||
-		s.qrscan != nil || s.camtest != nil || s.updateActive || s.streaming ||
-		s.appsPop || s.showWifi || s.announceRecording || s.photoHide != nil {
+	if gpuFaceTurnBlocked(s) {
 		return 0, false
 	}
 	gen := d.gpuUI.ensureFaceProgram(d.dev)

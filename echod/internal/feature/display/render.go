@@ -405,6 +405,10 @@ type scene struct {
 // renderer draws scenes onto one canvas. Faces are made once: parsing a font is cheap, but
 // building a face at each size is not something to do per frame.
 type renderer struct {
+	// drawGen increments on every CPU renderer.draw call so Mode B transparent overlay compositing
+	// always detects when r.dst was painted by CPU even if presentation later failed.
+	drawGen uint64
+
 	// under is the page kept under the drawer (under_drawer.go), underDimmed whether the frame under
 	// way has it put back dimmed already, and drawerShell/drawerBase/drawerUnder keep the drawer chrome.
 	under          underKept
@@ -771,6 +775,7 @@ func (r *renderer) useFont() {
 // tall canvas, and only with what tallClear (portrait_panel.go) lists over them: a page or an overlay
 // added here that can be up with the dashboard is added there too, or the frame falls to the band.
 func (r *renderer) draw(s scene) {
+	r.drawGen++
 	if !s.showDrawer {
 		// What the drawer keeps (under_drawer.go, its copy of the frame) is let go with it, whichever
 		// page comes up after.

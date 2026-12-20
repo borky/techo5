@@ -437,11 +437,12 @@ func (p *paint) lay(sh *patchShape) {
 			i := p.dst.PixOffset(part.area.Min.X, y)
 			for _, a := range row {
 				if a != 0 {
-					px := p.dst.Pix[i : i+3 : i+3]
+					px := p.dst.Pix[i : i+4 : i+4]
 					k := int(a)
 					px[0] = uint8((int(px[0])*(255-k) + gr*k + 127) / 255)
 					px[1] = uint8((int(px[1])*(255-k) + gg*k + 127) / 255)
 					px[2] = uint8((int(px[2])*(255-k) + gb*k + 127) / 255)
+					px[3] = uint8((int(px[3])*(255-k) + 255*k + 127) / 255)
 				}
 				i += 4
 			}

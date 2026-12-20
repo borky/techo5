@@ -62,6 +62,7 @@ type cueGPUKey struct {
 	dash, dashSheet, sheet, drawer, weather, cal     bool
 	deck, alert, strip, nowPlaying, lcars            bool
 	notif, remind, announce, hasPopup                bool
+	streaming, listening, updateActive, callOver     bool
 	dashScroll, deckPage, w, h                       int
 	drawnVersion                                     uint64
 	addonID                                          string
@@ -263,7 +264,9 @@ func cueGPUKeyOf(s scene, r *renderer) cueGPUKey {
 		weather: s.showWeather, cal: s.showCalendar, deck: s.showDeck, alert: s.showAlert,
 		strip: s.strip, nowPlaying: s.nowPlaying, lcars: r.lcarsDrawn,
 		notif: s.showNotification, remind: s.showReminder, announce: s.showAnnouncement,
-		hasPopup: s.popup != nil, dashScroll: s.dashScroll, deckPage: s.deck.page,
+		hasPopup: s.popup != nil, streaming: s.streaming, listening: s.listening,
+		updateActive: s.updateActive, callOver: s.callOverPage(),
+		dashScroll: s.dashScroll, deckPage: s.deck.page,
 		drawnVersion: s.drawn.Version, w: r.w, h: r.h,
 	}
 	if s.addonPage != nil {
@@ -391,14 +394,20 @@ func (d *Display) gpuCueAfterDraw(s scene, now time.Time) (time.Duration, bool) 
 	return d.tryGPUCueFX(s, now, false)
 }
 
-// tryGPUTurnVis accelerates full-screen voice-turn EQ bars and Orb visualizers on the GPU using a
-// cached ground+text texture (t0) and a tiny 128-byte 32x1 band texture (t1).
-func (d *Display) tryGPUTurnVis(s scene, now time.Time) (time.Duration, bool) {
-	if !turnShown(s) || s.eq == nil || s.press.on || s.showVideo || s.showCamera ||
+func gpuTurnVisBlocked(s scene) bool {
+	return !turnShown(s) || s.eq == nil || s.press.on || s.showVideo || s.showCamera ||
 		s.showVolume || s.volSlider.open || s.showSheet || s.showDrawer || s.showAlert ||
 		s.showNotification || s.showReminder || s.showAnnouncement || s.popup != nil ||
 		s.updateActive || s.bt.Pairing || s.pin.open || s.setupAsking || s.showVideoAsk ||
-		s.portal != nil || s.qrscan != nil || s.camtest != nil || s.showWifi || s.announceRecording {
+		s.portal != nil || s.qrscan != nil || s.camtest != nil || s.showWifi || s.announceRecording ||
+		s.streaming || s.listening || s.callOverPage() || s.addonPage != nil ||
+		s.ytapp != nil || s.custom.name != "" || s.showCast || s.appsPop || s.photoHide != nil
+}
+
+// tryGPUTurnVis accelerates full-screen voice-turn EQ bars and Orb visualizers on the GPU using a
+// cached ground+text texture (t0) and a tiny 128-byte 32x1 band texture (t1).
+func (d *Display) tryGPUTurnVis(s scene, now time.Time) (time.Duration, bool) {
+	if gpuTurnVisBlocked(s) {
 		d.gpuUI.resetTurnVis(d.dev)
 		return 0, false
 	}

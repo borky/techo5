@@ -159,7 +159,7 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 	optH, pad, titleH, gap := r.s(54), r.s(18), r.s(62), r.s(8)
 	n := len(pv.opts)
 	totalH := n * optH
-	if totalH > fxScrollMaxStripH {
+	if totalH > gpuMaxTexLimit(d.dev, fxScrollMaxStripH) {
 		return 0, false
 	}
 	optW := r.s(640)
@@ -206,8 +206,8 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 		underHash = hashRows(styleKey, image.Rectangle{}, image.Rectangle{}, surface(2), drows, dnote)
 		underExtra = fmt.Sprintf("%d", s.drawerScroll)
 	}
-	chromeKey := fmt.Sprintf("%s|%s|%s|%d|%d|%d|%v|%s|%v|%v|%x|%s",
-		styleKey, pickID, pv.title, sv.st.cat, s.drawerTab, r.under.gen, s.muted, s.linkDown, s.addonListening, s.unlitMute, underHash, underExtra)
+	chromeKey := fmt.Sprintf("%s|%s|%s|%d|%d|%d|%v|%s|%v|%v|%v|%x|%s",
+		styleKey, pickID, pv.title, sv.st.cat, s.drawerTab, r.under.gen, s.muted, s.linkDown, s.addonListening, s.unlitMute, s.micOffSaid(), underHash, underExtra)
 
 	// Build dimmed backdrop + picker card chrome once into t0.
 	ps := &d.gpuUI.picker
@@ -276,7 +276,7 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 		if canSub {
 			prevTexH = ps.stripTexH
 		}
-		texH := stripBucketH(totalH, prevTexH)
+		texH := stripBucketHLimit(totalH, prevTexH, gpuMaxTexLimit(d.dev, fxScrollMaxStripH))
 		stripRect := image.Rect(list.Min.X, 0, list.Max.X, texH)
 		if ps.stripImg == nil || ps.stripImg.Rect != stripRect {
 			ps.stripImg = image.NewRGBA(stripRect)
@@ -485,13 +485,14 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 	if d.dev.LiftBusy() {
 		everyMs, untilMs = 0, 0
 	}
-	if !d.dev.PresentFX(true, fxProgScroll, params, reads, everyMs, untilMs, top) {
+	nextCap, ok := d.presentFXModeB(s, gen, fxProgScroll, params, reads, everyMs, untilMs, top, ps.chromePortal, true, false, false)
+	if !ok {
 		return 0, false
 	}
-	r.clearGPUOverlays(ps.chromePortal, true)
-	d.gpuUI.clearCanvasFresh()
-	d.clockDrawn = ""
 	next := 500 * time.Millisecond
+	if nextCap > 0 && nextCap < next {
+		next = nextCap
+	}
 	if d.dev.LiftBusy() {
 		next = min(next, fxLiftPace)
 	}
@@ -506,7 +507,7 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 func (d *Display) tryGPULibraryScroll(s scene, now time.Time) (time.Duration, bool) {
 	if !s.showDash || s.dashMode != config.DashboardDrawn || s.dashLibrary == nil ||
 		s.dashLibrary.sheet.typing || s.dashLibrary.sheet.menu.open ||
-		s.showDrawer || s.showSheet || gpuBaseBlocked(s) ||
+		s.showDrawer || s.showSheet || gpuTakeoverBlocked(s) || s.ytapp != nil ||
 		s.eq != nil || s.showCamera || s.showAlert || s.showCalendar || s.showCast ||
 		s.showDeck || s.showRadar || s.showWeather || s.addonPage != nil || s.custom.name != "" {
 		d.gpuUI.resetLibrary(d.dev)
@@ -550,11 +551,11 @@ func (d *Display) tryGPULibraryScroll(s scene, now time.Time) (time.Duration, bo
 	}
 
 	// Build static library chrome (dimmed real dashboard backdrop + card + tab bars) once into t0.
-	chromeKey := fmt.Sprintf("libch|%v|%d|%d|%v|%d|%d|%d|%s|%s|%p|%v|%v|%v|%v|%v|%.1f|%v|%dx%d|%v|%s|%p|%v|%s|%v|%v",
+	chromeKey := fmt.Sprintf("libch|%v|%d|%d|%v|%d|%d|%d|%s|%s|%p|%v|%v|%v|%v|%v|%.1f|%v|%dx%d|%v|%s|%p|%v|%s|%v|%v|%v",
 		l.set, l.tab, len(l.stack), l.playing, l.audiobookSort,
 		s.drawn.Version, s.dashScroll, s.dashTiles, s.dashLayout, s.slideshow,
 		pal.bg, pal.card, pal.accent, pal.sub, pal.text, pal.rad, dark(), r.w, r.h, fk, sk, pack,
-		s.muted, s.linkDown, s.addonListening, s.unlitMute)
+		s.muted, s.linkDown, s.addonListening, s.unlitMute, s.micOffSaid())
 
 	pillDraw := func(zones *[]mediaZone, clip image.Rectangle) func(image.Rectangle, string, string, color.RGBA, color.RGBA, bool, int, int) {
 		return func(b image.Rectangle, icon, word string, fill, fg color.RGBA, off bool, kind, index int) {
@@ -597,7 +598,7 @@ func (d *Display) tryGPULibraryScroll(s scene, now time.Time) (time.Duration, bo
 		contentH += b.h
 	}
 	viewH := g.view.Dy()
-	if contentH <= viewH || contentH > dashMaxStripH(r.w) {
+	if contentH <= viewH || contentH > gpuMaxTexLimit(d.dev, dashMaxStripH(r.w)) {
 		ls.refusedKey = stripKey
 		ls.refusedGen = gen
 		return 0, false
@@ -835,14 +836,16 @@ func (d *Display) tryGPULibraryScroll(s scene, now time.Time) (time.Duration, bo
 	if d.dev.LiftBusy() {
 		everyMs, untilMs = 0, 0
 	}
-	if !d.dev.PresentFX(true, fxProgScroll, params, reads, everyMs, untilMs, top) {
+	nextCap, ok := d.presentFXModeB(s, gen, fxProgScroll, params, reads, everyMs, untilMs, top, ls.chromePortal, true, false, false)
+	if !ok {
 		return 0, false
 	}
-	r.clearGPUOverlays(ls.chromePortal, true)
-	d.gpuUI.clearCanvasFresh()
-	d.clockDrawn = ""
-	if d.dev.LiftBusy() {
-		return fxLiftPace, true
+	next := time.Second
+	if nextCap > 0 && nextCap < next {
+		next = nextCap
 	}
-	return time.Second, true
+	if d.dev.LiftBusy() {
+		next = min(next, fxLiftPace)
+	}
+	return next, true
 }

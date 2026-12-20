@@ -9,6 +9,7 @@ import (
 	"image/draw"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
 )
 
@@ -78,6 +79,11 @@ func (r *renderer) videoPage(s scene) (over image.Rectangle) {
 	if s.showVolume {
 		r.volumeBar(s)
 		over = over.Union(image.Rect(0, r.h-r.s(volumeBarH), r.w, r.h))
+	}
+	if s.updateActive && !s.ring.any() && s.call.Phase == phone.Idle {
+		over = r.dst.Rect
+	} else if dot := r.streamingDotRect(s); !dot.Empty() {
+		over = over.Union(dot)
 	}
 	return over
 }

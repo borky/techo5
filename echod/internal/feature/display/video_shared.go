@@ -233,6 +233,11 @@ type videoPainter struct {
 	keep bool
 	// id is the video (video.State.ID) the frame loop paints now, and lastID the one last came from.
 	id, lastID uint64
+	// overReady tracks whether the current video overlay controls in overRect are already uploaded
+	// to canvas_tex on helper generation overGen so subsequent frames skip redundant canvas_take().
+	overReady bool
+	overGen   uint64
+	overRect  image.Rectangle
 }
 
 // forStream readies the painter for video id. While the panel is kept for it (keep: an add-on's
@@ -263,18 +268,33 @@ func (p *videoPainter) blackFrame(dev *screen.Device) []byte {
 // (PresentMM21). The screen failing to show a hardware frame is the video's to handle (it goes on on the
 // cores), and what is shown meanwhile is the panel as it was.
 func (p *videoPainter) present(dev *screen.Device, fr *video.Frame, over image.Rectangle) error {
-	if fr.NV12 == nil {
+	nv12 := video.NV12For(fr)
+	if nv12 == nil {
+		p.overReady = false
 		return dev.PresentFrame(fr.Pix, over)
 	}
-	err := dev.PresentMM21(fr.Pix, *fr.NV12, over)
-	if err != nil {
-		video.Get().HWPresentFailed(fr)
+	mm := *nv12
+	gen := dev.GPUFXGen()
+	if p.overReady && gen != 0 && p.overGen == gen && !over.Empty() && p.overRect == over && dev.GPUCaps().VideoSkipOverlay() {
+		mm.SkipOverlay = true
 	}
-	return err
+	err := dev.PresentMM21(fr.Pix, mm, over)
+	if err != nil {
+		p.overReady = false
+		video.Get().HWPresentFailed(fr)
+		return err
+	}
+	if !over.Empty() && gen != 0 {
+		p.overReady, p.overGen, p.overRect = true, gen, over
+	} else {
+		p.overReady = false
+	}
+	return nil
 }
 
 // drop gives back the frame kept for the panel once the video page is gone.
 func (p *videoPainter) drop() {
+	p.overReady = false
 	if p.last != nil {
 		video.Get().Done(p.last)
 		p.last = nil
@@ -287,6 +307,7 @@ func (p *videoPainter) drop() {
 func (p *videoPainter) paint(ctx context.Context, dev *screen.Device, poke <-chan struct{}, wait time.Duration, over image.Rectangle) {
 	deadline := time.Now().Add(wait)
 	redraw := true
+	p.overReady = false
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {
@@ -446,10 +467,12 @@ const (
 // still puts the kept frame up again with the canvas's over drawn on it, or black under it with none:
 // the waiting view (streamWaitLocked). Its frame's decoder may be gone: a failure is only logged.
 func (p *videoPainter) still(dev *screen.Device, over image.Rectangle) {
+	p.overReady = false
 	var err error
-	switch fr := p.last; {
-	case fr != nil && fr.NV12 != nil:
-		err = dev.PresentMM21(fr.Pix, *fr.NV12, over)
+	fr := p.last
+	switch nv12 := video.NV12For(fr); {
+	case fr != nil && nv12 != nil:
+		err = dev.PresentMM21(fr.Pix, *nv12, over)
 	case fr != nil:
 		err = dev.PresentFrame(fr.Pix, over)
 	default:
