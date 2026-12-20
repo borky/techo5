@@ -67,6 +67,7 @@ type Feature struct {
 	// running is whether a phone launched the app since the receiver came on: the DIAL status says so.
 	running    bool
 	generation uint64 // invalidate in-flight launches on Forget or switch-off
+	authGen    uint64 // bumped on account sign-in/switch/sign-out to invalidate in-flight opens
 	// sess is the Lounge session open now, for what the player does to be told to the phones.
 	sess *session
 

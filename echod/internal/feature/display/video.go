@@ -12,6 +12,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/ytapp"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
 )
 
@@ -79,6 +80,10 @@ func (d *Display) videoScene(s *scene, now time.Time) {
 	// DLNA renderer, which have locks of their own.
 	route := videoSeekRoute(st)
 	fit := up && !panelStream && videoFittableNow(st)
+	badge := d.videoDragNotice()
+	if badge == "" {
+		badge = ytapp.SkipNotice()
+	}
 	d.mu.Lock()
 	if up && !st.Stream {
 		// Add-on video.stream reports its own errors over the add-on API; never latch d.videoTried
@@ -94,6 +99,7 @@ func (d *Display) videoScene(s *scene, now time.Time) {
 	s.videoFit = fit
 	// The bar to seek on, for a video somebody can move through, showing the place a finger is choosing.
 	s.videoSeek = d.seekShowLocked(route, st.Pos, now)
+	s.videoBadge = badge
 	s.videoLive = s.showVideo && up && st.Frames
 	s.videoHeld, s.videoKeep = d.streamHeldLocked(st.ID, panelStream && s.showVideo, s.videoLive, now)
 	if held, view := d.streamWaitLocked(st, panelStream && s.showVideo, now); held || view {
@@ -138,6 +144,9 @@ func (d *Display) videoGesture(g touch.Gesture) {
 		d.mu.Unlock()
 		return
 	}
+	if d.swallowVideoDrag(g) {
+		return
+	}
 	// The bar to seek on, while the controls are up (videoBarUp): a finger on it is its, and keeps them
 	// up. With the controls away, a tap on where the bar was brings them back, as anywhere else.
 	if d.videoBarUp(video.Get().State()) && d.seekGesture(g) {
@@ -145,6 +154,10 @@ func (d *Display) videoGesture(g touch.Gesture) {
 		return
 	}
 	switch g.Kind {
+	case touch.SwipeLeft:
+		d.videoStepSeek(-videoSwipeStep)
+	case touch.SwipeRight:
+		d.videoStepSeek(+videoSwipeStep)
 	case touch.SwipeDown:
 		if video.Get().State().Stream {
 			return // an add-on's video: the swipe from the top edge (panelContact) leaves it

@@ -40,15 +40,16 @@ const (
 	drawerCall     = 3
 	drawerTodo     = 4 // only while lists are chosen (config.Todo)
 	drawerAddons   = 5 // only while an add-on with a page runs (addon_screen.go)
+	drawerYouTube  = 6 // only while standalone YouTube app is enabled (ytapp_settings_fork.go, fork-only)
 )
 
 func (p *paint) drawerW() int {
-	// Five tabs need the room "Announce" has with four, and six as much again.
-	return p.s(drawerWBase + drawerTodoExtra*max(len(shownTabs())-len(drawerTabs), 0))
+	// Five tabs need the room "Announce" has with four, and six as much again (clamped to panel width).
+	return min(p.s(drawerWBase+drawerTodoExtra*max(len(shownTabs())-len(drawerTabs), 0)), p.w-2*p.cardIn())
 }
 func (p *paint) drawerEdge() int { return p.s(drawerEdgeBase) }
 func (p *paint) drawerSeg() int {
-	return p.s(drawerSegBase + drawerTodoExtra*max(len(shownTabs())-len(drawerTabs), 0))
+	return min(p.s(drawerSegBase+drawerTodoExtra*max(len(shownTabs())-len(drawerTabs), 0)), p.drawerW()-p.s(100))
 }
 
 // drawerTodoExtra is how much wider the drawer and its strip are with the To-do tab beside the other four.
@@ -73,6 +74,9 @@ func shownTabIDs() []int {
 	if len(drawerTiles()) > 0 {
 		ids = append(ids, drawerAddons)
 	}
+	if ytappDrawerTabEnabled() {
+		ids = append(ids, drawerYouTube)
+	}
 	return ids
 }
 
@@ -91,6 +95,8 @@ func tabName(id int) string {
 		return "To-do"
 	case drawerAddons:
 		return "Add-ons"
+	case drawerYouTube:
+		return "YouTube"
 	}
 	return drawerTabs[id]
 }
@@ -102,6 +108,8 @@ func tabLabel(id int) string {
 		return tr("drawer_todo")
 	case drawerAddons:
 		return tr("drawer_addons")
+	case drawerYouTube:
+		return tr("ytapp_drawer_tab")
 	}
 	return drawerTabLabels()[id]
 }

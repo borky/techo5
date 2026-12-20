@@ -116,6 +116,55 @@ files it touches, so it can be carried across upstream updates.
     that cast once stays paired through YouTube. The phone discovers it over IPv4 SSDP only, so an
     IPv6-only Wi-Fi never finds it. Tried on an Echo Show 5 1st gen (v1.6.70).
 
+- **Standalone multi-user YouTube app & signed-in Cast** (on `develop`). Adds an optional,
+  on-device native YouTube app for rectangular screen devices (Show 5/8, ThinkSmart, Skylight;
+  excluded on Dot, Spot, and Panel via `//go:build !dot && !spot && !panel`) with multi-account
+  YouTube TV OAuth QR sign-in, 1-tap profile switching, live search autocomplete + translucent
+  bottom overlay keyboard, signed-in Lounge Cast binding (`obfuscatedGaiaId` + Bearer auth), and
+  Phase 3 GPU 60 fps scrolling.
+  - *How:*
+    - *Auth & multi-user store (`echod/internal/feature/ytapp/`):* discovers YouTube TV's public
+      OAuth client from `youtube.com/tv` `base-js` (with optional custom Google Cloud TV client
+      ID/secret fallback on the setup page), runs OAuth 2.0 Device Authorization Grant (QR code +
+      code at `google.com/device`), fetches display name / handle / avatar / `obfuscatedGaiaId`
+      via TVHTML5 `youtubei/v1/account/accounts_list` (with `account_menu` fallback and automatic
+      startup backfill for incomplete profiles), and stores profiles privately in `ytapp.json`
+      (mode `0600`). Tokens, codes, GAIA IDs, search queries and video IDs never cross into logs.
+    - *Signed-in Cast (`echod/internal/feature/ytcast/auth_fork.go`, `lounge.go`, `resolve.go`):*
+      when the YouTube app is enabled and a profile is active, `ytcast` attaches `Authorization:
+      Bearer` and `obfuscatedGaiaId` to Lounge sessions (re-binding on profile switch without
+      stopping active playback) and tries authenticated `TVHTML5` stream resolution first before
+      falling back to anonymous clients.
+    - *Native UI, SmartTube-style AdBlock / SponsorBlock / DeArrow & Phase 3 GPU 60 fps scroll
+      (`ytapp_*_fork.go`, `gpu_ytapp_fork.go`, `enhancements_fork.go`, `video_seek_drag_fork.go`):*
+      toggled under **Settings → Connections** (off by default); adds a **YouTube** tab to the
+      right-edge drawer when enabled. Features Home / Subscriptions / Playlists / History / Search
+      tabs (with playlist drill-down + Play all, and full music/shorts/livestream lockup parsing),
+      bounded 16:9 thumbnail + circular avatar LRU cache (`ytapp_pics_fork.go`, 120 imgs / 16 MB),
+      live autocomplete suggestion chips over search results with a fully device-themed
+      semi-transparent bottom overlay keyboard, 1-tap Profile Switcher (plus Guest mode and 2-tap
+      remove), QR Add Account modal, left-edge-only exit swipe (middle swipes swallowed),
+      presence/idle-dim + night awake hold while open, SmartTube-style **AdBlock** (feed/playlist
+      ad container & sponsored-card pruning + stream ad-URL filter), privacy-preserving 4-char
+      SHA-256 prefix **SponsorBlock** auto-skip (for both standalone app & Cast videos, with skip
+      toast) and async **DeArrow** clean titles, all managed inside the YouTube app's modular
+      scrollable Options menu (`ytapp_options_fork.go`, keeping Settings → Connections minimal),
+      live horizontal drag-to-seek over fullscreen video, and Phase 3 60 fps Mali-T720 scrolling
+      reusing `fxProgScroll` with a bucketed lazy viewport-first grid strip (`fxOwnerYTApp`).
+  - *Why fork-only:* depends on YouTube TV's undocumented OAuth/InnerTube/autocomplete endpoints
+    and fork-only `OP_FX_*` GPU scrolling.
+  - *Turn it on:* on the device, **Settings → Connections → YouTube app** (or the setup page's
+    YouTube card; off by default).
+  - *Files:* new `echod/internal/feature/ytapp/`, `echod/internal/feature/ytcast/auth_fork.go`,
+    `echod/internal/feature/display/ytapp_settings_fork.go`, `ytapp_settings_other_fork.go`,
+    `ytapp_other_fork.go`, `ytapp_pics_fork.go`, `ytapp_sheet_fork.go`, `ytapp_draw_fork.go`,
+    `ytapp_options_fork.go`, `gpu_ytapp_fork.go`, `video_seek_drag_fork.go`, `ytapp_test.go`,
+    `echod/internal/feature/setup/ytapp_show_fork.go`, `ytapp_other_fork.go`; minimal hooks in
+    `component/all/fork.go`, `ytcast/feature.go`, `lounge.go`, `play.go`, `resolve.go`,
+    `display/display.go`, `render.go`, `cast.go`, `sheet.go`, `render_drawer.go`, `drawer.go`,
+    `video.go`, `render_video.go`, `gpu_edge_fork.go`, `gpu_ui_fork.go`, `setup/ytcast_show.go`,
+    and `locale/text_fork.go`.
+
 - **GPU UI acceleration & display rendering speedups** (on `develop`). Uses `techo5-gpu`'s
   `OP_FX_*` shader engine for 60 fps list scrolling, tab/section switching, drawer slide-in, drawn
   dashboard scrolling, voice-turn Cue light, Glow/Flip clocks and 30 fps weather animations,

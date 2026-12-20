@@ -292,6 +292,7 @@ type Display struct {
 	dashAlarm     *alarmSheet           // the alarm sheet, while it is up
 	dashVacuum    *vacuumSheet          // the vacuum sheet (the Tessera page's), while it is up
 	dashLibrary   *librarySheet         // the music library, while it is up
+	ytapp         ytAppState            // standalone YouTube app (ytapp_sheet_fork.go, fork-only)
 	sheetSent     sliderSent            // what a sheet's slider last sent, while a finger moves it
 	dashHolds     bool                  // the drawn dashboard is up, and wants a finger held still reported
 	clockHolds    bool                  // the plain clock is up and Hold on the clock is on (gesture_hold.go)
@@ -338,6 +339,7 @@ type Display struct {
 	// gpuUI holds fork-only OP_FX_* GPU compositor state (gpu_ui_fork.go).
 	gpuUI     gpuUIState
 	edgeSwipe edgeSwipeState
+	videoDrag videoDragState
 	// appsPop is a panel's apps list open over the clock, from a tap on it (tablet_apps_panel.go).
 	appsPop bool
 	// appsPopAt is when the apps list was last opened or touched; it closes appsPopFor after.
@@ -729,6 +731,7 @@ func build() *Display {
 	touch.Get().Gestures.Listen(touchHeld(d.gesture))
 	touch.Get().Contacts.Listen(touchHeld(d.panelContact))
 	touch.Get().Contacts.Listen(touchHeld(d.edgeSwipeContact))
+	touch.Get().Contacts.Listen(touchHeld(d.videoDragContact))
 	touch.Get().Landed.Listen(touchHeld(d.fingerLanded))
 	touch.Get().Down.Listen(touchHeld(d.fingerDown))
 	touch.Get().Down.Listen(func(down bool) {
@@ -798,6 +801,7 @@ func build() *Display {
 	talkback.Get().Changed.Listen(func(struct{}) { d.wake() })
 	alarm.Get().Changed.Listen(func(struct{}) { d.wake() })
 	remind.Get().Changed.Listen(func(struct{}) { d.wake() })
+	d.ytappInit()
 	announce.Get().PopupDismissed.Listen(func(m announce.Message) { d.popupDismissedElsewhere(m.ID, time.Now()) })
 	notify.Get().Changed.Listen(func(struct{}) { d.wake() })
 	notify.SetNight(nightNow)
@@ -1260,6 +1264,7 @@ func (d *Display) changed(s voice.State) {
 	d.standinDropped(standin, standinClosed)
 	if goHome {
 		dashboard.Get().ClearOverride()
+		d.closeYouTube()
 	}
 	if newTurn {
 		resetAddonTurnPhase()
@@ -1834,6 +1839,13 @@ func (d *Display) gesture(g touch.Gesture) {
 	// An add-on's page, the same way (addon_screen.go).
 	if d.addonPageShowing() {
 		d.addonGesture(g)
+		d.wake()
+		return
+	}
+	// Standalone YouTube app (ytapp_sheet_fork.go, fork-only): only intercept gestures when the
+	// last drawn frame actually showed the YouTube page (never over a camera or other overlay).
+	if d.ytappShowing() && !d.sheetUp() && d.r != nil && d.r.ytappDrawn.Load() {
+		d.ytappGesture(g)
 		d.wake()
 		return
 	}
@@ -2659,7 +2671,7 @@ func (d *Display) night(now time.Time, on bool, view voice.State) bool {
 		// A page Home Assistant asked for keeps it while it is up (askedAtNight).
 		active := updateVisible || view.Phase != "idle" ||
 			now.Sub(touched) < nightIdle || now.Sub(viewAt) < nightIdle ||
-			video.Get().State().Active() || d.panelActive() || asked
+			video.Get().State().Active() || d.panelActive() || asked || d.ytappShowing()
 		// Something playing is not somebody using the screen. At night it is rain or music to sleep
 		// to, and it kept a guest room's screen at full brightness all night.
 		if !lift && active {
@@ -3395,7 +3407,7 @@ func (d *Display) frame() (next time.Duration) {
 	d.mu.Unlock()
 	busy := updateVisible || view.Phase != "idle" || call.Phase != phone.Idle || ring.any() || reminding || sheetUp || pinIsOpen() ||
 		d.wakeLight(now) > 0 || d.popupUp() != nil || asksAtDevice() || wifiUp || camUp || video.Get().State().Active() ||
-		d.panelActive() || keepawake.Held() || d.alarmUrgent()
+		d.panelActive() || keepawake.Held() || d.alarmUrgent() || d.ytappShowing()
 	if d.coverTick(on) { // the night may have lit the panel under a closed cover
 		d.mu.Lock()
 		on = d.on
@@ -3766,14 +3778,15 @@ func (d *Display) frame() (next time.Duration) {
 	d.castAsked(&s)
 	d.castScene(&s, s.showSheet || ring.any() || s.callPageUp())
 	d.addonScene(&s, now)
+	d.ytappScene(&s)
 	d.deckScene(&s, now)
 	d.customScene(&s, now)
 	// A call drawn over the page leaves the page as it was: the dashboard, the photos, the
 	// screensaver.
-	d.dashScene(&s, s.showSheet || ring.any() || s.callPageUp() || s.showCast)
+	d.dashScene(&s, s.showSheet || ring.any() || s.callPageUp() || s.showCast || s.ytapp != nil)
 	boring := s.phase == "idle" && !s.callPageUp() && !ring.any() && !s.bt.Pairing &&
 		!s.showWifi && !s.showSheet && !s.showCamera && !s.showRadar && !s.showWeather && !s.showCalendar && !s.showAlert && !s.nowPlaying &&
-		!s.showDash && !s.showCast && !s.showDeck && s.custom.name == "" && s.addonPage == nil
+		!s.showDash && !s.showCast && !s.showDeck && s.custom.name == "" && s.addonPage == nil && s.ytapp == nil
 	// A browser waiting to be let in is a page of its own, over whatever is on the screen: asking for
 	// the setup page is done from the settings screen, so the answer has to reach somebody who is
 	// still standing in it. It was set only on the idle page once, and the press could not be given

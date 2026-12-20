@@ -195,3 +195,35 @@ func TestChooseMuxed(t *testing.T) {
 		t.Fatal("chooseMuxed picked a URL-less, non-avc1, non-mp4a or sound-alone format")
 	}
 }
+
+func TestAdBlockRejectsAdStreamURLs(t *testing.T) {
+	for _, u := range []string{
+		"https://googleads.g.doubleclick.net/pagead/id",
+		"https://rr1.googlevideo.com/videoplayback?adformat=15_2_1",
+		"https://rr1.googlevideo.com/videoplayback?expire=1&oad=5200",
+	} {
+		if !isAdStreamURL(u) {
+			t.Errorf("isAdStreamURL(%q) = false, want true", u)
+		}
+	}
+	if isAdStreamURL("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=18") {
+		t.Error("clean googlevideo URL flagged as ad")
+	}
+
+	tracks := []mp4Track{
+		{URL: "https://googleads.g.doubleclick.net/pagead/video.mp4", MimeType: `video/mp4; codecs="avc1.64001f, mp4a.40.2"`, Height: 720, FPS: 30},
+		{URL: "https://rr1.googlevideo.com/videoplayback?itag=18", MimeType: `video/mp4; codecs="avc1.42001E, mp4a.40.2"`, Height: 360, FPS: 30},
+	}
+	got, ok := chooseMuxed(tracks)
+	if !ok || got.Height != 360 {
+		t.Fatalf("chooseMuxed = (%+v, %v), want clean 360p stream (skipping 720p ad URL)", got, ok)
+	}
+
+	// Disabling AdBlock via RegisterAdBlockChecker allows stream fallback through.
+	t.Cleanup(func() { RegisterAdBlockChecker(nil) })
+	RegisterAdBlockChecker(func() bool { return false })
+	gotOff, ok := chooseMuxed(tracks)
+	if !ok || gotOff.Height != 720 {
+		t.Fatalf("chooseMuxed with AdBlock off = (%+v, %v), want 720p stream", gotOff, ok)
+	}
+}

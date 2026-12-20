@@ -508,3 +508,63 @@ func TestVideoPlayingSendsNowPlayingAndState(t *testing.T) {
 		t.Errorf("nowPlaying: %v", out[0].fields)
 	}
 }
+
+// Opus protocol fixes: playerParams is read and echoed in nowPlaying (falling back to params),
+// and seekTo prefers currentTime over newTime.
+func TestSeekCurrentTimeAndPlayerParams(t *testing.T) {
+	screen := &testScreen{}
+	f, s := telling(t, screen)
+
+	f.pb.mu.Lock()
+	f.setPlaylist(map[string]string{
+		"videoId":      "aaaaaaaaaaa",
+		"videoIds":     "aaaaaaaaaaa",
+		"listId":       "RD1",
+		"playerParams": "pp-token-1",
+	})
+	np := f.nowPlaying(stPlaying, 5*time.Second, 60*time.Second)
+	f.pb.mu.Unlock()
+	if np.fields["playerParams"] != "pp-token-1" || np.fields["params"] != "pp-token-1" {
+		t.Fatalf("nowPlaying playerParams/params = %q/%q, want pp-token-1", np.fields["playerParams"], np.fields["params"])
+	}
+	_ = told(s)
+
+	// Ended video in queue + seekTo: newTime is preferred over currentTime, and currentTime works as fallback.
+	f.pb.mu.Lock()
+	f.pb.id, f.pb.vid, f.pb.ended = "aaaaaaaaaaa", 0, true
+	f.pb.queue, f.pb.index = []string{"aaaaaaaaaaa"}, 0
+	var startedAt time.Duration
+	f.pb.player = &recordingStartPlayer{onPlay: func(req video.Request) { startedAt = req.Start }}
+	f.pb.resolve = func(context.Context, string) (stream, error) {
+		return stream{url: "https://example.test/v.mp4", dur: 120 * time.Second}, nil
+	}
+	f.command(message{name: "seekTo", args: []json.RawMessage{json.RawMessage(`{"currentTime":"42","newTime":"10"}`)}})
+	f.pb.mu.Unlock()
+	f.pb.lookups.Wait()
+	if startedAt != 10*time.Second {
+		t.Fatalf("seekTo started at %v, want 10s (newTime over currentTime)", startedAt)
+	}
+	f.pb.mu.Lock()
+	f.pb.id, f.pb.vid, f.pb.ended = "aaaaaaaaaaa", 0, true
+	f.command(message{name: "seekTo", args: []json.RawMessage{json.RawMessage(`{"currentTime":"42"}`)}})
+	f.pb.mu.Unlock()
+	f.pb.lookups.Wait()
+	if startedAt != 42*time.Second {
+		t.Fatalf("seekTo fallback started at %v, want 42s (currentTime fallback)", startedAt)
+	}
+}
+
+type recordingStartPlayer struct {
+	onPlay func(video.Request)
+}
+
+func (p *recordingStartPlayer) Play(req video.Request) (uint64, error) {
+	if p.onPlay != nil {
+		p.onPlay(req)
+	}
+	return 1, nil
+}
+func (*recordingStartPlayer) StopID(uint64)      {}
+func (*recordingStartPlayer) PauseID(uint64)     {}
+func (*recordingStartPlayer) ResumeID(uint64)    {}
+func (*recordingStartPlayer) State() video.State { return video.State{} }

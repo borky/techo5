@@ -80,6 +80,11 @@ func (d *Display) drawerGesture(g touch.Gesture) {
 		case zoneDone:
 			d.closeDrawer()
 		case zoneTab:
+			if z.opt == drawerYouTube {
+				d.closeDrawer()
+				d.openYouTube()
+				return
+			}
 			d.mu.Lock()
 			d.drawerTab, d.drawerScroll, d.drawerPick = z.opt, 0, ""
 			d.mu.Unlock()

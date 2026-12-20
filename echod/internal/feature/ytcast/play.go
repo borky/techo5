@@ -128,7 +128,11 @@ func (f *Feature) setPlaylist(fl map[string]string) {
 	}
 	start := seconds(fl["currentTime"])
 	f.pb.queue, f.pb.index, f.pb.list = queue, index, fl["listId"]
-	f.pb.ctt, f.pb.params = fl["ctt"], fl["params"]
+	params := fl["playerParams"]
+	if params == "" {
+		params = fl["params"]
+	}
+	f.pb.ctt, f.pb.params = fl["ctt"], params
 	if len(queue) == 0 {
 		f.stopOwn()
 		return
@@ -141,7 +145,9 @@ func (f *Feature) setPlaylist(fl map[string]string) {
 func (f *Feature) updatePlaylist(fl map[string]string) {
 	queue := splitIDs(fl["videoIds"])
 	f.pb.queue, f.pb.list = queue, fl["listId"]
-	if v, ok := fl["params"]; ok {
+	if v, ok := fl["playerParams"]; ok {
+		f.pb.params = v
+	} else if v, ok := fl["params"]; ok {
 		f.pb.params = v
 	}
 	if v, ok := fl["ctt"]; ok {
@@ -270,6 +276,7 @@ func (f *Feature) playIndex(index int, start time.Duration) {
 		}
 		f.pb.vid = vid
 		f.pb.dur = s.dur
+		notifyVideoObserver(id, vid)
 		// What the player said before the video was known as the phones' (a start that failed at
 		// once) is looked at now.
 		f.videoChangedLocked()
@@ -426,6 +433,7 @@ func (f *Feature) nowPlaying(state int, pos, dur time.Duration) outgoing {
 		fl["ctt"] = f.pb.ctt
 	}
 	if f.pb.params != "" {
+		fl["playerParams"] = f.pb.params
 		fl["params"] = f.pb.params
 	}
 	if state == stPlaying || state == stPaused {
@@ -521,14 +529,19 @@ func (f *Feature) command(m message) {
 			f.pb.player.PauseID(st.ID)
 		}
 	case "seekTo":
+		// Lounge seekTo sends target position in newTime; fall back to currentTime if absent.
+		seekStr := fl["newTime"]
+		if seekStr == "" {
+			seekStr = fl["currentTime"]
+		}
+		to := seconds(seekStr)
 		st, ok := f.ours()
 		if !ok {
 			if f.pb.ended && f.upInQueue() {
-				f.playIndex(f.pb.index, seconds(fl["newTime"]))
+				f.playIndex(f.pb.index, to)
 			}
 			return
 		}
-		to := seconds(fl["newTime"])
 		if err := video.Get().Seek(st.ID, to); err != nil {
 			slog.Info("ytcast: a seek was not made", "reason", failure(err))
 			return

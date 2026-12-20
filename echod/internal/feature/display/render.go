@@ -213,6 +213,7 @@ type scene struct {
 	addonPage *addonPageView
 	addonFace *addonFaceView
 	addonCard *addonCardView
+	ytapp     *ytAppView // standalone YouTube app (ytapp_draw_fork.go, fork-only)
 	deck      deckView
 
 	// alerts are the weather alerts at home and nearby (the clock's badge, the rain map's pills and
@@ -393,6 +394,7 @@ type scene struct {
 	videoSkip     bool
 	videoSeek     seekView
 	videoFit      bool
+	videoBadge    string // live drag-seek timestamp or SponsorBlock skip toast (fork-only)
 	showVideoAsk  bool
 	videoAsk      videoAsk
 
@@ -482,6 +484,9 @@ type renderer struct {
 	// what of the canvas goes over the picture (render_video.go).
 	videoZones []videoZone
 	videoOver  image.Rectangle
+	ytZones    ytAppZones  // standalone YouTube app tap regions (ytapp_draw_fork.go, fork-only)
+	ytappDrawn atomic.Bool // true only when the last completed frame drew the YouTube app
+	ytappNext  bool
 	// seekBars is the bar to seek on that a page drew, the video's or Now Playing's (seekbar.go).
 	seekBars seekBars
 
@@ -780,6 +785,8 @@ func (r *renderer) draw(s scene) {
 	// every tap found it false, put the list away and went to the clock under it, which opened it again.
 	r.appsNext = false
 	defer func() { r.appsDrawn.Store(r.appsNext) }()
+	r.ytappNext = false
+	defer func() { r.ytappDrawn.Store(r.ytappNext) }()
 	r.useFont()
 	r.marked, r.footAt, r.lcarsDrawn = false, 0, false
 	r.flipSlots = [5]flipCardSlot{}
@@ -805,6 +812,11 @@ func (r *renderer) draw(s scene) {
 
 	// Where an add-on's page or card was is nothing to tap once something else is drawn there.
 	r.addonClear(s)
+	if s.ytapp == nil {
+		r.zmu.Lock()
+		r.ytZones = ytAppZones{}
+		r.zmu.Unlock()
+	}
 	if !s.showDeck {
 		// Where the deck's buttons were is nothing to tap once something else is drawn there.
 		r.zmu.Lock()
@@ -1007,6 +1019,14 @@ func (r *renderer) draw(s scene) {
 	}
 	if s.addonPage != nil {
 		r.addonPage(s)
+		if s.showVolume {
+			r.volumeBar(s)
+		}
+		return
+	}
+	if s.ytapp != nil {
+		r.ytappNext = true
+		r.ytappPage(s)
 		if s.showVolume {
 			r.volumeBar(s)
 		}

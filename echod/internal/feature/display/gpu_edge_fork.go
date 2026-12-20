@@ -60,7 +60,7 @@ func isCleanOpenDrawer(p pageID) bool {
 
 // edgeSwipeBlockedOutsideMu checks overlays/pages not represented in pageID without holding d.mu.
 func (d *Display) edgeSwipeBlockedOutsideMu(now time.Time) bool {
-	return d.panelActive() || d.volumeSliderUp() || d.addonPageShowing() || d.firstRunActive() ||
+	return d.panelActive() || d.volumeSliderUp() || d.addonPageShowing() || d.ytappShowing() || d.firstRunActive() ||
 		d.portalViewAt(now) != nil || d.noticeHeld() || d.answerUp(now) || d.ringing(now).any()
 }
 

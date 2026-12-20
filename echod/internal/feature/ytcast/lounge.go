@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +50,11 @@ type session struct {
 	received bool // first message on the poll, not merely a successful bind
 	device   string
 	token    string
+	gaia     string
+	signedIn bool
+	authGen  uint64
+	bindMsgs []message // initial messages returned in the bind response, handled once run() starts
+	stop     context.CancelFunc
 
 	// ctx is the session's: what is sent on it ends with it.
 	ctx context.Context
@@ -117,6 +123,9 @@ func (f *Feature) lounge(ctx context.Context) {
 		if s.received {
 			wait = 2 * time.Second
 		}
+		if s.signedIn && errors.Is(err, errToken) {
+			_, _, _ = refreshAuth(ctx)
+		}
 		slog.Info("ytcast: lounge session ended, opening another", "stage", "poll", "reason", failure(err), "again in", wait)
 		if !f.waitForRetry(ctx, wait, err) {
 			return
@@ -124,9 +133,40 @@ func (f *Feature) lounge(ctx context.Context) {
 	}
 }
 
+// authChanged wakes and re-binds the active Lounge session when the user signs in, switches
+// profile, or signs out in feature/ytapp, without stopping any playing video.
+func (f *Feature) authChanged() {
+	f.mu.Lock()
+	f.authGen++
+	s := f.sess
+	var stop context.CancelFunc
+	if s != nil {
+		stop = s.stop
+	}
+	select {
+	case f.retry <- struct{}{}:
+	default:
+	}
+	f.mu.Unlock()
+	if stop != nil {
+		slog.Info("ytcast: account changed, re-binding lounge session")
+		stop()
+	}
+}
+
+func attachAuth(ctx context.Context, req *http.Request) {
+	if tok, _, ok := currentAuth(ctx); ok && tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+}
+
 // open makes sure the screen has an id and a token, and binds a session with them.
 func (f *Feature) open(ctx context.Context) (*session, string, error) {
+	f.mu.Lock()
+	agen := f.authGen
+	f.mu.Unlock()
 	screen, secret, device := f.ids()
+	_, gaia, signedIn := currentAuth(ctx)
 	// Legacy ids cannot be upgraded in place. Replace the pair only after a valid answer.
 	if screen == "" || secret == "" {
 		id, key, err := screenID(ctx)
@@ -142,8 +182,11 @@ func (f *Feature) open(ctx context.Context) (*session, string, error) {
 	if err != nil {
 		return nil, "token", err
 	}
-	s := &session{f: f, screen: screen, secret: secret, device: device, token: token, rid: 41000 + rand.IntN(9000)}
+	s := &session{f: f, screen: screen, secret: secret, device: device, token: token, gaia: gaia, signedIn: signedIn, authGen: agen, rid: 41000 + rand.IntN(9000)}
 	if err := s.bind(ctx); err != nil {
+		if signedIn && errors.Is(err, errToken) {
+			_, _, _ = refreshAuth(ctx)
+		}
 		return nil, "bind", err
 	}
 	return s, "", nil
@@ -152,6 +195,7 @@ func (f *Feature) open(ctx context.Context) (*session, string, error) {
 // screenID asks YouTube for a new screen id.
 func screenID(ctx context.Context) (string, string, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, loungeURL+"/pairing/generate_screen_id?enable_screen_id_secret_generation=true", nil)
+	attachAuth(ctx, req)
 	b, err := request(loungeClient, req)
 	if err != nil {
 		return "", "", err
@@ -173,6 +217,7 @@ func loungeToken(ctx context.Context, screen string) (string, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/pairing/get_lounge_token_batch",
 		strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	attachAuth(ctx, req)
 	b, err := request(loungeClient, req)
 	if err != nil {
 		return "", err
@@ -208,6 +253,7 @@ func (s *session) register(ctx context.Context, code string) error {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/pairing/register_pairing_code",
 		strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	attachAuth(ctx, req)
 	_, err := request(loungeClient, req)
 	return err
 }
@@ -288,7 +334,7 @@ func (s *session) params(kind string) url.Values {
 	v := url.Values{
 		"device":           {"LOUNGE_SCREEN"},
 		"id":               {s.device},
-		"obfuscatedGaiaId": {""},
+		"obfuscatedGaiaId": {s.gaia},
 		"name":             {friendlyName()},
 		"app":              {"lb-v4"},
 		"theme":            {"cl"},
@@ -338,6 +384,7 @@ func (s *session) bind(ctx context.Context) error {
 	s.mu.Unlock()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/bc/bind?"+q, strings.NewReader("count=0"))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	attachAuth(ctx, req)
 	b, err := request(loungeClient, req)
 	if err != nil {
 		return err
@@ -347,10 +394,11 @@ func (s *session) bind(ctx context.Context) error {
 		return err
 	}
 	s.take(msgs)
+	s.bindMsgs = msgs
 	if s.sid == "" || s.gsid == "" {
 		return errors.New("no session ids in the answer")
 	}
-	slog.Info("ytcast: lounge session open")
+	slog.Info("ytcast: lounge session open", "signedIn", s.signedIn, "hasGaia", s.gaia != "")
 	return nil
 }
 
@@ -360,8 +408,13 @@ func (s *session) run(ctx context.Context) error {
 	rctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s.ctx = rctx
+	s.stop = cancel
 	s.out = make(chan []outgoing, 32)
 	s.f.mu.Lock()
+	if s.f.authGen != s.authGen {
+		s.f.mu.Unlock()
+		return errGone
+	}
 	s.f.sess = s
 	clearLaunches(s.f.retry)
 	s.f.mu.Unlock()
@@ -374,6 +427,12 @@ func (s *session) run(ctx context.Context) error {
 	}()
 	go s.sender(rctx)
 	go s.f.keepTelling(rctx)
+	// Dispatch any initial messages that arrived in the bind response (such as loungeStatus,
+	// getNowPlaying, getDiscoveryDeviceId) now that s.out and f.sess are active.
+	for _, m := range s.bindMsgs {
+		s.handle(m)
+	}
+	s.bindMsgs = nil
 	go func() {
 		for {
 			select {
@@ -417,6 +476,7 @@ func (s *session) poll(ctx context.Context) (int, error) {
 	idle := time.AfterFunc(quiet, cancel)
 	defer idle.Stop()
 	req, _ := http.NewRequestWithContext(pctx, http.MethodGet, loungeURL+"/bc/bind?"+q, nil)
+	attachAuth(ctx, req)
 	resp, err := pollClient.Do(req)
 	if err != nil {
 		return 0, err
@@ -502,6 +562,7 @@ func (s *session) send(ctx context.Context, out ...outgoing) error {
 	s.mu.Unlock()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, loungeURL+"/bc/bind?"+q, strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	attachAuth(ctx, req)
 	if _, err := request(loungeClient, req); err != nil {
 		return err
 	}
@@ -527,9 +588,13 @@ func (s *session) handle(m message) {
 	case "noop", "c", "S":
 		return
 	case "loungeStatus":
-		n := remotes(m.fields()["devices"])
+		fl := m.fields()
+		n, matchStatuses, uiFlag := inspectLoungeDevices(fl["devices"])
+		if uiFlag == "" {
+			uiFlag = sanitizeConnUI(fl["connectionEventDetails"])
+		}
 		was := s.f.pb.phones
-		slog.Info("ytcast: lounge", "message", m.name, "phones", n)
+		slog.Info("ytcast: lounge", "message", m.name, "phones", n, "match", matchStatuses, "ui", uiFlag, "keys", sortedKeys(fl))
 		s.f.phones(n)
 		if n > 0 && n != was {
 			out := []outgoing{
@@ -545,33 +610,144 @@ func (s *session) handle(m message) {
 			s.f.tell(out...)
 		}
 	case "remoteConnected":
-		slog.Info("ytcast: lounge", "message", m.name)
+		fl := m.fields()
+		slog.Info("ytcast: lounge", "message", m.name, "keys", sortedKeys(fl))
 		// loungeStatus arrives right before remoteConnected with the updated phone count and
 		// already sends the connect state; only send here if loungeStatus hasn't seen a phone yet.
 		if s.f.pb.phones <= 0 {
 			s.f.tell(s.f.autoplayMessage(), s.f.playlistModeMessage(), s.f.navMessage(), s.f.nowPlayingNow(), volumeMessage())
 		}
 	case "remoteDisconnected":
+		fl := m.fields()
+		uiFlag := sanitizeUIValue(fl["ui"])
+		if uiFlag == "" {
+			uiFlag = sanitizeConnUI(fl["connectionEventDetails"])
+		}
+		slog.Info("ytcast: lounge", "message", m.name, "ui", uiFlag, "keys", sortedKeys(fl))
+	case "getDiscoveryDeviceId":
 		slog.Info("ytcast: lounge", "message", m.name)
+		if s.device != "" {
+			s.f.tell(outgoing{"setDiscoveryDeviceId", map[string]string{"discoveryDeviceId": s.device}})
+		}
 	default:
+		slog.Debug("ytcast: lounge message", "message", m.name, "keys", sortedKeys(m.fields()))
 		s.f.command(m)
 	}
+}
+
+func sortedKeys(m map[string]string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return strings.Join(keys, ",")
+}
+
+func sanitizeMatchStatus(v string) string {
+	switch v {
+	case "":
+		return ""
+	case "IS_RECEIVER", "MATCHES_RECEIVER", "DOES_NOT_MATCH_RECEIVER", "UNKNOWN", "INCOGNITO":
+		return v
+	default:
+		return "other"
+	}
+}
+
+func sanitizeUIValue(v string) string {
+	switch v {
+	case "":
+		return ""
+	case "true", "false":
+		return v
+	default:
+		return "other"
+	}
+}
+
+func sanitizeConnUI(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var d struct {
+		UI any `json:"ui"`
+	}
+	if json.Unmarshal([]byte(raw), &d) != nil || d.UI == nil {
+		return ""
+	}
+	switch v := d.UI.(type) {
+	case bool:
+		return strconv.FormatBool(v)
+	case string:
+		if v == "true" || v == "false" {
+			return v
+		}
+		return "other"
+	default:
+		return "other"
+	}
+}
+
+func decodeJSONStringOrObject(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	if raw[0] == '{' {
+		return string(raw)
+	}
+	return ""
+}
+
+// inspectLoungeDevices counts remote controls and extracts privacy-safe diagnostic flags
+// (receiverIdentityMatchStatus and connectionEventDetails.ui) without ever logging names or IDs.
+func inspectLoungeDevices(devices string) (remoteCount int, matchStatuses string, uiFlag string) {
+	var list []struct {
+		Type        string          `json:"type"`
+		DeviceInfo  json.RawMessage `json:"deviceInfo"`
+		MatchStatus json.RawMessage `json:"receiverIdentityMatchStatus"`
+		ConnDetails json.RawMessage `json:"connectionEventDetails"`
+	}
+	if json.Unmarshal([]byte(devices), &list) != nil {
+		return -1, "", ""
+	}
+	var matches []string
+	for _, d := range list {
+		if d.Type == "REMOTE_CONTROL" {
+			remoteCount++
+		}
+		var matchStr string
+		_ = json.Unmarshal(d.MatchStatus, &matchStr)
+		if s := sanitizeMatchStatus(matchStr); s != "" {
+			matches = append(matches, s)
+		} else if infoRaw := decodeJSONStringOrObject(d.DeviceInfo); infoRaw != "" {
+			var info struct {
+				MatchStatus string `json:"receiverIdentityMatchStatus"`
+			}
+			if json.Unmarshal([]byte(infoRaw), &info) == nil {
+				if s := sanitizeMatchStatus(info.MatchStatus); s != "" {
+					matches = append(matches, s)
+				}
+			}
+		}
+		if uiFlag == "" {
+			uiFlag = sanitizeConnUI(decodeJSONStringOrObject(d.ConnDetails))
+		}
+	}
+	return remoteCount, strings.Join(matches, ","), uiFlag
 }
 
 // remotes is how many phones a loungeStatus lists: its devices, a JSON list in a string, those that are
 // remote controls (the screen is listed too). -1 when the list could not be read.
 func remotes(devices string) int {
-	var list []struct {
-		Type string `json:"type"`
-	}
-	if json.Unmarshal([]byte(devices), &list) != nil {
-		return -1
-	}
-	n := 0
-	for _, d := range list {
-		if d.Type == "REMOTE_CONTROL" {
-			n++
-		}
-	}
+	n, _, _ := inspectLoungeDevices(devices)
 	return n
 }

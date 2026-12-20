@@ -360,6 +360,7 @@ const (
 	fxOwnerControls
 	fxOwnerTurnVis
 	fxOwnerCamera
+	fxOwnerYTApp
 )
 
 type gpuUIState struct {
@@ -487,6 +488,7 @@ type gpuUIState struct {
 	media    gpuMediaState
 	controls gpuControlsState
 	cam      gpuCameraState
+	ytapp    gpuYTAppState
 	prof     gpuProfState
 }
 
@@ -522,7 +524,7 @@ func (g *gpuUIState) isCanvasSlideOK(gen, seq uint64) bool {
 func gpuSlideBackdropOK(s scene) bool {
 	return !s.showDrawer && !s.showSheet && !s.showCamera && !s.showAlert && !s.showCalendar &&
 		!s.showCast && !s.showDeck && !s.showRadar && !s.showWeather &&
-		s.addonPage == nil && s.custom.name == "" && s.eq == nil && !gpuBaseBlocked(s)
+		s.addonPage == nil && s.ytapp == nil && s.custom.name == "" && s.eq == nil && !gpuBaseBlocked(s)
 }
 
 func (g *gpuUIState) shouldSlideDrawer(s scene, gen, seq uint64, opening bool) bool {
@@ -600,6 +602,8 @@ func (g *gpuUIState) claimSlot(slot uint32, owner fxTexOwner) {
 			g.turn.visGen = 0
 		case fxOwnerCamera:
 			g.cam.gen = 0
+		case fxOwnerYTApp:
+			g.invalidateYTAppSlot(slot)
 		}
 	}
 	g.texOwner[slot] = owner
@@ -1023,7 +1027,7 @@ func gpuBaseBlocked(s scene) bool {
 		s.camtest != nil || s.updateActive || s.streaming || s.listening || s.showVolume ||
 		s.volSlider.open || s.cue != "" || s.callOverPage() || rainbowHere(s) ||
 		s.showNotification || s.showReminder || s.showAnnouncement || s.popup != nil ||
-		s.appsPop || s.showWifi || s.announceRecording || s.photoHide != nil
+		s.appsPop || s.showWifi || s.announceRecording || s.photoHide != nil || s.ytapp != nil
 }
 
 // clearGPUOverlays clears transient hit boxes normally reset at the start of renderer.draw, so a
@@ -1039,6 +1043,7 @@ func (r *renderer) clearGPUOverlays(portalPill image.Rectangle, clearAlerts bool
 	r.setCaptionsAt(image.Rectangle{})
 	r.setPopupAt(image.Rectangle{})
 	r.setPortalPill(portalPill)
+	r.ytappDrawn.Store(false)
 	if clearAlerts {
 		r.clearAlertTaps()
 	}
@@ -1079,6 +1084,10 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 	if !s.showSheet && !s.showDrawer {
 		d.gpuUI.resetScroll(d.dev)
 		d.gpuUI.resetPicker(d.dev)
+		if next, ok := d.tryGPUYTApp(s, now); ok {
+			d.gpuUI.prof.lastPath = "ytapp"
+			return next, true
+		}
 		if next, ok := d.tryGPUCamera(s, now); ok {
 			d.gpuUI.prof.lastPath = "camera"
 			return next, true
@@ -1123,6 +1132,7 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	d.gpuUI.forecastBaseOK = false
+	d.gpuUI.resetYTApp(d.dev)
 	d.gpuUI.resetDash(d.dev)
 	d.gpuUI.resetLibrary(d.dev)
 	d.gpuUI.resetControls(d.dev)

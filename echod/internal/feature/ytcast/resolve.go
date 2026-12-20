@@ -215,15 +215,26 @@ func safePlayabilityCode(status string) string {
 	}
 }
 
-// resolve is the rendition of the video id to play, trying each configured InnerTube client in turn
-// on isolated connections so an intermittent bot-flagged edge or visitor token never poisons retries.
+var tvAuthClient = ytClient{
+	num:     "7",
+	version: "7.20260401.16.00",
+	ua:      "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+	ctx: map[string]any{
+		"clientName":    "TVHTML5",
+		"clientVersion": "7.20260401.16.00",
+		"hl":            "en",
+	},
+}
+
+// resolve is the rendition of the video id to play, trying authenticated TVHTML5 first when a
+// YouTube account is signed in, then each anonymous InnerTube client on isolated connections.
 func resolve(ctx context.Context, id string) (stream, error) {
 	if !videoIDRe.MatchString(id) {
 		return stream{}, fmt.Errorf("ytcast: not a video id: %q", id)
 	}
 	var lastErr error
-	try := func(cl ytClient, vd string) (stream, bool, error) {
-		st, err := resolveWith(ctx, id, cl, vd)
+	try := func(cl ytClient, vd, bearer string) (stream, bool, error) {
+		st, err := resolveWith(ctx, id, cl, vd, bearer)
 		if err == nil {
 			return st, true, nil
 		}
@@ -232,18 +243,33 @@ func resolve(ctx context.Context, id string) (stream, error) {
 			return stream{}, false, err
 		}
 		var pe playabilityErr
-		if errors.As(err, &pe) && pe.code == "login_required" {
+		if errors.As(err, &pe) && pe.code == "login_required" && bearer == "" {
 			clearVisitorData()
 		}
 		var hf *httpFailure
-		if !errors.Is(err, errNotPlayable) && !(errors.As(err, &hf) && (hf.code == http.StatusForbidden || hf.code == http.StatusBadRequest)) {
+		if !errors.Is(err, errNotPlayable) && !(errors.As(err, &hf) && (hf.code == http.StatusForbidden || hf.code == http.StatusBadRequest || hf.code == http.StatusUnauthorized)) {
 			return stream{}, false, err
 		}
 		return stream{}, false, nil
 	}
 
+	// When a user is signed into the standalone YouTube app, try authenticated TVHTML5 first:
+	// avoids anonymous LOGIN_REQUIRED gates, syncs watch history and unlocks age-restricted videos.
+	if tok, _, ok := currentAuth(ctx); ok && tok != "" {
+		if st, ok, _ := try(tvAuthClient, "", tok); ok {
+			return st, nil
+		}
+		if errors.Is(lastErr, errToken) {
+			if fresh, _, ok := refreshAuth(ctx); ok && fresh != "" {
+				if st, ok, _ := try(tvAuthClient, "", fresh); ok {
+					return st, nil
+				}
+			}
+		}
+	}
+
 	// First try IOS_PRODUCER cleanly without visitorData (fast, no extra round-trip).
-	if st, ok, fatal := try(clients[0], ""); ok {
+	if st, ok, fatal := try(clients[0], "", ""); ok {
 		return st, nil
 	} else if fatal != nil {
 		return stream{}, fatal
@@ -256,7 +282,7 @@ func resolve(ctx context.Context, id string) (stream, error) {
 			// Already tried clients[0] without visitorData above (e.g. in tests with overridden playerURL).
 			continue
 		}
-		if st, ok, fatal := try(cl, vd); ok {
+		if st, ok, fatal := try(cl, vd, ""); ok {
 			return st, nil
 		} else if fatal != nil {
 			return stream{}, fatal
@@ -269,7 +295,7 @@ func resolve(ctx context.Context, id string) (stream, error) {
 	return stream{}, lastErr
 }
 
-func resolveWith(ctx context.Context, id string, cl ytClient, vd string) (stream, error) {
+func resolveWith(ctx context.Context, id string, cl ytClient, vd, bearer string) (stream, error) {
 	cctx := make(map[string]any, len(cl.ctx)+1)
 	for k, v := range cl.ctx {
 		cctx[k] = v
@@ -287,6 +313,9 @@ func resolveWith(ctx context.Context, id string, cl ytClient, vd string) (stream
 	req.Header.Set("Origin", "https://www.youtube.com")
 	if vd != "" {
 		req.Header.Set("X-Goog-Visitor-Id", vd)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	b, err := request(resolveClient, req)
 	if err != nil {
@@ -320,16 +349,17 @@ func resolveWith(ctx context.Context, id string, cl ytClient, vd string) (stream
 	}
 	secs, _ := strconv.Atoi(p.Details.Length)
 	dur := time.Duration(secs) * time.Second
+	blockAds := streamAdBlockOn()
 	// Adaptive MP4 files first: one for picture and one for sound.
-	if v, a, ok := chooseFiles(p.Streaming.Adaptive); ok {
+	if v, a, ok := chooseFilesWithAdBlock(p.Streaming.Adaptive, blockAds); ok {
 		return stream{url: v.URL, audio: a.URL, title: p.Details.Title, dur: dur,
 			pick: variant{height: v.Height, fps: float64(v.FPS), codecs: v.MimeType}}, nil
 	}
 	// HLS master playlist second (common for live streams and some iOS responses).
-	if p.Streaming.HLS != "" {
+	if p.Streaming.HLS != "" && (!blockAds || !isAdStreamURL(p.Streaming.HLS)) {
 		vs, err := manifest(ctx, p.Streaming.HLS, cl.ua)
 		if err == nil {
-			if v, ok := choose(vs); ok {
+			if v, ok := choose(vs); ok && (!blockAds || (!isAdStreamURL(v.url) && !isAdStreamURL(v.audio))) {
 				return stream{url: v.url, audio: v.audio, title: p.Details.Title, dur: dur, pick: v}, nil
 			}
 		} else if ctx.Err() != nil {
@@ -337,7 +367,7 @@ func resolveWith(ctx context.Context, id string, cl ytClient, vd string) (stream
 		}
 	}
 	// Muxed progressive H.264/AAC MP4 (e.g. format 18) as a final fallback.
-	if v, ok := chooseMuxed(p.Streaming.Formats); ok {
+	if v, ok := chooseMuxedWithAdBlock(p.Streaming.Formats, blockAds); ok {
 		return stream{url: v.URL, title: p.Details.Title, dur: dur,
 			pick: variant{height: v.Height, fps: float64(v.FPS), codecs: v.MimeType}}, nil
 	}
@@ -347,12 +377,33 @@ func resolveWith(ctx context.Context, id string, cl ytClient, vd string) (stream
 	return stream{}, playabilityErr{code: "no_h264"}
 }
 
+// isAdStreamURL rejects ad-serving or ad-injected media URLs (SmartTube-style stream AdBlock).
+func isAdStreamURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	low := strings.ToLower(raw)
+	for _, pat := range []string{
+		"/pagead/", "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+		"adformat=", "&oad=", "?oad=", "&ad_type=", "?ad_type=",
+	} {
+		if strings.Contains(low, pat) {
+			return true
+		}
+	}
+	return false
+}
+
 // chooseMuxed picks the best progressive H.264+AAC MP4 stream (contains both video and audio).
 func chooseMuxed(ts []mp4Track) (mp4Track, bool) {
+	return chooseMuxedWithAdBlock(ts, streamAdBlockOn())
+}
+
+func chooseMuxedWithAdBlock(ts []mp4Track, blockAds bool) (mp4Track, bool) {
 	var pics []variant
 	byURL := map[string]mp4Track{}
 	for _, t := range ts {
-		if t.URL == "" {
+		if t.URL == "" || (blockAds && isAdStreamURL(t.URL)) {
 			continue
 		}
 		if strings.HasPrefix(t.MimeType, "video/mp4") && strings.Contains(t.MimeType, "avc1") && strings.Contains(t.MimeType, "mp4a") {
@@ -381,10 +432,14 @@ type mp4Track struct {
 // the AAC sound in MP4 with the most bits. A format with no address of its own (one that would need
 // its signature worked out) is passed over.
 func chooseFiles(ts []mp4Track) (video, sound mp4Track, ok bool) {
+	return chooseFilesWithAdBlock(ts, streamAdBlockOn())
+}
+
+func chooseFilesWithAdBlock(ts []mp4Track, blockAds bool) (video, sound mp4Track, ok bool) {
 	var pics []variant
 	byURL := map[string]mp4Track{}
 	for _, t := range ts {
-		if t.URL == "" {
+		if t.URL == "" || (blockAds && isAdStreamURL(t.URL)) {
 			continue
 		}
 		switch {

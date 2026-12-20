@@ -70,6 +70,11 @@ func (r *renderer) videoPage(s scene) (over image.Rectangle) {
 	if s.videoControls && s.video.Active() {
 		over = r.videoControls(s)
 	}
+	if s.videoBadge != "" && s.video.Active() {
+		if b := r.videoOverlayBadge(s.videoBadge, s.videoControls, s.videoSeek.tappable()); !b.Empty() {
+			over = over.Union(b)
+		}
+	}
 	if s.showVolume {
 		r.volumeBar(s)
 		over = over.Union(image.Rect(0, r.h-r.s(volumeBarH), r.w, r.h))

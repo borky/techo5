@@ -556,7 +556,8 @@ func connectionRows(sv sheetView) []settingRow {
 		ts := tailscale.Get().State()
 		rows = append(rows, settingRow{id: "tailscale", label: "Tailscale", sub: tailscaleSub(ts), kind: ctlToggle, on: ts.On})
 	}
-	return append(rows, castRows()...)
+	rows = append(rows, castRows()...)
+	return append(rows, ytappSettingsRows()...)
 }
 
 // tailscaleSub is the Tailscale row's line: where the device stands on the tailnet.
@@ -1538,6 +1539,8 @@ func (d *Display) rowTap(id string, p part, opt int) {
 		}
 	case "cast", "castpair":
 		d.castRowTap(id)
+	case "ytapp", "ytapp_open":
+		d.ytappRowTap(id)
 	case "pair":
 		d.closeSheet()
 		safe.Go("bluetooth pairing from the screen", func() { btaudio.Get().SetPairing(true) })

@@ -48,6 +48,7 @@ func ytcastSection(w http.ResponseWriter, token string) {
 	hidden(w, token, "ytcast-forget")
 	fmt.Fprintf(w, `<p class="note">%s</p><p><button type="submit">%s</button></p></form>`,
 		tr("web_ytcast_forget_note"), tr("web_ytcast_forget"))
+	ytappSetupBlock(w, token)
 	sectionClose(w)
 }
 
