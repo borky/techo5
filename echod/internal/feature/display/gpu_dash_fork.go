@@ -3,136 +3,75 @@
 package display
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"image"
+	"image/color"
 	"log/slog"
-	"math"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 )
 
-// Fork-only GPU Drawn Dashboard scroll compositor:
-//   - t0 (fxTexChrome): static dashboard backdrop (r.dashBackground)
-//   - t1 (fxTexList): premultiplied RGBA tall strip of all dashboard sections/tiles
-//   - t2 (fxTexOverlay): premultiplied RGBA static overlays (left handle + header pill)
-//   - Composites scrolled tiles over the backdrop at 60 fps with cubic ease-out and GPU tile press
-//     feedback. Live dimmer sliding (s.dashAdjust) uses the CPU + card_keep path so the tile's live
-//     percentage/temperature label and fill-under-text match CPU exactly.
-
-// fxDashShader uniforms:
-//
-//	p[0] = (stripW, stripH, fromScroll, toScroll)
-//	p[1] = (animDur, pressRad, ovMaxX, ovMaxY)
-//	p[2] = (pressX0, pressY0, pressX1, pressY1)
-//	p[3] = (pressR, pressG, pressB, pressAlpha)
-const fxDashShader = `
-float rrectSDF(vec2 c, vec4 b, float rad) {
-	vec2 hs = (b.zw - b.xy) * 0.5;
-	float r = min(rad, min(hs.x, hs.y));
-	vec2 q = abs(c - (b.xy + hs)) - (hs - vec2(r));
-	return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-}
-
-vec3 fx(vec2 c) {
-	float dur = p[1].x;
-	float t = dur > 0.001 ? clamp(since / dur, 0.0, 1.0) : 1.0;
-	float u = 1.0 - t;
-	float ease = 1.0 - u * u * u;
-	float scroll = mix(p[0].z, p[0].w, ease);
-
-	vec4 fg = vec4(0.0);
-	float sy = c.y + scroll;
-	if (sy >= 0.0 && sy < p[0].y && c.x >= 0.0 && c.x < p[0].x) {
-		fg = texture2D(t1, vec2(c.x / p[0].x, sy / p[0].y));
-	}
-	vec3 col;
-	if (fg.a >= 0.996) {
-		col = fg.rgb;
-	} else {
-		vec3 bg = texture2D(t0, c / csize).rgb;
-		col = fg.a > 0.001 ? clamp(fg.rgb + bg * (1.0 - fg.a), 0.0, 1.0) : bg;
-	}
-
-	// GPU tile press tint.
-	vec4 pb = p[2];
-	float pa = p[3].w;
-	if (pa > 0.001 && c.x >= pb.x && c.x < pb.z && c.y >= pb.y && c.y < pb.w) {
-		float d = rrectSDF(c, pb, p[1].y);
-		float cov = clamp(0.5 - d, 0.0, 1.0) * pa;
-		col = mix(col, p[3].rgb, cov);
-	}
-
-	// Static overlays (left-edge dashboard handle + header privacy/link pill), bounded to save bandwidth.
-	if (c.x < p[1].z || c.y < p[1].w) {
-		vec4 ov = texture2D(t2, c / csize);
-		if (ov.a > 0.001) {
-			col = clamp(ov.rgb + col * (1.0 - ov.a), 0.0, 1.0);
-		}
-	}
-	return col;
-}
-`
+// Fork-only GPU Drawn Dashboard scroll compositor powered by the Unified GPU Layer Runtime
+// (gpu_runtime_fork.go):
+//   - t0 (fxSlotPage, fxOwnerDash): static dashboard backdrop (r.dashBackground), painted directly
+//     into shared memfd and hole-punched (0 B Go heap, 0 B resident memfd).
+//   - t1 (fxSlotStrip, fxOwnerDash): 2x-viewport tiled scroll ring (gpuScrollRing) painted lazily
+//     per 256 px tile via dashVisMode=3 (0 B Go heap, 0 B resident memfd, NO 2560/3200 px height cap).
+//   - Set 2 (fxProgQuadSDF): left-edge handle (2 SDF quads — eliminates the old 4 MB t2 ovImg!) +
+//     GPU tile press highlight tint.
+//   - Set 3 (fxProgOverlay): Mode B overlays + header pill whenever s.headerShown().
+//   - 1:1 fingertip tracking while dragging, smooth 70 ms cubic ease-out on release.
 
 type gpuDashState struct {
 	bgGen uint64
 	bgKey string
-	bgImg *image.RGBA
 	bgTop int
 
-	stripGen   uint64
-	stripKey   string
-	stripImg   *image.RGBA
-	stripTiles []dashTile
-	stripH     int
-	stripTop   int
-	refusedKey string
-	refusedGen uint64
+	layoutGen   uint64
+	layoutKey   [32]byte
+	layoutStr   string
+	layoutTiles []dashTile
+	totalH      int
+	cols        int
+	colW        int
+	secTops     []int
+	secCols     []int
+	refusedKey  string
+	refusedGen  uint64
 
-	ovGen      uint64
-	ovKey      string
-	ovImg      *image.RGBA
-	portalPill image.Rectangle
-
-	lastKey  string
-	lastFrom float64
-	lastTo   int
-	lastDur  float64
-	lastAt   time.Time
+	ring       gpuScrollRing
+	anim       gpuScrollAnim
+	slideStart time.Time
 }
 
 func (g *gpuUIState) resetDash(dev interface{ ReleaseFXTexture(uint32) }) {
 	d := &g.dash
-	if d.bgImg == nil && d.stripImg == nil && d.ovImg == nil {
+	d.slideStart = time.Time{}
+	if d.bgGen == 0 && d.ring.gen == 0 && d.layoutGen == 0 &&
+		g.texOwner[fxSlotPage] != fxOwnerDash && g.texOwner[fxSlotStrip] != fxOwnerDash {
 		return
 	}
-	d.bgImg, d.bgKey, d.bgGen = nil, "", 0
-	d.stripImg, d.stripKey, d.stripTiles, d.stripGen = nil, "", nil, 0
+	d.bgKey, d.bgGen, d.bgTop = "", 0, 0
+	d.layoutGen, d.layoutStr, d.layoutKey = 0, "", [32]byte{}
+	d.layoutTiles, d.secTops, d.secCols, d.totalH = nil, nil, nil, 0
 	d.refusedKey, d.refusedGen = "", 0
-	d.ovImg, d.ovKey, d.ovGen = nil, "", 0
-	d.lastKey = ""
+	d.anim.reset()
+	d.ring.reset(g, dev)
 	if dev != nil {
-		g.releaseOwned(dev, fxTexChrome, fxOwnerDash)
-		g.releaseOwned(dev, fxTexList, fxOwnerDash)
-		g.releaseOwned(dev, fxTexOverlay, fxOwnerDash)
+		g.releaseOwned(dev, fxSlotPage, fxOwnerDash)
 	}
 }
 
-func dashMaxStripH(w int) int {
-	if w <= 960 {
-		return 2560 // keep GPU + Go strip footprint modest on 1 GB boards
-	}
-	return 3200
-}
-
-func (d *Display) tryGPUDashboard(s scene, now time.Time) (time.Duration, bool) {
-	if !s.showDash || s.dashMode != config.DashboardDrawn || s.dashSheetUp() || s.showDrawer || s.dashKbd.up {
+func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (time.Duration, bool) {
+	if !s.showDash || s.dashMode != config.DashboardDrawn || s.dashSheetUp() || s.dashKbd.up {
 		d.gpuUI.resetDash(d.dev)
 		return 0, false
 	}
-	if s.dashAdjust.entity != "" || gpuTakeoverBlocked(s) || s.ytapp != nil || s.showCamera || s.showAlert || s.showCalendar ||
-		s.addonPage != nil || s.custom.name != "" || s.showCast || s.showDeck || s.showRadar ||
-		s.showWeather || s.eq != nil {
+	if s.showDrawer || s.dashAdjust.entity != "" || gpuTakeoverBlocked(s) || s.ytapp != nil ||
+		s.showCamera || s.showAlert || s.showCalendar || s.addonPage != nil ||
+		s.custom.name != "" || s.showCast || s.showDeck || s.showRadar || s.showWeather || s.eq != nil {
 		return 0, false
 	}
 	v := s.drawn
@@ -155,7 +94,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time) (time.Duration, bool) 
 	if p := skinPack(); p != nil && p.Card.Blur > 0 {
 		return 0, false
 	}
-	gen := d.gpuUI.ensureDashProgram(d.dev)
+	gen := d.gpuUI.ensureLayerRuntime(d.dev)
 	if gen == 0 {
 		return 0, false
 	}
@@ -178,33 +117,34 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time) (time.Duration, bool) 
 	sk := skin()
 	pack := skinPackOf(sk)
 	fk := r.faceKey()
-	stripKey := fmt.Sprintf("dash|%d|%d|%v|%s|%s|%v|%v|%v|%v|%v|%v|%dx%d|%v|%s|%s|%p",
+	stripStr := fmt.Sprintf("dash|%d|%d|%v|%s|%s|%v|%v|%v|%v|%v|%v|%dx%d|%v|%s|%s|%p",
 		v.Version, len(v.Sections), v.Theme, s.dashTiles, s.dashLayout,
 		walnut, amber, cream, dim, ember, dark(), r.w, r.h, fk, screenLang(), sk, pack)
 
-	// Avoid re-measuring a short or oversized dashboard on every frame.
-	if d.gpuUI.dash.refusedGen == gen && d.gpuUI.dash.refusedKey == stripKey {
+	ds := &d.gpuUI.dash
+	if ds.refusedGen == gen && ds.refusedKey == stripStr {
 		return 0, false
 	}
 
-	// Only activate GPU dashboard strip if the dashboard actually scrolls and fits within the RAM cap.
-	if d.gpuUI.dash.stripGen != gen || d.gpuUI.dash.stripKey != stripKey || d.gpuUI.dash.stripImg == nil ||
-		d.gpuUI.texOwner[fxTexList] != fxOwnerDash {
-		// Measure exact height using dashVisMode=1 (never mutating r.h, so no data race with touch
-		// and picture-elements/graphHeight compute identical heights to CPU).
+	// Measure exact section placement & all content-space tile hit boxes once via dashVisMode=1.
+	if ds.layoutGen != gen || ds.layoutStr != stripStr {
 		r.dashVisMode = 1
 		heights := make([]int, cols)
-		var dummy []dashTile
-		for _, sec := range v.Sections {
+		secTops := make([]int, len(v.Sections))
+		secCols := make([]int, len(v.Sections))
+		var tiles []dashTile
+		for i, sec := range v.Sections {
 			c := 0
-			for i := range heights {
-				if heights[i] < heights[c] {
-					c = i
+			for j := range heights {
+				if heights[j] < heights[c] {
+					c = j
 				}
 			}
 			x := area.Min.X + side + c*(colW+gap)
 			y := heights[c] + gap
-			h := r.section(sec, x, area.Min.Y+y, colW, pal, dashAdjusting{}, &dummy)
+			secTops[i] = y
+			secCols[i] = c
+			h := r.section(sec, x, area.Min.Y+y, colW, pal, dashAdjusting{}, &tiles)
 			heights[c] = y + h
 		}
 		r.dashVisMode = 0
@@ -213,129 +153,124 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time) (time.Duration, bool) 
 			most = max(most, h)
 		}
 		totalH := most + gap
-		if totalH <= r.h || totalH > gpuMaxTexLimit(d.dev, dashMaxStripH(r.w)) {
-			d.gpuUI.dash.refusedKey = stripKey
-			d.gpuUI.dash.refusedGen = gen
+		if totalH <= r.h {
+			ds.refusedKey = stripStr
+			ds.refusedGen = gen
 			return 0, false
 		}
-		d.gpuUI.dash.refusedKey, d.gpuUI.dash.refusedGen = "", 0
+		ds.refusedKey, ds.refusedGen = "", 0
+		ds.layoutGen = gen
+		ds.layoutStr = stripStr
+		ds.layoutKey = sha256.Sum256([]byte(stripStr))
+		ds.layoutTiles = tiles
+		ds.secTops = secTops
+		ds.secCols = secCols
+		ds.totalH = totalH
+		ds.cols = cols
+		ds.colW = colW
+	}
 
-		// Render all sections into a transparent premultiplied RGBA strip using dashVisMode=2.
-		stripRect := image.Rect(0, 0, r.w, totalH)
-		if d.gpuUI.dash.stripImg == nil || d.gpuUI.dash.stripImg.Rect != stripRect {
-			d.gpuUI.dash.stripImg = image.NewRGBA(stripRect)
+	// Upload static dashboard backdrop directly into memfd t0 (hole-punched after upload).
+	bgKey := fmt.Sprintf("dashbg|%v|%v|%v|%p|%dx%d|%s|%p",
+		pal.bg, dark(), v.Theme, s.slideshow, r.w, r.h, sk, pack)
+	if ds.bgGen != gen || ds.bgKey != bgKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerDash {
+		var btop int
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerDash, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			origDst := r.dst
+			r.dst = dst
+			r.dashSlideshow = s.slideshow
+			r.dashBackground(pal)
+			r.dashSlideshow = nil
+			btop = brightestRGBAFast(dst)
+			r.dst = origDst
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: dashboard bg surface paint failed", "err", err)
+			return 0, false
 		}
-		clear(d.gpuUI.dash.stripImg.Pix)
+		ds.bgGen = gen
+		ds.bgKey = bgKey
+		ds.bgTop = btop
+	}
 
+	maxScroll := max(ds.totalH-r.h, 0)
+	scroll := min(max(s.dashScroll, 0), maxScroll)
+	fingerDown := s.press.down || d.edgeSwipe.isFingerDown()
+	fromScroll, scrollDur, everyMs, untilMs := ds.anim.step(ds.layoutKey, scroll, fingerDown, now, 70)
+
+	tileHash := func(tileK int) uint64 {
+		// Layout key already captures v.Version + theme; tile hash is simply tileK + 1.
+		return uint64(tileK) + 1
+	}
+	paintTile := func(tileDst *image.RGBA, tileK, cY0, cY1 int) {
 		origDst := r.dst
 		origPress := r.press
 		origOnBackdrop := r.onBackdrop
-		r.dst = d.gpuUI.dash.stripImg
-		r.dashVisMode = 2
-		r.onBackdrop = true // matches dashPage's frostBegin() so skins with card.glow render identically
+		r.dst = tileDst
+		r.dashVisMode = 3 // draw ONLY blocks intersecting tileDst.Rect (plus shadow margin)
+		r.onBackdrop = true
 		r.press.on = false
 		r.dashSlideshow = s.slideshow
-
-		heights = make([]int, cols)
-		var tiles []dashTile
-		for _, sec := range v.Sections {
-			c := 0
-			for i := range heights {
-				if heights[i] < heights[c] {
-					c = i
-				}
-			}
-			x := area.Min.X + side + c*(colW+gap)
-			y := heights[c] + gap
-			h := r.section(sec, x, area.Min.Y+y, colW, pal, dashAdjusting{}, &tiles)
-			heights[c] = y + h
+		var dummy []dashTile
+		for i, sec := range v.Sections {
+			x := area.Min.X + side + ds.secCols[i]*(ds.colW+gap)
+			y := area.Min.Y + ds.secTops[i]
+			r.section(sec, x, y, ds.colW, pal, dashAdjusting{}, &dummy)
 		}
 		r.dashVisMode = 0
 		r.onBackdrop = origOnBackdrop
 		r.dashSlideshow = nil
 		r.dst = origDst
 		r.press = origPress
-
-		d.gpuUI.dash.stripTop = brightestRGBAFast(d.gpuUI.dash.stripImg)
-		if err := d.dev.SetFXTexture(fxTexList, d.gpuUI.dash.stripImg, true, 0, 0); err != nil {
-			slog.Warn("gpu ui: dashboard strip upload failed", "err", err)
-			return 0, false
-		}
-		d.gpuUI.claimSlot(fxTexList, fxOwnerDash)
-		d.gpuUI.dash.stripGen = gen
-		d.gpuUI.dash.stripKey = stripKey
-		d.gpuUI.dash.stripTiles = tiles
-		d.gpuUI.dash.stripH = totalH
 	}
 
-	// Upload static dashboard backdrop into t0 when changed or displaced.
-	bgKey := fmt.Sprintf("dashbg|%v|%v|%v|%p|%dx%d|%s|%p",
-		pal.bg, dark(), v.Theme, s.slideshow, r.w, r.h, sk, pack)
-	if d.gpuUI.dash.bgGen != gen || d.gpuUI.dash.bgKey != bgKey || d.gpuUI.dash.bgImg == nil ||
-		d.gpuUI.texOwner[fxTexChrome] != fxOwnerDash {
-		if d.gpuUI.dash.bgImg == nil || d.gpuUI.dash.bgImg.Rect != r.dst.Rect {
-			d.gpuUI.dash.bgImg = image.NewRGBA(r.dst.Rect)
-		}
-		origDst := r.dst
-		r.dst = d.gpuUI.dash.bgImg
-		r.dashSlideshow = s.slideshow
-		r.dashBackground(pal)
-		r.dashSlideshow = nil
-		r.dst = origDst
-		d.gpuUI.dash.bgTop = brightestRGBAFast(d.gpuUI.dash.bgImg)
-		if err := d.dev.SetFXTexture(fxTexChrome, d.gpuUI.dash.bgImg, false, 0, 0); err != nil {
-			slog.Warn("gpu ui: dashboard bg upload failed", "err", err)
-			return 0, false
-		}
-		d.gpuUI.claimSlot(fxTexChrome, fxOwnerDash)
-		d.gpuUI.dash.bgGen = gen
-		d.gpuUI.dash.bgKey = bgKey
+	snapped, ok := ds.ring.sync(d, gen, fxSlotStrip, fxOwnerDash, ds.layoutKey, 0, r.w, r.h, ds.totalH, int(fromScroll), scroll, tileHash, paintTile)
+	if !ok {
+		return 0, false
 	}
-
-	// Upload static overlay (left-edge handle + header pill) into t2 when changed or displaced.
-	ovKey := fmt.Sprintf("dashov|%v|%v|%v|%s|%v|%v|%v|%v|%dx%d|%v|%s|%s",
-		s.dashHide, s.nightDim, s.muted, s.linkDown, s.addonListening, s.unlitMute, s.micOffSaid(), dark(), r.w, r.h, fk, screenLang(), sk)
-	if d.gpuUI.dash.ovGen != gen || d.gpuUI.dash.ovKey != ovKey || d.gpuUI.dash.ovImg == nil ||
-		d.gpuUI.texOwner[fxTexOverlay] != fxOwnerDash {
-		if d.gpuUI.dash.ovImg == nil || d.gpuUI.dash.ovImg.Rect != r.dst.Rect {
-			d.gpuUI.dash.ovImg = image.NewRGBA(r.dst.Rect)
-		}
-		clear(d.gpuUI.dash.ovImg.Pix)
-		origDst := r.dst
-		origPress := r.press
-		r.dst = d.gpuUI.dash.ovImg
-		r.press.on = false
-		r.setPortalPill(image.Rectangle{})
-		r.dashHandle(s)
-		r.header(s)
-		d.gpuUI.dash.portalPill = r.portalPillAt()
-		r.dst = origDst
-		r.press = origPress
-		if err := d.dev.SetFXTexture(fxTexOverlay, d.gpuUI.dash.ovImg, false, 0, 0); err != nil {
-			slog.Warn("gpu ui: dashboard overlay upload failed", "err", err)
-			return 0, false
-		}
-		d.gpuUI.claimSlot(fxTexOverlay, fxOwnerDash)
-		d.gpuUI.dash.ovGen = gen
-		d.gpuUI.dash.ovKey = ovKey
+	if snapped {
+		ds.anim.snap(scroll)
+		fromScroll, scrollDur, everyMs, untilMs = float64(scroll), 0, 0, 0
 	}
-
-	maxScroll := max(d.gpuUI.dash.stripH-r.h, 0)
-	scroll := min(max(s.dashScroll, 0), maxScroll)
 
 	// Publish shifted tile rectangles for touch/drag/tap handling.
-	shifted := make([]dashTile, 0, len(d.gpuUI.dash.stripTiles))
-	for _, t := range d.gpuUI.dash.stripTiles {
+	shifted := make([]dashTile, 0, len(ds.layoutTiles))
+	for _, t := range ds.layoutTiles {
 		t.r = t.r.Add(image.Pt(0, -scroll))
 		if t.r.Max.Y > 0 && t.r.Min.Y < r.h {
 			shifted = append(shifted, t)
 		}
 	}
-	r.setDash(shifted, d.gpuUI.dash.stripH)
+	r.setDash(shifted, ds.totalH)
 
-	// Resolve GPU tile press tint (with 90 ms scroll-start defer while finger is down).
-	var pressRect image.Rectangle
-	var pressAlpha float32
+	var slideDistX, slideDur, slideElapsed, slideRem float32
+	if s.press.on {
+		ds.slideStart = time.Time{}
+	} else if openingDash && scroll == 0 {
+		ds.slideStart = now
+		slideDistX = -float32(r.s(120))
+		slideDur = float32(fxDashSlideMs) / 1000.0
+		slideRem = slideDur
+	} else if !ds.slideStart.IsZero() {
+		fullDur := float64(fxDashSlideMs) / 1000.0
+		elapsed := now.Sub(ds.slideStart).Seconds()
+		if elapsed >= 0 && elapsed < fullDur-0.012 {
+			slideDistX = -float32(r.s(120))
+			slideDur = float32(fullDur)
+			slideElapsed = float32(elapsed)
+			slideRem = float32(fullDur - elapsed)
+		} else {
+			ds.slideStart = time.Time{}
+		}
+	}
+	if slideDistX != 0 {
+		everyMs = fxScrollStepMs
+		untilMs = uint32(slideRem*1000) + fxScrollSlackMs
+	}
+
+	// Build Set 2 SDF shapes: GPU tile press tint + left-edge dashboard handle (2 SDF quads!).
+	var sdfQuads [][12]float32
 	var pressWake time.Duration
 	if s.press.on {
 		for _, t := range shifted {
@@ -343,83 +278,63 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time) (time.Duration, bool) 
 				if s.press.down && !s.press.since.IsZero() && now.Sub(s.press.since) < fxRowPressDelay {
 					pressWake = fxRowPressDelay - now.Sub(s.press.since) + 5*time.Millisecond
 				} else {
-					pressRect = t.r
-					pressAlpha = float32(pressTint)
+					sdfQuads = append(sdfQuads, sdfRectItem(t.r, pal.text, float32(pressTint), float32(pal.rad), 0))
 				}
 				break
 			}
 		}
 	}
-
-	// Smooth 60 fps cubic ease-out on scroll changes (continuous across rapid drag steps).
-	fromScroll := float64(scroll)
-	var everyMs, untilMs uint32
-	animDur := float32(0)
-	const dashEaseMs = 70
-	baseDur := float64(dashEaseMs) / 1000.0
-	if d.gpuUI.dash.lastKey == stripKey {
-		cur := float64(d.gpuUI.dash.lastTo)
-		prevDur := d.gpuUI.dash.lastDur
-		if prevDur <= 0 {
-			prevDur = baseDur
-		}
-		var dt float64
-		inFlight := false
-		if !d.gpuUI.dash.lastAt.IsZero() {
-			dt = now.Sub(d.gpuUI.dash.lastAt).Seconds()
-			if dt >= 0 && dt < prevDur {
-				u := 1 - dt/prevDur
-				ease := 1 - u*u*u
-				cur = d.gpuUI.dash.lastFrom + (float64(d.gpuUI.dash.lastTo)-d.gpuUI.dash.lastFrom)*ease
-				inFlight = true
-			}
-		}
-		if d.gpuUI.dash.lastTo != scroll {
-			fromScroll = cur
-			everyMs = fxScrollStepMs
-			untilMs = dashEaseMs + fxScrollSlackMs
-			animDur = float32(baseDur)
-			d.gpuUI.dash.lastDur = baseDur
-			d.gpuUI.dash.lastAt = now
-		} else if inFlight && math.Abs(cur-float64(scroll)) > 0.5 {
-			rem := prevDur - dt
-			fromScroll = cur
-			everyMs = fxScrollStepMs
-			untilMs = uint32(rem*1000) + fxScrollSlackMs
-			animDur = float32(rem)
-			d.gpuUI.dash.lastDur = rem
-			d.gpuUI.dash.lastAt = now
-		}
-	}
-	d.gpuUI.dash.lastKey = stripKey
-	d.gpuUI.dash.lastFrom = fromScroll
-	d.gpuUI.dash.lastTo = scroll
-
-	var ovMaxX, ovMaxY float32
 	if !s.dashHide {
-		ovMaxX = float32(r.s(48))
+		hx, hy, half := r.s(dashHandleIn), r.h/2, r.s(dashHandleLong)/2
+		bar := image.Rect(hx, hy-half, hx+r.s(dashHandleWide), hy+half)
+		rim := color.RGBA{0x10, 0x10, 0x10, 0xff}
+		ink := color.RGBA{0xb4, 0xb0, 0xaa, 0xff}
+		if s.nightDim {
+			ink = nightTone(ink)
+		}
+		outer := bar.Inset(-r.s(2))
+		sdfQuads = append(sdfQuads,
+			sdfRectItem(outer, rim, 1, float32(outer.Dx())*0.5, fxSDFFlagSlide),
+			sdfRectItem(bar, ink, 1, float32(bar.Dx())*0.5, fxSDFFlagSlide),
+		)
 	}
-	if s.micOffSaid() || s.linkDown != linkUp || s.addonListening {
-		ovMaxY = float32(r.s(96))
-	}
-	params := [][4]float32{
-		{float32(d.gpuUI.dash.stripImg.Rect.Dx()), float32(d.gpuUI.dash.stripImg.Rect.Dy()), float32(fromScroll), float32(scroll)},
-		{animDur, float32(pal.rad), ovMaxX, ovMaxY},
-		{float32(pressRect.Min.X), float32(pressRect.Min.Y), float32(pressRect.Max.X), float32(pressRect.Max.Y)},
-		{float32(pal.text.R) / 255, float32(pal.text.G) / 255, float32(pal.text.B) / 255, pressAlpha},
-	}
-	reads := uint32((1 << fxTexChrome) | (1 << fxTexList) | (1 << fxTexOverlay))
-	top := max(d.gpuUI.dash.bgTop, d.gpuUI.dash.stripTop)
-	if d.dev.LiftBusy() {
-		everyMs, untilMs = 0, 0
-	}
-	nextCap, ok := d.presentFXModeB(s, gen, fxProgDash, params, reads, everyMs, untilMs, top, d.gpuUI.dash.portalPill, true, false, false)
+
+	quads := ds.ring.tileQuads(area, fromScroll, float64(scroll), fxQuadFlagScroll|fxQuadFlagSlide)
+	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+		baseMode:     fxBaseModeT0,
+		baseReads:    1 << fxSlotPage,
+		dim0:         1,
+		dim1:         1,
+		slideDistX:   slideDistX,
+		slideDur:     slideDur,
+		slideElapsed: slideElapsed,
+		list:         area,
+		fromScroll:   fromScroll,
+		toScroll:     scroll,
+		scrollDur:    scrollDur,
+		maxScroll:    maxScroll,
+		set0Prog:     fxProgQuadT1,
+		set0Reads:    1 << fxSlotStrip,
+		set0TexW:     ds.ring.texW,
+		set0TexH:     ds.ring.texH,
+		set0Quads:    quads,
+		sdfQuads:     sdfQuads,
+		everyMs:      everyMs,
+		untilMs:      untilMs,
+		baseTop:      max(ds.bgTop, ds.ring.top),
+		portalPill:   image.Rectangle{},
+		clearAlerts:  true,
+		forceHeader:  s.headerShown(),
+	})
 	if !ok {
 		return 0, false
 	}
 	next := time.Second
 	if nextCap > 0 && nextCap < next {
 		next = nextCap
+	}
+	if slideDistX != 0 {
+		next = min(next, time.Duration(slideRem*1000+20)*time.Millisecond)
 	}
 	if d.dev.LiftBusy() {
 		next = min(next, fxLiftPace)

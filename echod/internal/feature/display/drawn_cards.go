@@ -225,6 +225,8 @@ func (r *paint) visible(top, bottom int) bool {
 		return false
 	case 2:
 		return true
+	case 3:
+		return bottom > r.dst.Rect.Min.Y-r.s(32) && top < r.dst.Rect.Max.Y+r.s(32)
 	}
 	return bottom > 0 && top < r.h
 }

@@ -1,0 +1,806 @@
+//go:build !dot && !spot
+
+package display
+
+import (
+	"errors"
+	"image"
+	"image/color"
+	"log/slog"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
+)
+
+// Fork-only P1.9 Unified GPU Layer Runtime + 2x-Viewport Tiled Scroll Ring + 1:1 Finger Tracking:
+//
+// Replaces bespoke full-screen branching shaders (fxScrollShader, fxDashShader, fxDrawerSlideShader)
+// with tiny branchless OP_FX_ITEMS quad programs that fit cleanly inside both stock 16-slot helpers
+// and v2 32-slot helpers:
+//   - Base (FXPresent, slot 0 fxProgLayerBase): single uniform-selected opaque backdrop (page(c),
+//     t0, t2, or frozen t3) with optional cubic-eased dimming.
+//   - Textured quads (FXItems, branchless 5-line fragment): fxProgQuadT1 (slot 4, primary tiled
+//     scroll ring), fxProgQuadT4 (slot 7, drawer panel chrome), fxProgQuadT5 (slot 1, drawer tiled
+//     row ring). All scroll/slide/clip/edge-fade math executes in the vertex half with integer
+//     pixel snapping for crisp GL_NEAREST text.
+//   - Analytic SDF shapes (FXItems, slot 15 fxProgQuadSDF): scrollbar thumb (tracks animated scroll
+//     at 60 fps), GPU press tint, and Dashboard left-edge handle — shaded ONLY inside each shape's
+//     tight bounding box instead of per full-screen pixel.
+//   - Mode B overlays (FXItems, slot 14 fxProgOverlay, Set 3): tight non-zero overlay quads from
+//     canvas_tex, preserving exact render.go z-order and privacy indicators.
+//
+// 4-ItemSet layout (never exceeds FX_ITEMSETS=4):
+//   Set 0: primary strip (t1) OR drawer panel (t4)
+//   Set 1: drawer row strip (t5)
+//   Set 2: analytic SDF shapes (scrollbar thumb, press tint, dashboard handle)
+//   Set 3: Mode B transparent overlay quads (canvas)
+
+const (
+	fxProgLayerBase uint32 = 0  // FXPresent: opaque backdrop (page/t0/t2/t3 + dim ease)
+	fxProgQuadT5    uint32 = 1  // FXItems: branchless quad sampling t5 (drawer row ring)
+	fxProgQuadT1    uint32 = 4  // FXItems: branchless quad sampling t1 (page scroll ring)
+	fxProgQuadT4    uint32 = 7  // FXItems: branchless quad sampling t4 (drawer panel)
+	fxProgQuadSDF   uint32 = 15 // FXItems: branchless rounded-rect SDF (thumb/press/handle)
+
+	// V2-only extra slots (only compiled when Caps().MaxPrograms >= 18):
+	fxProgQuadT6 uint32 = 16 // FXItems: active modal / bottom keyboard / options in t6
+	fxProgQuadT3 uint32 = 17 // FXItems: sliding frozen outgoing page snapshot in t3
+
+	fxItemSetPrimary uint32 = 0
+	fxItemSetList    uint32 = 1
+	fxItemSetSDF     uint32 = 2
+	// fxOverlayItemSet = 3 (defined in gpu_overlay_fork.go)
+
+	// Per-item vertex transform flags for fxTexQuadShader (a2.x):
+	fxQuadFlagScroll uint32 = 1 << 0 // apply animated vertical scroll + clip to [clipY0, clipY1]
+	fxQuadFlagSlide  uint32 = 1 << 1 // apply animated horizontal slide X offset
+
+	// Per-item vertex flags for fxQuadSDFShader (a2.y):
+	fxSDFFlagThumb uint32 = 1 << 0 // scrollbar thumb whose Y tracks animated scroll
+	fxSDFFlagSlide uint32 = 1 << 1 // apply animated horizontal slide X offset
+
+	// Layer base modes (p[0].x):
+	fxBaseModeCanvas float32 = 0 // page(c) * dimK
+	fxBaseModeT0     float32 = 1 // t0 * dimK
+	fxBaseModeT2     float32 = 2 // t2 * dimK
+	fxBaseModeT3     float32 = 3 // t3 * dimK
+)
+
+// fxLayerBaseShader renders the full-screen opaque backdrop with optional cubic-eased dimming.
+//
+//	p[0] = (mode, dim0, dim1, dimDur)
+//	p[1] = (slideElapsed, 0, 0, 0)
+const fxLayerBaseShader = `
+vec3 fx(vec2 c) {
+	float dur = p[0].w;
+	float t = dur > 0.001 ? clamp((since + p[1].x) / dur, 0.0, 1.0) : 1.0;
+	float u = 1.0 - t;
+	float dimK = mix(p[0].y, p[0].z, 1.0 - u * u * u);
+	float mode = p[0].x;
+	if (mode < 0.5) {
+		return page(c) * dimK;
+	}
+	if (mode < 1.5) {
+		return texture2D(t0, c / csize).rgb * dimK;
+	}
+	if (mode < 2.5) {
+		return texture2D(t2, c / csize).rgb * dimK;
+	}
+	return texture2D(t3, c / csize).rgb * dimK;
+}
+`
+
+// fxTexQuadShaderTemplate is a branchless textured quad shader for OP_FX_ITEMS. All scroll/slide
+// easing, viewport clipping, pixel snapping, and edge-fade setup happen per-vertex; the fragment
+// shader executes one texture2D + 2 clamps with zero runtime branches.
+//
+//	p[0] = (fromScroll, toScroll, scrollDur, maxScroll)
+//	p[1] = (slideDistX, slideDur, slideElapsed, fadePx)
+//	p[2] = (clipY0, clipY1, texW, texH)
+//	a0   = (dstX0, dstY0, dstX1, dstY1) in canvas pixels before scroll/slide
+//	a1   = (srcX0, srcY0, srcX1, srcY1) in texture pixels
+//	a2   = (flags, alpha, 0, 0)
+const fxTexQuadShaderTemplate = `
+varying highp vec2 v_uv;
+varying highp vec4 v_fade;
+varying lowp float v_alpha;
+
+#ifdef VERTEX
+void item() {
+	float ldur = p[0].z;
+	float lt = ldur > 0.001 ? clamp(since / ldur, 0.0, 1.0) : 1.0;
+	float lu = 1.0 - lt;
+	float scroll = floor(mix(p[0].x, p[0].y, 1.0 - lu * lu * lu) + 0.5);
+
+	float sdur = p[1].y;
+	float st = sdur > 0.001 ? clamp((since + p[1].z) / sdur, 0.0, 1.0) : 1.0;
+	float su = 1.0 - st;
+	float slideX = floor(p[1].x * (su * su * su) + 0.5);
+
+	float flags = a2.x;
+	float doScroll = mod(flags, 2.0);
+	float doSlide = mod(floor(flags * 0.5), 2.0);
+
+	float dx0 = a0.x + slideX * doSlide;
+	float dx1 = a0.z + slideX * doSlide;
+	float sy0 = a0.y - scroll * doScroll;
+	float sy1 = a0.w - scroll * doScroll;
+
+	float clipY0 = p[2].x;
+	float clipY1 = p[2].y;
+	float cy0 = doScroll > 0.5 ? clamp(sy0, clipY0, clipY1) : sy0;
+	float cy1 = doScroll > 0.5 ? clamp(sy1, clipY0, clipY1) : sy1;
+	if (cy1 <= cy0) {
+		v_uv = vec2(0.0);
+		v_fade = vec4(1.0);
+		v_alpha = 0.0;
+		gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
+		return;
+	}
+	float spanY = max(sy1 - sy0, 0.001);
+	float ty0 = mix(a1.y, a1.w, (cy0 - sy0) / spanY);
+	float ty1 = mix(a1.y, a1.w, (cy1 - sy0) / spanY);
+	vec2 pos = vec2(mix(dx0, dx1, corner.x), mix(cy0, cy1, corner.y));
+	v_uv = vec2(mix(a1.x, a1.z, corner.x) / p[2].z, mix(ty0, ty1, corner.y) / p[2].w);
+
+	if (doScroll > 0.5) {
+		float fadePx = p[1].w;
+		float invFade = 1.0 / max(fadePx, 1.0);
+		float topOn = step(0.5, fadePx) * clamp(scroll / max(fadePx, 1.0), 0.0, 1.0);
+		float botOn = step(0.5, fadePx) * clamp((p[0].w - scroll) / max(fadePx, 1.0), 0.0, 1.0);
+		v_fade = vec4(pos.y - clipY0, clipY1 - pos.y, mix(1000.0, invFade, topOn), mix(1000.0, invFade, botOn));
+	} else {
+		v_fade = vec4(1.0, 1.0, 1.0, 1.0);
+	}
+	v_alpha = a2.y;
+	gl_Position = at(pos);
+}
+#else
+vec4 color() {
+	vec4 fg = texture2D(SAMPLER, v_uv);
+	float vis = clamp(v_fade.x * v_fade.z, 0.0, 1.0) * clamp(v_fade.y * v_fade.w, 0.0, 1.0);
+	return fg * (vis * v_alpha);
+}
+#endif
+`
+
+func fxTexQuadShader(sampler string) string {
+	return strings.ReplaceAll(fxTexQuadShaderTemplate, "SAMPLER", sampler)
+}
+
+// fxQuadSDFShader renders anti-aliased rounded rectangles (scrollbar thumb, press highlight tint,
+// Dashboard edge handle) strictly inside each shape's tight bounding box with zero fragment branches.
+//
+//	p[0] = (fromScroll, toScroll, scrollDur, maxScroll)
+//	p[1] = (slideDistX, slideDur, slideElapsed, 0)
+//	p[2] = (listY0, listY1, thumbH, thumbPadY)
+//	a0   = (x0, y0, x1, y1)  -- y0/y1 ignored when fxSDFFlagThumb is set
+//	a1   = (r, g, b, alpha)  -- straight RGB + alpha (premultiplied in fragment)
+//	a2   = (radius, flags, 0, 0)
+const fxQuadSDFShader = `
+varying highp vec2 v_pos;
+varying highp vec4 v_rect;
+varying lowp vec4 v_col;
+varying highp float v_rad;
+
+#ifdef VERTEX
+void item() {
+	float ldur = p[0].z;
+	float lt = ldur > 0.001 ? clamp(since / ldur, 0.0, 1.0) : 1.0;
+	float lu = 1.0 - lt;
+	float scroll = mix(p[0].x, p[0].y, 1.0 - lu * lu * lu);
+
+	float sdur = p[1].y;
+	float st = sdur > 0.001 ? clamp((since + p[1].z) / sdur, 0.0, 1.0) : 1.0;
+	float su = 1.0 - st;
+	float slideX = floor(p[1].x * (su * su * su) + 0.5);
+
+	float flags = a2.y;
+	float isThumb = mod(flags, 2.0);
+	float doSlide = mod(floor(flags * 0.5), 2.0);
+
+	vec4 rc = a0;
+	if (isThumb > 0.5) {
+		float maxS = p[0].w;
+		if (maxS <= 0.5) {
+			v_pos = vec2(0.0);
+			v_rect = vec4(0.0);
+			v_col = vec4(0.0);
+			v_rad = 0.0;
+			gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
+			return;
+		}
+		float padY = p[2].w;
+		float thumbH = p[2].z;
+		float track = max((p[2].y - p[2].x) - 2.0 * padY - thumbH, 0.0);
+		float ty = p[2].x + padY + track * clamp(scroll / maxS, 0.0, 1.0);
+		rc.y = ty;
+		rc.w = ty + thumbH;
+	}
+	rc.x += slideX * doSlide;
+	rc.z += slideX * doSlide;
+
+	vec2 pos = mix(rc.xy - vec2(1.0), rc.zw + vec2(1.0), corner);
+	v_pos = pos;
+	v_rect = rc;
+	v_col = a1;
+	v_rad = a2.x;
+	gl_Position = at(pos);
+}
+#else
+vec4 color() {
+	vec2 hs = (v_rect.zw - v_rect.xy) * 0.5;
+	float r = min(v_rad, min(hs.x, hs.y));
+	vec2 q = abs(v_pos - (v_rect.xy + hs)) - (hs - vec2(r));
+	float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+	float a = clamp(0.5 - d, 0.0, 1.0) * v_col.a;
+	return vec4(v_col.rgb * a, a);
+}
+#endif
+`
+
+func (g *gpuUIState) ensureLayerRuntime(dev interface {
+	GPUFXGen() uint64
+	SetFXProgram(slot, kind uint32, src string) error
+}) uint64 {
+	gen := g.ensurePrograms(dev)
+	if gen == 0 {
+		return 0
+	}
+	if g.layerTried == gen {
+		if g.layerOK {
+			return gen
+		}
+		return 0
+	}
+	g.layerTried = gen
+	if err := dev.SetFXProgram(fxProgQuadT1, gpu.FXItems, fxTexQuadShader("t1")); err != nil {
+		slog.Warn("gpu ui: quad-t1 shader failed; using CPU", "err", err)
+		return 0
+	}
+	if err := dev.SetFXProgram(fxProgQuadT4, gpu.FXItems, fxTexQuadShader("t4")); err != nil {
+		slog.Warn("gpu ui: quad-t4 shader failed; using CPU", "err", err)
+		return 0
+	}
+	if err := dev.SetFXProgram(fxProgQuadT5, gpu.FXItems, fxTexQuadShader("t5")); err != nil {
+		slog.Warn("gpu ui: quad-t5 shader failed; using CPU", "err", err)
+		return 0
+	}
+	if err := dev.SetFXProgram(fxProgQuadSDF, gpu.FXItems, fxQuadSDFShader); err != nil {
+		slog.Warn("gpu ui: quad-sdf shader failed; using CPU", "err", err)
+		return 0
+	}
+	g.layerOK = true
+	return gen
+}
+
+func (g *gpuUIState) ensureExtraQuadsV2(dev interface {
+	GPUFXGen() uint64
+	SetFXProgram(slot, kind uint32, src string) error
+}) bool {
+	gen := g.ensureLayerRuntime(dev)
+	if gen == 0 {
+		return false
+	}
+	if capper, ok := dev.(interface{ GPUCaps() gpu.Caps }); ok {
+		if capper.GPUCaps().MaxPrograms <= fxProgQuadT3 {
+			return false
+		}
+	} else {
+		return false
+	}
+	if g.extraQuadsTried == gen {
+		return g.extraQuadsOK
+	}
+	g.extraQuadsTried = gen
+	if err := dev.SetFXProgram(fxProgQuadT6, gpu.FXItems, fxTexQuadShader("t6")); err != nil {
+		slog.Warn("gpu ui: quad-t6 shader failed", "err", err)
+		return false
+	}
+	if err := dev.SetFXProgram(fxProgQuadT3, gpu.FXItems, fxTexQuadShader("t3")); err != nil {
+		slog.Warn("gpu ui: quad-t3 shader failed", "err", err)
+		return false
+	}
+	g.extraQuadsOK = true
+	return true
+}
+
+// gpuScrollRing manages a fixed-RAM 2x-viewport tiled scroll ring in a single GPU texture slot.
+// Any arbitrarily tall list, video grid, or dashboard (even >10,000 px) lives inside a compact
+// ring texture (typically 4-6 tiles of 256 px = ~4-8 MB VRAM, 0 B Go heap, 0 B resident memfd
+// after FALLOC_FL_PUNCH_HOLE).
+type gpuScrollRing struct {
+	slot       uint32
+	owner      fxTexOwner
+	gen        uint64
+	layoutKey  [32]byte
+	texW       int
+	texH       int
+	tileH      int
+	numTiles   int
+	totalH     int
+	viewportH  int
+	tileIndex  []int    // per ring slot: resident content tile index (-1 = empty)
+	tileHashes []uint64 // per ring slot: content hash of resident tile (0 = empty)
+	top        int
+}
+
+func (sr *gpuScrollRing) invalidate() {
+	sr.gen = 0
+	sr.texW, sr.texH = 0, 0
+	for i := range sr.tileIndex {
+		sr.tileIndex[i] = -1
+		sr.tileHashes[i] = 0
+	}
+}
+
+func (sr *gpuScrollRing) reset(g *gpuUIState, dev interface{ ReleaseFXTexture(uint32) }) {
+	if sr.gen == 0 && g.texOwner[sr.slot] != sr.owner {
+		return
+	}
+	sr.gen = 0
+	sr.layoutKey = [32]byte{}
+	sr.texW, sr.texH, sr.tileH, sr.numTiles, sr.totalH, sr.viewportH, sr.top = 0, 0, 0, 0, 0, 0, 0
+	sr.tileIndex = nil
+	sr.tileHashes = nil
+	if dev != nil {
+		g.releaseOwned(dev, sr.slot, sr.owner)
+	}
+}
+
+// ringGeometry computes tile height, ring tile count, and total ring texture height for a scroll
+// viewport of height viewportH and content height totalH, respecting preferredTileH and maxTex.
+func ringGeometry(viewportH, totalH, preferredTileH, maxTex int) (tileH, numTiles, texH int) {
+	if viewportH <= 0 || totalH <= 0 {
+		return 0, 0, 0
+	}
+	if maxTex <= 0 {
+		maxTex = 4096
+	}
+	tileH = preferredTileH
+	if tileH < 128 {
+		tileH = 256
+	}
+	if tileH > 512 {
+		tileH = 512
+	}
+	totalTiles := (totalH + tileH - 1) / tileH
+	needH := max(2*viewportH, viewportH+2*tileH)
+	ringTiles := (needH + tileH - 1) / tileH
+	if totalTiles < ringTiles {
+		ringTiles = totalTiles
+	}
+	maxTiles := maxTex / tileH
+	if maxTiles < 2 {
+		return 0, 0, 0
+	}
+	if ringTiles > maxTiles {
+		ringTiles = maxTiles
+	}
+	if ringTiles < 1 {
+		ringTiles = 1
+	}
+	return tileH, ringTiles, ringTiles * tileH
+}
+
+func preferredRingTileH(dev any) (tileH, maxTex int) {
+	tileH, maxTex = 256, 4096
+	if capper, ok := dev.(interface{ GPUCaps() gpu.Caps }); ok {
+		c := capper.GPUCaps()
+		if c.PreferredTileH >= 128 && c.PreferredTileH <= 512 {
+			tileH = int(c.PreferredTileH)
+		}
+		if c.MaxTexSize > 0 {
+			maxTex = int(c.MaxTexSize)
+		}
+	}
+	return tileH, maxTex
+}
+
+// paintOwnedSurface claims slot for owner BEFORE painting so an upload failure after replacing
+// the backing memfd never leaves a displaced owner believing its VRAM texture is still live.
+func (g *gpuUIState) paintOwnedSurface(
+	dev interface {
+		PaintFXSurface(slot uint32, w, h int, rect image.Rectangle, linear, punchAfter bool, paint func(dst *image.RGBA) (int, int, bool)) (gpu.FXSurface, error)
+	},
+	slot uint32, owner fxTexOwner, w, h int, rect image.Rectangle, linear, punchAfter bool,
+	paint func(dst *image.RGBA) (int, int, bool),
+) error {
+	g.claimSlot(slot, owner)
+	_, err := dev.PaintFXSurface(slot, w, h, rect, linear, punchAfter, paint)
+	if err != nil {
+		if g.texOwner[slot] == owner {
+			g.texOwner[slot] = fxOwnerNone
+		}
+		return err
+	}
+	return nil
+}
+
+// sync ensures every tile covering [min(fromScroll,destScroll), max(fromScroll,destScroll)+viewportH]
+// plus up to 1 lookahead tile on each side (never exceeding numTiles) is freshly rasterized in VRAM.
+// If the animated jump exceeds the ring's capacity, sync prioritizes destScroll and returns
+// snapped=true so the caller snaps straight to destScroll instead of sliding over uncached tiles.
+func (sr *gpuScrollRing) sync(
+	d *Display,
+	gen uint64,
+	slot uint32,
+	owner fxTexOwner,
+	layoutKey [32]byte,
+	dstOriginX, texW, viewportH, totalH int,
+	fromScroll, destScroll int,
+	tileHashFn func(tileK int) uint64,
+	paintTileFn func(tileDst *image.RGBA, tileK, contentY0, contentY1 int),
+) (snapped, ok bool) {
+	sr.slot = slot
+	sr.owner = owner
+	prefTileH, maxTex := preferredRingTileH(d.dev)
+	if texW <= 0 || texW > maxTex || viewportH <= 0 || totalH <= 0 {
+		return false, false
+	}
+	tileH, numTiles, texH := ringGeometry(viewportH, totalH, prefTileH, maxTex)
+	if numTiles == 0 || texH <= 0 {
+		return false, false
+	}
+	totalTiles := (totalH + tileH - 1) / tileH
+
+	loY := max(0, min(fromScroll, destScroll))
+	hiY := min(totalH, max(fromScroll, destScroll)+viewportH)
+	visLo := max(0, loY/tileH)
+	visHi := min(totalTiles, (hiY+tileH-1)/tileH)
+	if visHi <= visLo {
+		visHi = min(totalTiles, visLo+1)
+	}
+	// If an instant jump (upward or downward) spans more tiles than the ring holds, prioritize the
+	// destination viewport and tell the caller to snap instead of animating across uncached tiles.
+	if visHi-visLo > numTiles {
+		snapped = true
+		visLo = max(0, destScroll/tileH)
+		visHi = min(totalTiles, (destScroll+viewportH+tileH-1)/tileH)
+		if visHi <= visLo {
+			visHi = min(totalTiles, visLo+1)
+		}
+		if visHi-visLo > numTiles {
+			visHi = visLo + numTiles
+		}
+	}
+	lookLo, lookHi := visLo, visHi
+	if lookHi < totalTiles && lookHi-lookLo < numTiles {
+		lookHi++
+	}
+	if lookLo > 0 && lookHi-lookLo < numTiles {
+		lookLo--
+	}
+
+	canSub := sr.gen == gen && d.gpuUI.texOwner[slot] == owner &&
+		sr.layoutKey == layoutKey && sr.texW == texW && sr.texH == texH &&
+		sr.tileH == tileH && sr.numTiles == numTiles && len(sr.tileIndex) == numTiles
+
+	paintIntoSlot := func(ringDst *image.RGBA, tileK int) (int, int, int) {
+		rs := tileK % numTiles
+		y0 := rs * tileH
+		y1 := y0 + tileH
+		cY0 := tileK * tileH
+		cY1 := min(cY0+tileH, totalH)
+		clearStripRows(ringDst, y0, y1)
+		tileDst := image.RGBA{
+			Pix:    ringDst.Pix[y0*ringDst.Stride : y1*ringDst.Stride],
+			Stride: ringDst.Stride,
+			Rect:   image.Rect(dstOriginX, cY0, dstOriginX+texW, cY0+tileH),
+		}
+		paintTileFn(&tileDst, tileK, cY0, cY1)
+		return y0, y1, brightestRGBARows(ringDst, y0, y1)
+	}
+
+	fullRebuild := func() (bool, bool) {
+		sr.tileIndex = make([]int, numTiles)
+		sr.tileHashes = make([]uint64, numTiles)
+		for i := range sr.tileIndex {
+			sr.tileIndex[i] = -1
+		}
+		// Compute tile hashes BEFORE painting so any async decode finishing mid-paint leaves a
+		// mismatch and triggers a clean single-tile refresh on the next frame.
+		preHashes := make([]uint64, lookHi-lookLo)
+		for k := lookLo; k < lookHi; k++ {
+			preHashes[k-lookLo] = tileHashFn(k)
+		}
+		sr.top = 0
+		var top int
+		err := d.gpuUI.paintOwnedSurface(d.dev, slot, owner, texW, texH, image.Rect(0, 0, texW, texH), false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			for k := lookLo; k < lookHi; k++ {
+				_, _, bt := paintIntoSlot(dst, k)
+				if bt > top {
+					top = bt
+				}
+			}
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: scroll ring full paint failed", "slot", slot, "err", err)
+			sr.invalidate()
+			return false, false
+		}
+		for k := lookLo; k < lookHi; k++ {
+			rs := k % numTiles
+			sr.tileIndex[rs] = k
+			sr.tileHashes[rs] = preHashes[k-lookLo]
+		}
+		sr.gen = gen
+		sr.layoutKey = layoutKey
+		sr.texW, sr.texH = texW, texH
+		sr.tileH, sr.numTiles = tileH, numTiles
+		sr.totalH, sr.viewportH = totalH, viewportH
+		sr.top = top
+		return snapped, true
+	}
+
+	if !canSub {
+		return fullRebuild()
+	}
+
+	for k := lookLo; k < lookHi; k++ {
+		rs := k % numTiles
+		h := tileHashFn(k)
+		if sr.tileIndex[rs] == k && sr.tileHashes[rs] == h {
+			continue
+		}
+		var bt int
+		_, err := d.dev.PaintFXSurfaceRows(slot, texW, texH, image.Rect(0, 0, texW, texH), false, true, func(dst *image.RGBA) (int, int, bool) {
+			y0, y1, top := paintIntoSlot(dst, k)
+			bt = top
+			return y0, y1, true
+		})
+		if errors.Is(err, gpu.ErrSurfaceLost) {
+			return fullRebuild()
+		}
+		if err != nil {
+			slog.Warn("gpu ui: scroll ring tile upload failed", "slot", slot, "tile", k, "err", err)
+			if d.gpuUI.texOwner[slot] == owner {
+				d.gpuUI.texOwner[slot] = fxOwnerNone
+			}
+			sr.invalidate()
+			return false, false
+		}
+		sr.tileIndex[rs] = k
+		sr.tileHashes[rs] = h
+		if bt > sr.top {
+			sr.top = bt
+		}
+	}
+	sr.totalH = totalH
+	sr.viewportH = viewportH
+	return snapped, true
+}
+
+// tileQuads builds one disjoint textured quad per resident tile covering the full animated scroll
+// range [min(fromScroll, toScroll), max(fromScroll, toScroll)+list.Dy()]. Because each tile never
+// spans the ring wrap boundary, self-timed GPU scroll animations glide smoothly across wraps with
+// zero overdraw and zero fragment branching.
+func (sr *gpuScrollRing) tileQuads(list image.Rectangle, fromScroll, toScroll float64, flags uint32) [][12]float32 {
+	if sr.numTiles == 0 || sr.tileH <= 0 || sr.totalH <= 0 {
+		return nil
+	}
+	loY := max(0, int(math.Floor(min(fromScroll, toScroll))))
+	hiY := min(sr.totalH, int(math.Ceil(max(fromScroll, toScroll)))+list.Dy())
+	totalTiles := (sr.totalH + sr.tileH - 1) / sr.tileH
+	firstTile := max(0, loY/sr.tileH)
+	lastTile := min(totalTiles, (hiY+sr.tileH-1)/sr.tileH)
+	if lastTile <= firstTile {
+		return nil
+	}
+	quads := make([][12]float32, 0, lastTile-firstTile)
+	x0, x1 := float32(list.Min.X), float32(list.Max.X)
+	srcW := float32(sr.texW)
+	for k := firstTile; k < lastTile; k++ {
+		rs := k % sr.numTiles
+		if rs >= len(sr.tileIndex) || sr.tileIndex[rs] != k {
+			continue
+		}
+		cY0 := k * sr.tileH
+		cY1 := min(cY0+sr.tileH, sr.totalH)
+		h := cY1 - cY0
+		if h <= 0 {
+			continue
+		}
+		srcY0 := float32(rs * sr.tileH)
+		quads = append(quads, [12]float32{
+			x0, float32(list.Min.Y + cY0), x1, float32(list.Min.Y + cY1),
+			0, srcY0, srcW, srcY0 + float32(h),
+			float32(flags), 1, 0, 0,
+		})
+	}
+	return quads
+}
+
+// gpuScrollAnim drives 1:1 fingertip tracking while a finger is down on the glass and smooth
+// 60 fps cubic ease-out ONLY after finger release (e.g. swipe/flick steps).
+type gpuScrollAnim struct {
+	key  [32]byte
+	from float64
+	to   int
+	dur  float64
+	at   time.Time
+}
+
+func (a *gpuScrollAnim) reset() {
+	a.key = [32]byte{}
+	a.from, a.to, a.dur = 0, 0, 0
+	a.at = time.Time{}
+}
+
+func (a *gpuScrollAnim) snap(scroll int) {
+	a.from = float64(scroll)
+	a.to = scroll
+	a.dur = 0
+	a.at = time.Time{}
+}
+
+func (a *gpuScrollAnim) step(key [32]byte, scroll int, fingerDown bool, now time.Time, easeMs int) (fromScroll float64, durSec float32, everyMs, untilMs uint32) {
+	if fingerDown {
+		// 1:1 direct tracking while finger is touching the glass: zero rubbery easing lag.
+		a.key = key
+		a.from = float64(scroll)
+		a.to = scroll
+		a.dur = 0
+		a.at = now
+		return float64(scroll), 0, 0, 0
+	}
+	fromScroll = float64(scroll)
+	baseDur := float64(easeMs) / 1000.0
+	if a.key == key {
+		cur := float64(a.to)
+		prevDur := a.dur
+		if prevDur <= 0 {
+			prevDur = baseDur
+		}
+		var dt float64
+		inFlight := false
+		if !a.at.IsZero() && prevDur > 0 {
+			dt = now.Sub(a.at).Seconds()
+			if dt >= 0 && dt < prevDur {
+				u := 1 - dt/prevDur
+				ease := 1 - u*u*u
+				cur = a.from + (float64(a.to)-a.from)*ease
+				inFlight = true
+			}
+		}
+		if a.to != scroll {
+			fromScroll = cur
+			everyMs = fxScrollStepMs
+			untilMs = uint32(easeMs + fxScrollSlackMs)
+			durSec = float32(baseDur)
+			a.dur = baseDur
+			a.at = now
+		} else if inFlight && math.Abs(cur-float64(scroll)) > 0.5 {
+			rem := prevDur - dt
+			fromScroll = cur
+			everyMs = fxScrollStepMs
+			untilMs = uint32(rem*1000) + fxScrollSlackMs
+			durSec = float32(rem)
+			a.dur = rem
+			a.at = now
+		}
+	}
+	a.key = key
+	a.from = fromScroll
+	a.to = scroll
+	return fromScroll, durSec, everyMs, untilMs
+}
+
+func sdfRectItem(r image.Rectangle, c color.RGBA, alpha, radius float32, flags uint32) [12]float32 {
+	return [12]float32{
+		float32(r.Min.X), float32(r.Min.Y), float32(r.Max.X), float32(r.Max.Y),
+		float32(c.R) / 255, float32(c.G) / 255, float32(c.B) / 255, alpha,
+		radius, float32(flags), 0, 0,
+	}
+}
+
+func sdfThumbItem(x0, x1 float32, c color.RGBA, flags uint32) [12]float32 {
+	return [12]float32{
+		x0, 0, x1, 0,
+		float32(c.R) / 255, float32(c.G) / 255, float32(c.B) / 255, 1,
+		(x1 - x0) * 0.5, float32(flags | fxSDFFlagThumb), 0, 0,
+	}
+}
+
+// gpuLayerFrame describes one complete GPU Layer Runtime frame (base backdrop + up to 3 page/SDF
+// item sets; Set 3 is reserved for Mode B overlays).
+type gpuLayerFrame struct {
+	baseMode     float32
+	baseReads    uint32
+	dim0, dim1   float32
+	dimDur       float32
+	slideDistX   float32
+	slideDur     float32
+	slideElapsed float32
+
+	// Scroll animation & clip shared across tiled strip quads and SDF scrollbar thumb.
+	list       image.Rectangle
+	fromScroll float64
+	toScroll   int
+	scrollDur  float32
+	maxScroll  int
+	fadePx     float32
+	thumbH     float32
+	thumbPadY  float32
+
+	// Optional Set 0 textured quads (e.g. primary t1 ring OR drawer t4 panel).
+	set0Prog  uint32
+	set0Reads uint32
+	set0TexW  int
+	set0TexH  int
+	set0Quads [][12]float32
+
+	// Optional Set 1 textured quads (e.g. drawer t5 row ring).
+	set1Prog  uint32
+	set1Reads uint32
+	set1TexW  int
+	set1TexH  int
+	set1Quads [][12]float32
+
+	// Optional Set 2 analytic SDF shapes (thumb, press tint, dashboard handle).
+	sdfQuads [][12]float32
+
+	everyMs     uint32
+	untilMs     uint32
+	baseTop     int
+	portalPill  image.Rectangle
+	clearAlerts bool
+	forceHeader bool
+	ytappActive bool
+}
+
+func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (time.Duration, bool) {
+	// Verify Mode B overlay program availability BEFORE queueing Sets 0-2 so a refused overlay
+	// shader never leaves stale item sets armed for the next FX present on stock helpers.
+	if gpuOverlayActive(s) || f.forceHeader {
+		if d.gpuUI.ensureOverlayProgram(d.dev) == 0 {
+			return 0, false
+		}
+	}
+	if len(f.set0Quads) > 0 {
+		p := [][4]float32{
+			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
+			{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
+			{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set0TexW, 1)), float32(max(f.set0TexH, 1))},
+		}
+		if err := d.dev.SetFXItems(f.set0Prog, fxItemSetPrimary, f.set0Quads, p, f.set0Reads); err != nil {
+			slog.Warn("gpu ui: set0 items failed", "prog", f.set0Prog, "err", err)
+			return 0, false
+		}
+	}
+	if len(f.set1Quads) > 0 {
+		p := [][4]float32{
+			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
+			{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
+			{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set1TexW, 1)), float32(max(f.set1TexH, 1))},
+		}
+		if err := d.dev.SetFXItems(f.set1Prog, fxItemSetList, f.set1Quads, p, f.set1Reads); err != nil {
+			slog.Warn("gpu ui: set1 items failed", "prog", f.set1Prog, "err", err)
+			return 0, false
+		}
+	}
+	if len(f.sdfQuads) > 0 {
+		p := [][4]float32{
+			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
+			{f.slideDistX, f.slideDur, f.slideElapsed, 0},
+			{float32(f.list.Min.Y), float32(f.list.Max.Y), f.thumbH, f.thumbPadY},
+		}
+		if err := d.dev.SetFXItems(fxProgQuadSDF, fxItemSetSDF, f.sdfQuads, p, 0); err != nil {
+			slog.Warn("gpu ui: sdf items failed", "err", err)
+			return 0, false
+		}
+	}
+	baseParams := [][4]float32{
+		{f.baseMode, f.dim0, f.dim1, f.dimDur},
+		{f.slideElapsed, 0, 0, 0},
+	}
+	everyMs, untilMs := f.everyMs, f.untilMs
+	if d.dev.LiftBusy() {
+		everyMs, untilMs = 0, 0
+	}
+	return d.presentFXModeB(s, gen, fxProgLayerBase, baseParams, f.baseReads, everyMs, untilMs, f.baseTop, f.portalPill, f.clearAlerts, f.forceHeader, f.ytappActive)
+}

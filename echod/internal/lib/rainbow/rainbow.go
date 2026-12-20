@@ -49,17 +49,18 @@ type Screen struct {
 	geo  *geometry
 	want [2]int // the size being prepared, while geo is someone else's
 
-	last     time.Time // the frame before
-	step     float64   // the time since it, in seconds
-	vis      float64   // how far the light is on, 0 to 1
-	lvl      float64   // the voice, smoothed
-	boost    float64   // the entry's push on the light, along the right
-	began    time.Time // when the light came on
-	wasLit   bool
-	src      *entrySrc
-	card     card
-	glowBufs glowBufs
-	frame    frame // Begin's, for Finish
+	last        time.Time // the frame before
+	step        float64   // the time since it, in seconds
+	vis         float64   // how far the light is on, 0 to 1
+	lvl         float64   // the voice, smoothed
+	boost       float64   // the entry's push on the light, along the right
+	began       time.Time // when the light came on
+	wasLit      bool
+	gpuEntering bool
+	src         *entrySrc
+	card        card
+	glowBufs    glowBufs
+	frame       frame // Begin's, for Finish
 }
 
 // Workers is how many goroutines the heavy parts are split over: the Show's four cores but one, left
@@ -119,6 +120,9 @@ func (s *Screen) Draw(dst *image.RGBA, now time.Time, t Turn, f Faces) image.Rec
 // so the caller can ask whether there is anything to draw (Active, Busy) before drawing the page.
 // Finish is the rest, over the page. A Begin without its Finish is let go by the next Begin.
 func (s *Screen) Begin(w, h int, now time.Time, t Turn) {
+	if s.frame.g != nil && s.frame.g.w == w && s.frame.g.h == h && now.Equal(s.frame.now) {
+		return
+	}
 	dt := 0.0
 	if !s.last.IsZero() {
 		dt = min(max(now.Sub(s.last).Seconds(), 0), 0.1)
@@ -126,7 +130,7 @@ func (s *Screen) Begin(w, h int, now time.Time, t Turn) {
 	s.last, s.step = now, dt
 	on := lit(t.Phase)
 	if !on && s.vis < 0.004 && !s.card.up() {
-		s.vis, s.wasLit, s.src, s.boost = 0, false, nil, 0
+		s.vis, s.wasLit, s.src, s.gpuEntering, s.boost = 0, false, nil, false, 0
 		s.frame = frame{}
 		return
 	}
@@ -161,11 +165,12 @@ func (s *Screen) Begin(w, h int, now time.Time, t Turn) {
 	}
 
 	s.boost = 0
-	entering := on && a < entryEnd && (s.src != nil || capture)
+	entering := on && a < entryEnd && (s.src != nil || capture || s.gpuEntering)
 	if entering {
 		s.boost = push(a)
 	} else if !on || a >= entryEnd {
 		s.src = nil
+		s.gpuEntering = false
 	}
 	glowing := s.vis > 0.004
 	if glowing {
@@ -191,7 +196,7 @@ func (s *Screen) Finish(dst *image.RGBA, f Faces) image.Rectangle {
 		return image.Rectangle{}
 	}
 	g := fr.g
-	if fr.capture {
+	if fr.capture || (fr.entering && s.src == nil) {
 		s.src = captureEntry(dst, s.src)
 	}
 	// The card's glass is the page under it, blurred, as it is before anything is drawn over it.
@@ -227,7 +232,7 @@ func (s *Screen) Active() bool { return s.frame.g != nil }
 // and the card going away or finding its height. The page wants frames at the turn's pace until it is
 // not.
 func (s *Screen) Busy() bool {
-	return s.vis > 0.004 || s.src != nil || s.card.moving()
+	return s.vis > 0.004 || s.src != nil || s.gpuEntering || s.card.moving()
 }
 
 // minf, maxf and clampf are min, max and a clamp to 0..1 for the light's float32s, written out: Go's

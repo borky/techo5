@@ -1,0 +1,224 @@
+//go:build linux
+
+package gpu
+
+import (
+	"errors"
+	"image"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+// Fork-only P1.8 Memfd-Backed Direct-Paint Surface Pool:
+//
+// Painting directly into the shared memfd eliminates the extra Go-heap *image.RGBA copy (3x -> 2x
+// RAM and zero upload memcpy). Static surfaces can additionally punch their memfd pages via
+// FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE immediately after GL upload (2x -> ~1x RAM while the
+// texture stays live in GPU memory).
+//
+// Safety contract:
+//   - Callers never retain *image.RGBA pointers to memfd memory across calls; the image header is
+//     stack-scoped to the paint callback, and callers hold only a generation-tagged FXSurface handle.
+//   - Punched slots may NEVER be read back or widened to a full upload from unrepainted memory;
+//     rows-only updates enforce sameLive on Go and FX_TEX_ROWS_ONLY (-ESTALE) on v2 helpers.
+//   - Only FX texture memfds (never techo5-page / techo5-frame / EGLImage buffers) may be punched.
+
+// FXSurface is an immutable, generation-tagged handle describing a live GPU FX texture slot.
+type FXSurface struct {
+	Slot uint32
+	W, H int
+	Gen  uint64
+}
+
+// FXTexResidentBytes returns the total resident bytes across all live, unpunched FX texture memfds.
+func (d *Display) FXTexResidentBytes() uint64 {
+	mu.Lock()
+	defer mu.Unlock()
+	return d.fxResidentBytesLocked(FXMaxTextures)
+}
+
+func (d *Display) fxResidentBytesLocked(excludeSlot uint32) uint64 {
+	var total uint64
+	for i := uint32(0); i < FXMaxTextures; i++ {
+		if i == excludeSlot {
+			continue
+		}
+		b := d.fx.tex[i]
+		if b == nil || len(b.mem) <= 4 || d.fx.punched[i] {
+			continue
+		}
+		total += uint64(len(b.mem))
+	}
+	return total
+}
+
+// PaintFXSurface paints directly into slot's shared memfd (zero heap RGBA, zero upload memcpy)
+// and uploads it to the GPU. rect's size must equal (w, h); its Min offset lets callers paint in
+// screen coordinates directly into the memfd.
+//
+// The paint callback returns (dirtyY0, dirtyY1, ok) in texture-relative rows [0..h]. Returning
+// (0, 0, true) uploads the whole texture; returning ok=false aborts without uploading.
+// When punchAfter is true, the memfd pages are reclaimed via FALLOC_FL_PUNCH_HOLE after upload.
+func (d *Display) PaintFXSurface(
+	slot uint32,
+	w, h int,
+	rect image.Rectangle,
+	linear, punchAfter bool,
+	paint func(dst *image.RGBA) (dirtyY0, dirtyY1 int, ok bool),
+) (FXSurface, error) {
+	return d.paintFXSurface(slot, w, h, rect, linear, punchAfter, false, paint)
+}
+
+// PaintFXSurfaceRows updates only a sub-band of rows inside an already-live same-size GPU texture
+// slot without widening to a full upload. Returns ErrSurfaceLost if the slot is fresh, resized, or
+// on a new helper generation, enforcing punch-hole safety on both stock and v2 helpers.
+func (d *Display) PaintFXSurfaceRows(
+	slot uint32,
+	w, h int,
+	rect image.Rectangle,
+	linear, punchAfter bool,
+	paint func(dst *image.RGBA) (dirtyY0, dirtyY1 int, ok bool),
+) (FXSurface, error) {
+	return d.paintFXSurface(slot, w, h, rect, linear, punchAfter, true, paint)
+}
+
+func (d *Display) paintFXSurface(
+	slot uint32,
+	w, h int,
+	rect image.Rectangle,
+	linear, punchAfter, rowsOnly bool,
+	paint func(dst *image.RGBA) (dirtyY0, dirtyY1 int, ok bool),
+) (FXSurface, error) {
+	if slot >= FXMaxTextures || paint == nil {
+		return FXSurface{}, errors.New("gpu: invalid FX surface arguments")
+	}
+	maxTex := int(d.Caps().MaxTexSize)
+	if maxTex <= 0 || maxTex > maxSide {
+		maxTex = maxSide
+	}
+	if w <= 0 || h <= 0 || w > maxTex || h > maxTex {
+		return FXSurface{}, errors.New("gpu: invalid FX surface bounds")
+	}
+	if rect.Empty() {
+		rect = image.Rect(0, 0, w, h)
+	} else if rect.Dx() != w || rect.Dy() != h {
+		return FXSurface{}, errors.New("gpu: FX surface rect size mismatch")
+	}
+	if err := d.reopen(nil); err != nil {
+		return FXSurface{}, err
+	}
+
+	need := w * h * 4
+	if budget := d.fxBudgetLimit(); budget > 0 {
+		mu.Lock()
+		other := d.fxResidentBytesLocked(slot)
+		mu.Unlock()
+		if other+uint64(need) > budget {
+			return FXSurface{}, ErrSurfaceBudget
+		}
+	}
+
+	if rowsOnly {
+		mu.Lock()
+		b := d.fx.tex[slot]
+		sameLive := b != nil && len(b.mem) == need && b.sent != nil && b.sent == running &&
+			d.fx.texW[slot] == w && d.fx.texH[slot] == h
+		mu.Unlock()
+		if !sameLive {
+			return FXSurface{}, ErrSurfaceLost
+		}
+	}
+
+	prevBuf := d.fx.tex[slot]
+	if err := sized(&d.fx.tex[slot], "techo5-fx-tex", need); err != nil {
+		return FXSurface{}, err
+	}
+	b := d.fx.tex[slot]
+	if b != prevBuf {
+		mu.Lock()
+		d.fx.texW[slot], d.fx.texH[slot] = 0, 0
+		d.fx.punched[slot] = false
+		d.fx.texGen[slot]++
+		mu.Unlock()
+	}
+
+	mu.Lock()
+	sameLive := b.sent != nil && b.sent == running && d.fx.texW[slot] == w && d.fx.texH[slot] == h
+	wasPunched := d.fx.punched[slot]
+	mu.Unlock()
+	if rowsOnly && !sameLive {
+		return FXSurface{}, ErrSurfaceLost
+	}
+
+	// Wrap b.mem in a stack-local RGBA header so callers never retain a pointer past this call.
+	dst := image.RGBA{
+		Pix:    b.mem[:need],
+		Stride: w * 4,
+		Rect:   rect,
+	}
+	y0, y1, ok := paint(&dst)
+	if !ok {
+		return FXSurface{}, nil
+	}
+	if y0 < 0 || y1 < y0 || y1 > h {
+		return FXSurface{}, errors.New("gpu: invalid FX surface dirty row range")
+	}
+	if rowsOnly && y1 <= y0 {
+		return FXSurface{}, errors.New("gpu: rows-only surface upload requires y1 > y0")
+	}
+	if !sameLive || wasPunched && !rowsOnly {
+		// Never issue a partial upload onto a fresh, resized, or previously punched slot unless
+		// rowsOnly explicitly guarantees the helper still holds the full texture in VRAM.
+		y0, y1 = 0, 0
+	} else if y1 == y0 {
+		y0, y1 = 0, 0
+	}
+
+	var flags uint32
+	if linear {
+		flags |= fxTexLinear
+	}
+	if rowsOnly && d.Caps().RowsOnlyTex() {
+		flags |= fxTexRowsOnly
+	}
+	mu.Lock()
+	fds := b.fdFor()
+	mu.Unlock()
+	_, hlp, err := callRunning(request{
+		op: opFXTexture,
+		a:  [7]uint32{slot, uint32(w), uint32(h), flags, uint32(y0), uint32(y1)},
+	}, fds, replyWait)
+	if err != nil {
+		if rowsOnly && errors.Is(err, syscall.ESTALE) {
+			return FXSurface{}, ErrSurfaceLost
+		}
+		return FXSurface{}, err
+	}
+
+	punched := false
+	if punchAfter || (wasPunched && rowsOnly) {
+		// Reclaim backing shmem pages immediately; ignore ENOSYS/EOPNOTSUPP on exotic kernels.
+		if unix.Fallocate(b.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, 0, int64(len(b.mem))) == nil {
+			punched = true
+		}
+	}
+
+	mu.Lock()
+	b.sent = hlp
+	d.fx.texW[slot], d.fx.texH[slot] = w, h
+	d.fx.punched[slot] = punched
+	if d.fx.texGen[slot] == 0 {
+		d.fx.texGen[slot] = 1
+	}
+	surf := FXSurface{Slot: slot, W: w, H: h, Gen: d.fx.texGen[slot]}
+	mu.Unlock()
+	return surf, nil
+}
+
+func (d *Display) fxBudgetLimit() uint64 {
+	if d.fx.budgetOverride > 0 {
+		return d.fx.budgetOverride
+	}
+	return FXTexBudgetBytes()
+}

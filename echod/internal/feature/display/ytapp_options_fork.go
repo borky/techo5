@@ -228,17 +228,21 @@ func (r *renderer) ytDrawOptionsModal(v *ytAppView, zones *[]ytZone) int {
 	}
 	rowRight := listView.Max.X - barReserve
 
+	// Clip all scrollable sections and rows strictly to listView via SubImage so partial rows at
+	// the top/bottom of smaller displays (e.g. Show 5) scroll smoothly without blank gaps or bleed.
+	clipped := r.dst.SubImage(listView).(*image.RGBA)
+	origDst := r.dst
+	r.dst = clipped
+
 	y := listView.Min.Y + r.s(6) - scroll
 	for si, sec := range sections {
 		if si > 0 {
 			y += secGap
 		}
 		// Section label
-		if y+secHdrH >= listView.Min.Y && y <= listView.Max.Y {
+		if y+secHdrH > listView.Min.Y && y < listView.Max.Y {
 			ty := y + r.s(20)
-			if ty-r.s(16) >= listView.Min.Y && ty <= listView.Max.Y {
-				r.text(fc.navBold, sec.Title(), listView.Min.X+r.s(6), ty, amber)
-			}
+			r.text(fc.navBold, sec.Title(), listView.Min.X+r.s(6), ty, amber)
 		}
 		y += secHdrH
 
@@ -247,10 +251,6 @@ func (r *renderer) ytDrawOptionsModal(v *ytAppView, zones *[]ytZone) int {
 			y += rowH + rowGap
 			vis := rr.Intersect(listView)
 			if vis.Empty() {
-				continue
-			}
-			// Only paint full rows cleanly inside viewport so scrolling never bleeds over header.
-			if rr.Min.Y < listView.Min.Y || rr.Max.Y > listView.Max.Y {
 				continue
 			}
 			r.roundFill(rr, r.sf(16), surface(4), surface(3))
@@ -306,9 +306,12 @@ func (r *renderer) ytDrawOptionsModal(v *ytAppView, zones *[]ytZone) int {
 			} else {
 				r.text(fc.labelBold, ytTruncate(r, fc.labelBold, lbl, textW), rr.Min.X+r.s(16), rr.Min.Y+rowH/2+r.s(6), cream)
 			}
-			*zones = append(*zones, ytZone{r: rr, kind: "option", id: it.ID})
+			if vis.Dy() >= r.s(12) {
+				*zones = append(*zones, ytZone{r: vis, kind: "option", id: it.ID})
+			}
 		}
 	}
+	r.dst = origDst
 
 	if maxScroll > 0 {
 		track := image.Rect(listView.Max.X-r.s(6), listView.Min.Y+r.s(4), listView.Max.X, listView.Max.Y-r.s(4))

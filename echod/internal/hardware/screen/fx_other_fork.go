@@ -28,6 +28,14 @@ func (d *Device) SetFXTexture(slot uint32, img *image.RGBA, linear bool, y0, y1 
 func (d *Device) SetFXTextureRowsOnly(slot uint32, img *image.RGBA, linear bool, y0, y1 int) error {
 	return errNoPanelGPU
 }
+func (d *Device) PaintFXSurface(slot uint32, w, h int, rect image.Rectangle, linear, punchAfter bool, paint func(dst *image.RGBA) (int, int, bool)) (gpu.FXSurface, error) {
+	return gpu.FXSurface{}, errNoPanelGPU
+}
+func (d *Device) PaintFXSurfaceRows(slot uint32, w, h int, rect image.Rectangle, linear, punchAfter bool, paint func(dst *image.RGBA) (int, int, bool)) (gpu.FXSurface, error) {
+	return gpu.FXSurface{}, errNoPanelGPU
+}
+func (d *Device) FXTexResidentBytes() uint64                              { return 0 }
+func (d *Device) FXTexBudgetBytes() uint64                                { return 0 }
 func (d *Device) AllocFXTexture(slot uint32, w, h int, linear bool) error { return errNoPanelGPU }
 func (d *Device) ReleaseFXTexture(slot uint32)                            {}
 func (d *Device) SetFXPass(progSlot, toSlot uint32, params [][4]float32, reads uint32, rect image.Rectangle) error {
@@ -42,3 +50,4 @@ func (d *Device) SetFXItems(progSlot, set uint32, items [][12]float32, params []
 func (d *Device) PresentFX(skipCanvas bool, progSlot uint32, params [][4]float32, reads, everyMs, untilMs uint32, top int) bool {
 	return false
 }
+func NewTestGPUDevice(w, h int) (*Device, error) { return nil, errNoPanelGPU }

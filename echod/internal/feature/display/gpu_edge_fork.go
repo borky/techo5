@@ -5,6 +5,7 @@ package display
 import (
 	"image"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
@@ -35,11 +36,16 @@ const (
 type edgeSwipeState struct {
 	mu         sync.Mutex
 	activeMask uint32 // bitmask of currently pressed contact IDs (0..MaxContacts-1)
+	fingerDown atomic.Bool
 	active     bool
 	mode       edgeSwipeMode
 	startX     int
 	startY     int
 	swallowAll bool // swallow all gestures from the fired contact until next fresh ContactDown
+}
+
+func (e *edgeSwipeState) isFingerDown() bool {
+	return e.fingerDown.Load()
 }
 
 func isPlainEdgeClock(p pageID) bool {
@@ -82,6 +88,7 @@ func (d *Display) edgeSwipeContact(c touch.Contact) {
 		d.edgeSwipe.mu.Lock()
 		wasEmpty := d.edgeSwipe.activeMask == 0
 		d.edgeSwipe.activeMask |= bit
+		d.edgeSwipe.fingerDown.Store(d.edgeSwipe.activeMask != 0)
 		d.edgeSwipe.active = false
 		d.edgeSwipe.mode = edgeModeNone
 		if wasEmpty {
@@ -228,6 +235,7 @@ func (d *Display) edgeSwipeContact(c touch.Contact) {
 		// just before emitting the release gesture (SwipeLeft/SwipeRight or follow-mode Release).
 		d.edgeSwipe.mu.Lock()
 		d.edgeSwipe.activeMask &^= bit
+		d.edgeSwipe.fingerDown.Store(d.edgeSwipe.activeMask != 0)
 		if c.ID == 0 {
 			d.edgeSwipe.active = false
 			d.edgeSwipe.mode = edgeModeNone

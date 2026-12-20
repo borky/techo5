@@ -539,22 +539,22 @@ func (f *fakeFXPrewarmDev) ReleaseFXTexture(slot uint32) {
 func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	var st gpuUIState
 	dev := &fakeFXPrewarmDev{gen: 1}
-	// Thirteen steps are the whole ladder (case 0..12), compiling all fifteen shader slots
-	// (fxProgScroll..fxProgOverlay, 0..14), including the camera, face, and Mode B overlay programs.
+	// Thirteen steps are the whole ladder (case 0..12), compiling all sixteen base shader slots
+	// (0..15) for the Unified GPU Layer Runtime, Mode B overlays, weather, turn, clock, and camera.
 	for range 13 {
 		st.prewarmStep(dev)
 	}
 	for _, slot := range []uint32{
-		fxProgScroll, fxProgPassthrough, fxProgWeatherItems, fxProgCue,
-		fxProgDash, fxProgGlow, fxProgFlip, fxProgDrawerSlide,
+		fxProgLayerBase, fxProgQuadT5, fxProgWeatherItems, fxProgCue,
+		fxProgQuadT1, fxProgGlow, fxProgFlip, fxProgQuadT4,
 		fxProgVolume, fxProgCrossfade, fxProgSheetDial, fxProgTurnVis,
-		fxProgCamera, fxProgFace, fxProgOverlay,
+		fxProgCamera, fxProgFace, fxProgOverlay, fxProgQuadSDF,
 	} {
 		if _, ok := dev.compiled[slot]; !ok {
 			t.Fatalf("prewarmStep did not compile shader slot %d", slot)
 		}
 	}
-	if !st.scrollOK || !st.weatherOK || !st.cueOK || !st.dashOK || !st.glowOK || !st.flipOK || !st.slideOK ||
+	if !st.layerBaseOK || !st.layerOK || !st.weatherOK || !st.cueOK || !st.glowOK || !st.flipOK ||
 		!st.volOK || !st.xfadeOK || !st.dialOK || !st.turnVisOK || !st.camOK || !st.faceOK || !st.overlayOK {
 		t.Fatal("expected all shader OK flags set after prewarm")
 	}
@@ -583,49 +583,48 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	}
 	st.disabled = 0
 	dev.gen = 1
-	// Resetting scroll releases only the slots it owns.
-	st.chromeImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
-	st.stripImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
-	st.claimSlot(fxTexChrome, fxOwnerScroll)
-	st.claimSlot(fxTexList, fxOwnerScroll)
+	// Resetting scroll releases only the slots it owns (t0/t1 for Settings; t4/t5/t2 for Drawer).
+	st.chromeGen = 1
+	st.sheetList.ring.slot, st.sheetList.ring.owner, st.sheetList.ring.gen = fxSlotStrip, fxOwnerScroll, 1
+	st.claimSlot(fxSlotPage, fxOwnerScroll)
+	st.claimSlot(fxSlotStrip, fxOwnerScroll)
 	st.resetScroll(dev)
 	if len(dev.released) != 2 {
 		t.Fatalf("released %v, want 2 slots", dev.released)
 	}
-	if st.texOwner[fxTexChrome] != fxOwnerNone || st.texOwner[fxTexList] != fxOwnerNone {
+	if st.texOwner[fxSlotPage] != fxOwnerNone || st.texOwner[fxSlotStrip] != fxOwnerNone {
 		t.Fatal("texOwner flags not cleared after release")
 	}
 
-	// Shared t2 ownership: Glow holds fxTexOverlay; Dashboard's claim of the same slot
+	// Shared t2 ownership: Glow holds fxTexOverlay; DrawerBG's claim of the same slot
 	// invalidates Glow's cached generation, and Glow's releaseOwned must not release a slot
-	// Dashboard now owns.
+	// DrawerBG now owns.
 	st.clock.glowGen = 7
 	st.claimSlot(fxTexOverlay, fxOwnerGlow)
 	if st.texOwner[fxTexOverlay] != fxOwnerGlow {
 		t.Fatalf("texOwner[fxTexOverlay] = %v, want fxOwnerGlow", st.texOwner[fxTexOverlay])
 	}
-	st.dash.ovGen = 5
-	st.claimSlot(fxTexOverlay, fxOwnerDash)
+	st.drawerBGGen = 5
+	st.claimSlot(fxTexOverlay, fxOwnerDrawerBG)
 	if st.clock.glowGen != 0 {
-		t.Fatalf("glowGen = %d after Dashboard claimed t2, want 0 (invalidated)", st.clock.glowGen)
+		t.Fatalf("glowGen = %d after DrawerBG claimed t2, want 0 (invalidated)", st.clock.glowGen)
 	}
-	if st.texOwner[fxTexOverlay] != fxOwnerDash {
-		t.Fatalf("texOwner[fxTexOverlay] = %v, want fxOwnerDash", st.texOwner[fxTexOverlay])
+	if st.texOwner[fxTexOverlay] != fxOwnerDrawerBG {
+		t.Fatalf("texOwner[fxTexOverlay] = %v, want fxOwnerDrawerBG", st.texOwner[fxTexOverlay])
 	}
 	releasedBefore := len(dev.released)
 	st.releaseOwned(dev, fxTexOverlay, fxOwnerGlow)
 	if len(dev.released) != releasedBefore {
-		t.Fatalf("releaseOwned by fxOwnerGlow released %v, want nothing (slot now Dashboard's)", dev.released[releasedBefore:])
+		t.Fatalf("releaseOwned by fxOwnerGlow released %v, want nothing (slot now DrawerBG's)", dev.released[releasedBefore:])
 	}
-	if st.texOwner[fxTexOverlay] != fxOwnerDash {
-		t.Fatalf("texOwner[fxTexOverlay] = %v after Glow's releaseOwned, want still fxOwnerDash", st.texOwner[fxTexOverlay])
+	if st.texOwner[fxTexOverlay] != fxOwnerDrawerBG {
+		t.Fatalf("texOwner[fxTexOverlay] = %v after Glow's releaseOwned, want still fxOwnerDrawerBG", st.texOwner[fxTexOverlay])
 	}
 
-	// resetDash releases fxTexOverlay while Dashboard owns it.
-	st.dash.ovImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
-	st.resetDash(dev)
+	// resetDrawer releases fxTexOverlay while DrawerBG owns it.
+	st.resetDrawer(dev)
 	if st.texOwner[fxTexOverlay] != fxOwnerNone {
-		t.Fatalf("texOwner[fxTexOverlay] = %v after resetDash, want fxOwnerNone", st.texOwner[fxTexOverlay])
+		t.Fatalf("texOwner[fxTexOverlay] = %v after resetDrawer, want fxOwnerNone", st.texOwner[fxTexOverlay])
 	}
 	overlayReleased := false
 	for _, slot := range dev.released[releasedBefore:] {
@@ -634,7 +633,7 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 		}
 	}
 	if !overlayReleased {
-		t.Fatalf("resetDash released %v, want fxTexOverlay among them", dev.released[releasedBefore:])
+		t.Fatalf("resetDrawer released %v, want fxTexOverlay among them", dev.released[releasedBefore:])
 	}
 
 	// Canvas freshness: a bumped seq (PresentFrame/video overwriting canvas_tex), a different
@@ -692,9 +691,11 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	// --- The new slot owners: picker, library, volume, media, controls, turn visualiser ---
 	// Picker takes t0/t1; Library claims t0 then t1 away from it, invalidating Picker's cached
 	// generations while its own stay; resetPicker then releases nothing (Library owns both).
-	st.picker.chromeGen, st.picker.stripGen = 3, 4
-	st.picker.stripTexW, st.picker.stripTexH = 640, 512
-	st.library.chromeGen, st.library.stripGen = 5, 6
+	st.picker.chromeGen, st.picker.ring.gen = 3, 4
+	st.picker.ring.slot, st.picker.ring.owner = fxSlotStrip, fxOwnerPicker
+	st.picker.ring.texW, st.picker.ring.texH = 640, 512
+	st.library.chromeGen, st.library.ring.gen = 5, 6
+	st.library.ring.slot, st.library.ring.owner = fxSlotStrip, fxOwnerLibrary
 	st.claimSlot(fxTexChrome, fxOwnerPicker)
 	st.claimSlot(fxTexList, fxOwnerPicker)
 	if st.texOwner[fxTexChrome] != fxOwnerPicker || st.texOwner[fxTexList] != fxOwnerPicker {
@@ -704,23 +705,22 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	if st.picker.chromeGen != 0 {
 		t.Fatalf("picker.chromeGen = %d after Library claimed t0, want 0 (invalidated)", st.picker.chromeGen)
 	}
-	if st.picker.stripGen != 4 || st.library.chromeGen != 5 {
-		t.Fatalf("claiming t0 disturbed the strip gens: picker=%d library=%d, want 4 and 5", st.picker.stripGen, st.library.chromeGen)
+	if st.picker.ring.gen != 4 || st.library.chromeGen != 5 {
+		t.Fatalf("claiming t0 disturbed the strip gens: picker=%d library=%d, want 4 and 5", st.picker.ring.gen, st.library.chromeGen)
 	}
 	st.claimSlot(fxTexList, fxOwnerLibrary)
-	if st.picker.stripGen != 0 || st.picker.stripTexW != 0 || st.picker.stripTexH != 0 {
-		t.Fatalf("picker strip survived Library claiming t1: gen=%d %dx%d, want 0 0x0", st.picker.stripGen, st.picker.stripTexW, st.picker.stripTexH)
+	if st.picker.ring.gen != 0 || st.picker.ring.texW != 0 || st.picker.ring.texH != 0 {
+		t.Fatalf("picker strip survived Library claiming t1: gen=%d %dx%d, want 0 0x0", st.picker.ring.gen, st.picker.ring.texW, st.picker.ring.texH)
 	}
-	if st.library.stripGen != 6 {
-		t.Fatalf("library.stripGen = %d, want 6 (its own generation untouched)", st.library.stripGen)
+	if st.library.ring.gen != 6 {
+		t.Fatalf("library.ring.gen = %d, want 6 (its own generation untouched)", st.library.ring.gen)
 	}
-	st.picker.chromeImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
 	released := len(dev.released)
 	st.resetPicker(dev)
 	if len(dev.released) != released {
 		t.Fatalf("resetPicker released %v, want nothing (Library owns t0/t1)", dev.released[released:])
 	}
-	if st.picker.chromeImg != nil || st.picker.chromeGen != 0 {
+	if st.picker.chromeGen != 0 || st.picker.ring.gen != 0 {
 		t.Fatal("resetPicker left its own state behind")
 	}
 	// resetLibrary releases the slots Library does own.
@@ -735,7 +735,7 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	}
 
 	// Library's own generations die when its slots are claimed away.
-	st.library.chromeGen, st.library.stripGen = 5, 6
+	st.library.chromeGen, st.library.ring.gen = 5, 6
 	st.claimSlot(fxTexChrome, fxOwnerLibrary)
 	st.claimSlot(fxTexList, fxOwnerLibrary)
 	st.claimSlot(fxTexChrome, fxOwnerScroll)
@@ -743,33 +743,33 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 		t.Fatalf("library.chromeGen = %d after Scroll claimed t0, want 0 (invalidated)", st.library.chromeGen)
 	}
 	st.claimSlot(fxTexList, fxOwnerMedia)
-	if st.library.stripGen != 0 {
-		t.Fatalf("library.stripGen = %d after Media claimed t1, want 0 (invalidated)", st.library.stripGen)
+	if st.library.ring.gen != 0 {
+		t.Fatalf("library.ring.gen = %d after Media claimed t1, want 0 (invalidated)", st.library.ring.gen)
 	}
 
-	// Volume holds t2; Dash claims it away (volume.gen dies) and resetVolume must not release
-	// Dash's slot even with an image of its own left to tear down.
+	// Volume holds t2; DrawerBG claims it away (volume.gen dies) and resetVolume must not release
+	// DrawerBG's slot even with an image of its own left to tear down.
 	st.volume.gen = 9
 	st.claimSlot(fxTexOverlay, fxOwnerVolume)
-	st.dash.ovGen = 5
-	st.claimSlot(fxTexOverlay, fxOwnerDash)
+	st.drawerBGGen = 5
+	st.claimSlot(fxTexOverlay, fxOwnerDrawerBG)
 	if st.volume.gen != 0 {
-		t.Fatalf("volume.gen = %d after Dash claimed t2, want 0 (invalidated)", st.volume.gen)
+		t.Fatalf("volume.gen = %d after DrawerBG claimed t2, want 0 (invalidated)", st.volume.gen)
 	}
-	if st.dash.ovGen != 5 {
-		t.Fatalf("dash.ovGen = %d, want 5 (its own generation untouched)", st.dash.ovGen)
+	if st.drawerBGGen != 5 {
+		t.Fatalf("drawerBGGen = %d, want 5 (its own generation untouched)", st.drawerBGGen)
 	}
 	st.volume.img = image.NewRGBA(image.Rect(0, 0, 8, 8))
 	released = len(dev.released)
 	st.resetVolume(dev)
 	if len(dev.released) != released {
-		t.Fatalf("resetVolume released %v, want nothing (Dash owns t2)", dev.released[released:])
+		t.Fatalf("resetVolume released %v, want nothing (DrawerBG owns t2)", dev.released[released:])
 	}
 	if st.volume.img != nil || st.volume.gen != 0 {
 		t.Fatal("resetVolume left its own state behind")
 	}
-	if st.texOwner[fxTexOverlay] != fxOwnerDash {
-		t.Fatal("resetVolume took Dash's slot")
+	if st.texOwner[fxTexOverlay] != fxOwnerDrawerBG {
+		t.Fatal("resetVolume took DrawerBG's slot")
 	}
 
 	// Controls hold t0; Scroll takes it back (controls.gen dies) and resetControls must not
@@ -832,31 +832,31 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	if st.texOwner[fxTexChrome] != fxOwnerCamera || st.texOwner[fxTexOverlay] != fxOwnerCamera {
 		t.Fatalf("camera did not take t0/t2: t0=%v t2=%v", st.texOwner[fxTexChrome], st.texOwner[fxTexOverlay])
 	}
-	// Dash claims t2 away: cam.gen dies while Dash's own ovGen lives on.
-	st.dash.ovGen = 5
-	st.claimSlot(fxTexOverlay, fxOwnerDash)
+	// Glow claims t2 away: cam.gen dies while Glow's own glowGen lives on.
+	st.clock.glowGen = 5
+	st.claimSlot(fxTexOverlay, fxOwnerGlow)
 	if st.cam.gen != 0 {
-		t.Fatalf("cam.gen = %d after Dash claimed t2, want 0 (invalidated)", st.cam.gen)
+		t.Fatalf("cam.gen = %d after Glow claimed t2, want 0 (invalidated)", st.cam.gen)
 	}
-	if st.dash.ovGen != 5 {
-		t.Fatalf("dash.ovGen = %d, want 5 (its own generation untouched)", st.dash.ovGen)
+	if st.clock.glowGen != 5 {
+		t.Fatalf("glowGen = %d, want 5 (its own generation untouched)", st.clock.glowGen)
 	}
-	// resetCamera releases the t0 camera still owns, but never Dash's t2.
+	// resetCamera releases the t0 camera still owns, but never Glow's t2.
 	released = len(dev.released)
 	st.resetCamera(dev)
 	if !slices.Contains(dev.released[released:], fxTexChrome) {
 		t.Fatalf("resetCamera released %v, want fxTexChrome (camera still owned t0)", dev.released[released:])
 	}
 	if slices.Contains(dev.released[released:], fxTexOverlay) {
-		t.Fatalf("resetCamera released %v, want nothing for t2 (Dash owns it)", dev.released[released:])
+		t.Fatalf("resetCamera released %v, want nothing for t2 (Glow owns it)", dev.released[released:])
 	}
-	if st.texOwner[fxTexChrome] != fxOwnerNone || st.texOwner[fxTexOverlay] != fxOwnerDash {
-		t.Fatalf("texOwner after resetCamera: t0=%v t2=%v, want none and Dash", st.texOwner[fxTexChrome], st.texOwner[fxTexOverlay])
+	if st.texOwner[fxTexChrome] != fxOwnerNone || st.texOwner[fxTexOverlay] != fxOwnerGlow {
+		t.Fatalf("texOwner after resetCamera: t0=%v t2=%v, want none and Glow", st.texOwner[fxTexChrome], st.texOwner[fxTexOverlay])
 	}
 	if st.cam.ovImg != nil || st.cam.gen != 0 {
 		t.Fatal("resetCamera left its own state behind")
 	}
-	// Camera takes both slots back; Scroll claims t0 and Dash claims t2, killing cam.gen through
+	// Camera takes both slots back; Scroll claims t0 and Glow claims t2, killing cam.gen through
 	// either slot, and with nothing left owned resetCamera is a no-op.
 	st.cam.gen = 4
 	st.cam.ovImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
@@ -866,14 +866,14 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	if st.cam.gen != 0 {
 		t.Fatalf("cam.gen = %d after Scroll claimed t0, want 0 (invalidated)", st.cam.gen)
 	}
-	st.claimSlot(fxTexOverlay, fxOwnerDash)
+	st.claimSlot(fxTexOverlay, fxOwnerGlow)
 	if st.cam.gen != 0 {
-		t.Fatalf("cam.gen = %d after Dash claimed t2, want 0 (invalidated)", st.cam.gen)
+		t.Fatalf("cam.gen = %d after Glow claimed t2, want 0 (invalidated)", st.cam.gen)
 	}
 	released = len(dev.released)
 	st.resetCamera(dev)
 	if len(dev.released) != released {
-		t.Fatalf("resetCamera released %v, want nothing (Scroll owns t0, Dash owns t2)", dev.released[released:])
+		t.Fatalf("resetCamera released %v, want nothing (Scroll owns t0, Glow owns t2)", dev.released[released:])
 	}
 	if st.cam.ovImg != nil || st.cam.gen != 0 {
 		t.Fatal("resetCamera left its own state behind with no slot of its own")
@@ -1661,7 +1661,6 @@ func TestLazyStripRendersViewportThenExtendsIncrementally(t *testing.T) {
 	dev := &fakeFXPrewarmDev{gen: 1}
 	st.clock.glowGen = 7
 	st.claimSlot(fxTexOverlay, fxOwnerGlow)
-	st.dash.ovGen = 5
 	st.claimSlot(fxTexOverlay, fxOwnerDrawerBG)
 	if st.clock.glowGen != 0 {
 		t.Fatalf("glowGen = %d after the drawer backdrop claimed t2, want 0 (invalidated)", st.clock.glowGen)
@@ -1677,23 +1676,24 @@ func TestLazyStripRendersViewportThenExtendsIncrementally(t *testing.T) {
 	if st.texOwner[fxTexOverlay] != fxOwnerDrawerBG {
 		t.Fatalf("texOwner[fxTexOverlay] = %v after Glow's releaseOwned, want still fxOwnerDrawerBG", st.texOwner[fxTexOverlay])
 	}
-	// A Dashboard-held t2 is invalidated the same way when the drawer backdrop claims it.
-	var st2 gpuUIState
-	st2.dash.ovGen = 5
-	st2.claimSlot(fxTexOverlay, fxOwnerDash)
-	st2.claimSlot(fxTexOverlay, fxOwnerDrawerBG)
-	if st2.dash.ovGen != 0 {
-		t.Fatalf("dash.ovGen = %d after the drawer backdrop claimed t2 from Dashboard, want 0", st2.dash.ovGen)
+	// Drawer uses dedicated slots t4/t5 so claiming them never evicts Dashboard/YouTube on t0/t1.
+	st.dash.bgGen = 5
+	st.dash.ring.gen = 6
+	st.claimSlot(fxSlotPage, fxOwnerDash)
+	st.claimSlot(fxSlotStrip, fxOwnerDash)
+	st.claimSlot(fxSlotDrawer, fxOwnerSlide)
+	st.claimSlot(fxSlotDrawerRow, fxOwnerSlide)
+	if st.dash.bgGen != 5 || st.dash.ring.gen != 6 {
+		t.Fatalf("Drawer t4/t5 evicted Dashboard t0/t1: bgGen=%d ringGen=%d", st.dash.bgGen, st.dash.ring.gen)
 	}
 	// resetScroll releases the drawer backdrop's slot cleanly.
-	st.drawerBGImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
 	st.drawerBGGen = 3
 	st.resetScroll(dev)
 	if st.texOwner[fxTexOverlay] != fxOwnerNone {
 		t.Fatalf("texOwner[fxTexOverlay] = %v after resetScroll, want fxOwnerNone", st.texOwner[fxTexOverlay])
 	}
-	if st.drawerBGImg != nil || st.drawerBGGen != 0 {
-		t.Fatalf("resetScroll left the drawer backdrop image/gen: img=%v gen=%d", st.drawerBGImg != nil, st.drawerBGGen)
+	if st.drawerBGGen != 0 {
+		t.Fatalf("resetScroll left the drawer backdrop gen=%d", st.drawerBGGen)
 	}
 	bgReleased := false
 	for _, slot := range dev.released[releasedBefore:] {

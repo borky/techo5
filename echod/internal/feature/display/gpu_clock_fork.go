@@ -212,7 +212,7 @@ func glowBlobPhases(tSec float64) (p4, p5 [4]float32) {
 	return p4, p5
 }
 
-// tryGPUGlowClock animates the Glow clock style's Lissajous blobs on the Mali-T720 at 15 fps with
+// tryGPUGlowClock animates the Glow clock style's Lissajous blobs on the GPU at 15 fps with
 // ~0% CPU, caching the premultiplied clock foreground in t2 across the whole minute (when no timer
 // or call is active).
 func (d *Display) tryGPUGlowClock(s scene, now time.Time) (time.Duration, bool) {

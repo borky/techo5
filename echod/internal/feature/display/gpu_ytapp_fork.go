@@ -13,64 +13,63 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/ytapp"
 )
 
-// Phase 3 GPU 60 fps scroll compositor for the standalone YouTube app (fork-only, FORK.md).
-// Reuses fxProgScroll (already compiled for Settings/Drawer) with:
-//   - t0 (fxTexChrome, fxOwnerYTApp): static YouTube chrome (top bar, optional search bar, header).
-//   - t1 (fxTexList, fxOwnerYTApp): premultiplied bucketed lazy viewport-first 2/3-column video
-//     grid strip that extends and partial-uploads on scroll and refreshes only when newly decoded
-//     thumbnails arrive.
-// Scrolling runs purely on Mali-T720 / Panfrost at 60 fps (140 ms cubic ease-out, GPU scrollbar
-// thumb, top/bottom fade) with zero CPU redraws while keeping tap zones and ytappDrawn in sync.
+// GPU 60 fps scroll compositor for the standalone YouTube app (fork-only, FORK.md), powered by the
+// Unified GPU Layer Runtime (gpu_runtime_fork.go):
+//   - t0 (fxSlotPage, fxOwnerYTApp): static YouTube chrome painted directly into shared memfd and
+//     hole-punched immediately after upload (0 B Go heap, 0 B resident memfd).
+//   - t1 (fxSlotStrip, fxOwnerYTApp): 2x-viewport tiled scroll ring (gpuScrollRing) with per-tile
+//     content+thumbnail hashing — removes the 4,096 px height limit and repaints ONLY the single
+//     256 px tile affected when a thumbnail finishes decoding.
+//   - Set 2 (fxProgQuadSDF): animated scrollbar thumb; Set 3 (fxProgOverlay): Mode B overlays.
+//   - 1:1 fingertip tracking while finger is down; smooth 140 ms cubic ease-out on release.
 
 type gpuYTAppState struct {
 	chromeGen    uint64
 	chromeKey    string
-	chromeImg    *image.RGBA
 	chromeView   image.Rectangle
 	chromeZones  []ytZone
 	chromePortal image.Rectangle
 	chromeTop    int
 
-	stripGen       uint64
-	stripKey       [32]byte
-	stripImg       *image.RGBA
-	stripTexW      int
-	stripTexH      int
-	stripTotalH    int
-	stripRowPitch  int
-	stripRows      int
-	stripPaintedLo int
-	stripPaintedHi int
-	stripMax       int
-	stripTop       int
+	ring gpuScrollRing
+	anim gpuScrollAnim
+
+	// Translucent search keyboard + autocomplete suggestions overlay cached in t4 (fxSlotDrawer,
+	// free whenever !s.showDrawer) so typing never repaints the hot YouTube video grid in t1.
+	kbGen   uint64
+	kbKey   string
+	kbZones []ytZone
+	kbTop   int
 }
 
 func (g *gpuUIState) invalidateYTAppSlot(slot uint32) {
-	if slot == fxTexChrome {
+	switch slot {
+	case fxSlotPage:
 		g.ytapp.chromeGen = 0
-	} else if slot == fxTexList {
-		g.ytapp.stripGen = 0
-		g.ytapp.stripTexW, g.ytapp.stripTexH = 0, 0
+	case fxSlotStrip:
+		g.ytapp.ring.invalidate()
+	case fxSlotDrawer:
+		g.ytapp.kbGen = 0
 	}
 }
 
 func (g *gpuUIState) resetYTApp(dev interface{ ReleaseFXTexture(uint32) }) {
-	if g.ytapp.chromeImg == nil && g.ytapp.stripImg == nil &&
-		g.texOwner[fxTexChrome] != fxOwnerYTApp && g.texOwner[fxTexList] != fxOwnerYTApp {
+	if g.ytapp.chromeGen == 0 && g.ytapp.ring.gen == 0 && g.ytapp.kbGen == 0 &&
+		g.texOwner[fxSlotPage] != fxOwnerYTApp && g.texOwner[fxSlotStrip] != fxOwnerYTApp &&
+		g.texOwner[fxSlotDrawer] != fxOwnerYTApp {
 		return
 	}
-	g.ytapp.chromeImg = nil
 	g.ytapp.chromeKey = ""
 	g.ytapp.chromeGen = 0
 	g.ytapp.chromeZones = nil
-	g.ytapp.stripImg = nil
-	g.ytapp.stripKey = [32]byte{}
-	g.ytapp.stripGen = 0
-	g.ytapp.stripTexW, g.ytapp.stripTexH = 0, 0
-	g.ytapp.stripPaintedLo, g.ytapp.stripPaintedHi = 0, 0
+	g.ytapp.kbGen = 0
+	g.ytapp.kbKey = ""
+	g.ytapp.kbZones = nil
+	g.ytapp.anim.reset()
+	g.ytapp.ring.reset(g, dev)
 	if dev != nil {
-		g.releaseOwned(dev, fxTexChrome, fxOwnerYTApp)
-		g.releaseOwned(dev, fxTexList, fxOwnerYTApp)
+		g.releaseOwned(dev, fxSlotPage, fxOwnerYTApp)
+		g.releaseOwned(dev, fxSlotDrawer, fxOwnerYTApp)
 	}
 }
 
@@ -84,14 +83,14 @@ func gpuYTAppBlocked(s scene) bool {
 
 func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 	v := s.ytapp
-	if v == nil || gpuYTAppBlocked(s) || v.typing || v.optionsOpen || v.profilesOpen || v.loginOpen ||
+	if v == nil || gpuYTAppBlocked(s) || v.optionsOpen || v.profilesOpen || v.loginOpen ||
 		v.needsSignIn || v.resolving || (v.tab == ytapp.TabPlaylists && v.openPlaylistID == "") ||
 		len(v.items) == 0 {
 		d.gpuUI.resetYTApp(d.dev)
 		return 0, false
 	}
-	gen := d.gpuUI.ensurePrograms(d.dev)
-	if gen == 0 || !d.gpuUI.scrollOK {
+	gen := d.gpuUI.ensureLayerRuntime(d.dev)
+	if gen == 0 {
 		return 0, false
 	}
 
@@ -106,83 +105,211 @@ func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 
 	avSide := r.s(36)
 	avCached := ytPics.has(v.active.AvatarURL, avSide, avSide, true)
-	chromeKey := fmt.Sprintf("%s|%s|%s|%s|%s|%t|%s|%s|%s|%t|%t|%t|%s|%t|%t|%t",
-		styleKey, v.tab, v.query, v.openPlaylistID, v.openPlaylistTitle, v.signedIn, v.active.ID, v.active.Name, v.active.AvatarURL, avCached,
+	chromeKey := fmt.Sprintf("%s|%s|%s|%t|%s|%s|%s|%t|%s|%s|%s|%t|%t|%t|%s|%t|%t|%t",
+		styleKey, v.tab, v.query, v.typing, v.draft, v.openPlaylistID, v.openPlaylistTitle, v.signedIn, v.active.ID, v.active.Name, v.active.AvatarURL, avCached,
 		v.videoOff, s.muted, s.linkDown, s.addonListening, s.unlitMute, s.micOffSaid())
 
 	st := &d.gpuUI.ytapp
-	if st.chromeGen != gen || st.chromeKey != chromeKey || st.chromeImg == nil ||
-		d.gpuUI.texOwner[fxTexChrome] != fxOwnerYTApp {
-		if st.chromeImg == nil || st.chromeImg.Rect != r.dst.Rect {
-			st.chromeImg = image.NewRGBA(r.dst.Rect)
-		}
-		origDst := r.dst
-		origPress := r.press
-		r.dst = st.chromeImg
-		r.press.on = false
-		r.marked = false
-		fillCanvas(r.dst, surface(0))
-		var cz []ytZone
-		viewRect := r.ytDrawChrome(v, &cz)
-		r.setPortalPill(image.Rectangle{})
-		r.header(s)
-		st.chromePortal = r.portalPillAt()
-		st.chromeZones = append(st.chromeZones[:0], cz...)
-		st.chromeView = viewRect
-		st.chromeTop = brightestRGBAFast(st.chromeImg)
-		r.dst = origDst
-		r.press = origPress
-
-		if err := d.dev.SetFXTexture(fxTexChrome, st.chromeImg, false, 0, 0); err != nil {
-			slog.Warn("gpu ui: ytapp chrome upload failed", "err", err)
+	if st.chromeGen != gen || st.chromeKey != chromeKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerYTApp {
+		var (
+			cz       []ytZone
+			viewRect image.Rectangle
+			portal   image.Rectangle
+			ctop     int
+		)
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerYTApp, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press.on = false
+			r.marked = false
+			fillCanvas(r.dst, surface(0))
+			viewRect = r.ytDrawChrome(v, &cz)
+			r.setPortalPill(image.Rectangle{})
+			r.header(s)
+			portal = r.portalPillAt()
+			ctop = brightestRGBAFast(dst)
+			r.dst = origDst
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: ytapp chrome surface paint failed", "err", err)
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexChrome, fxOwnerYTApp)
+		st.chromePortal = portal
+		st.chromeZones = append(st.chromeZones[:0], cz...)
+		st.chromeView = viewRect
+		st.chromeTop = ctop
 		st.chromeGen = gen
 		st.chromeKey = chromeKey
 	}
 
 	viewRect := st.chromeView
 	sp := r.ytGridMetrics(viewRect, len(v.items), v.loadingMore)
-	if sp.rows == 0 || sp.totalH <= 0 || sp.totalH > gpuMaxTexLimit(d.dev, fxScrollMaxStripH) {
+	if sp.rows == 0 || sp.totalH <= 0 || viewRect.Dx() <= 0 || viewRect.Dy() <= 0 {
 		d.gpuUI.resetYTApp(d.dev)
 		return 0, false
 	}
 
-	skey, scroll, ok := d.prepareYTAppStrip(gen, styleKey, viewRect, sp, v)
+	lkey := hashYTAppLayout(styleKey, viewRect, sp, len(v.items), v.loadingMore)
+	scroll := min(max(v.scroll, 0), sp.maxScroll)
+	// YouTube scrolls by SwipeUp/Down notches while the finger is down; ease every notch over 140 ms.
+	fromScroll, scrollDur, everyMs, untilMs := st.anim.step(lkey, scroll, false, now, fxScrollAnimMs)
+
+	prefTileH, _ := preferredRingTileH(d.dev)
+	tileH := prefTileH
+
+	tileHash := func(tileK int) uint64 {
+		cY0 := tileK * tileH
+		cY1 := min(cY0+tileH, sp.totalH)
+		firstRow := max(0, cY0/sp.rowPitch)
+		lastRow := min(sp.rows, (cY1+sp.rowPitch-1)/sp.rowPitch)
+		const prime uint64 = 1099511628211
+		var h uint64 = 14695981039346656037
+		for row := firstRow; row < lastRow; row++ {
+			h ^= hashYTAppRow(sp, v.items, row)
+			h *= prime
+		}
+		if h == 0 {
+			return 1
+		}
+		return h
+	}
+	fullClip := image.Rect(0, 0, viewRect.Dx(), sp.totalH)
+	paintTile := func(tileDst *image.RGBA, tileK, cY0, cY1 int) {
+		firstRow := max(0, cY0/sp.rowPitch)
+		lastRow := min(sp.rows, (cY1+sp.rowPitch-1)/sp.rowPitch)
+		origDst, origW, origH := r.paint.dst, r.paint.w, r.paint.h
+		r.paint.dst = tileDst
+		r.paint.w = tileDst.Rect.Dx()
+		r.paint.h = tileDst.Rect.Dy()
+		defer func() { r.paint.dst, r.paint.w, r.paint.h = origDst, origW, origH }()
+		p := &r.paint
+		for row := firstRow; row < lastRow; row++ {
+			ry := row * sp.rowPitch
+			for col := 0; col < sp.cols; col++ {
+				idx := row*sp.cols + col
+				if idx >= len(v.items) {
+					break
+				}
+				x := col * (sp.cardW + sp.gap)
+				cr := image.Rect(x, ry, x+sp.cardW, ry+sp.cardH)
+				r.ytDrawCardTo(p, cr, fullClip, sp.thumbH, v.items[idx])
+			}
+		}
+	}
+
+	snapped, ok := st.ring.sync(d, gen, fxSlotStrip, fxOwnerYTApp, lkey, 0, viewRect.Dx(), viewRect.Dy(), sp.totalH, int(fromScroll), scroll, tileHash, paintTile)
 	if !ok {
 		return 0, false
 	}
+	if snapped {
+		st.anim.snap(scroll)
+		fromScroll, scrollDur, everyMs, untilMs = float64(scroll), 0, 0, 0
+	}
 
-	// Publish exact hit zones (chrome + visible video cards at current scroll).
-	zones := make([]ytZone, 0, len(st.chromeZones)+sp.cols*4)
+	// Optional translucent search keyboard + suggestion chips cached in t4 (fxSlotDrawer),
+	// keeping the video thumbnail grid in t1 hot across keystrokes.
+	var kbQuads [][12]float32
+	var kbSetReads uint32
+	var kbProg uint32
+	if v.typing {
+		kbKey := fmt.Sprintf("%s|%v|%t|%t|%q", styleKey, viewRect, v.shifted, v.symbols, v.suggestions)
+		if st.kbGen != gen || st.kbKey != kbKey || d.gpuUI.texOwner[fxSlotDrawer] != fxOwnerYTApp {
+			var kz []ytZone
+			var ktop int
+			err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotDrawer, fxOwnerYTApp, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+				clear(dst.Pix)
+				origDst := r.dst
+				origPress := r.press
+				r.dst = dst
+				r.press.on = false
+				kbTop := r.ytBottomKBTop()
+				if len(v.suggestions) > 0 {
+					r.ytDrawSuggestions(viewRect, kbTop, v.suggestions, &kz)
+				}
+				r.ytDrawBottomKeyboard(v.shifted, v.symbols)
+				ktop = brightestRGBAFast(dst)
+				r.dst = origDst
+				r.press = origPress
+				return 0, 0, true
+			})
+			if err != nil {
+				slog.Warn("gpu ui: ytapp keyboard surface paint failed", "err", err)
+				return 0, false
+			}
+			st.kbZones = append(st.kbZones[:0], kz...)
+			st.kbTop = ktop
+			st.kbGen = gen
+			st.kbKey = kbKey
+		}
+		kbProg = fxProgQuadT4
+		kbSetReads = 1 << fxSlotDrawer
+		kbQuads = [][12]float32{{
+			0, 0, float32(r.w), float32(r.h),
+			0, 0, float32(r.w), float32(r.h),
+			0, 1, 0, 0,
+		}}
+	}
+
+	// Publish exact hit zones (chrome + visible video cards + optional suggestion chips on top).
+	zones := make([]ytZone, 0, len(st.chromeZones)+sp.cols*4+len(st.kbZones))
 	zones = append(zones, st.chromeZones...)
 	r.ytPublishGridZones(viewRect, v, scroll, &zones)
+	if v.typing {
+		zones = append(zones, st.kbZones...)
+	}
 	r.zmu.Lock()
 	r.ytZones = ytAppZones{zones: zones, maxScroll: sp.maxScroll}
 	r.zmu.Unlock()
 
-	fromScroll, scrollDur, everyMs, untilMs := d.stepScrollEase(skey, scroll, now)
+	quads := st.ring.tileQuads(viewRect, fromScroll, float64(scroll), fxQuadFlagScroll)
+	var sdfQuads [][12]float32
+	var thumbH float32
+	if sp.maxScroll > 0 && !v.typing {
+		contentH := float32(max(sp.totalH, 1))
+		thumbH = max(float32(viewRect.Dy())*float32(viewRect.Dy())/contentH, float32(r.s(40)))
+		thumbCol := lerp(dim, cream, 0.4)
+		tx0 := float32(viewRect.Max.X - r.s(3))
+		sdfQuads = append(sdfQuads, sdfThumbItem(tx0, tx0+float32(r.s(6)), thumbCol, 0))
+	}
 
-	contentH := float32(max(sp.totalH, 1))
-	thumbH := max(float32(viewRect.Dy())*float32(viewRect.Dy())/contentH, float32(r.s(40)))
-	thumbCol := lerp(dim, cream, 0.4)
-	params := [][4]float32{
-		{float32(viewRect.Min.X), float32(viewRect.Min.Y), float32(viewRect.Max.X), float32(viewRect.Max.Y)},
-		{float32(st.stripImg.Rect.Dx()), float32(st.stripImg.Rect.Dy()), float32(sp.maxScroll), float32(r.s(18))},
-		{float32(fromScroll), float32(scroll), scrollDur, contentH},
-		{0, 0, 0, float32(viewRect.Max.X - r.s(3))},
-		{float32(r.s(6)), thumbH, float32(r.s(4)), float32(r.sf(10))},
-		{float32(thumbCol.R) / 255, float32(thumbCol.G) / 255, float32(thumbCol.B) / 255, 1},
-		{0, 0, 0, 0},
-		{0, 0, 0, 0},
+	baseTop := max(st.chromeTop, st.ring.top)
+	if v.typing {
+		baseTop = max(baseTop, st.kbTop)
 	}
-	reads := uint32((1 << fxTexChrome) | (1 << fxTexList))
-	top := max(st.chromeTop, st.stripTop)
-	if d.dev.LiftBusy() {
-		everyMs, untilMs = 0, 0
-	}
-	nextCap, ok := d.presentFXModeB(s, gen, fxProgScroll, params, reads, everyMs, untilMs, top, st.chromePortal, true, false, true)
+	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+		baseMode:    fxBaseModeT0,
+		baseReads:   1 << fxSlotPage,
+		dim0:        1,
+		dim1:        1,
+		list:        viewRect,
+		fromScroll:  fromScroll,
+		toScroll:    scroll,
+		scrollDur:   scrollDur,
+		maxScroll:   sp.maxScroll,
+		fadePx:      float32(r.s(18)),
+		thumbH:      thumbH,
+		thumbPadY:   float32(r.s(4)),
+		set0Prog:    fxProgQuadT1,
+		set0Reads:   1 << fxSlotStrip,
+		set0TexW:    st.ring.texW,
+		set0TexH:    st.ring.texH,
+		set0Quads:   quads,
+		set1Prog:    kbProg,
+		set1Reads:   kbSetReads,
+		set1TexW:    r.w,
+		set1TexH:    r.h,
+		set1Quads:   kbQuads,
+		sdfQuads:    sdfQuads,
+		everyMs:     everyMs,
+		untilMs:     untilMs,
+		baseTop:     baseTop,
+		portalPill:  st.chromePortal,
+		clearAlerts: true,
+		ytappActive: true,
+	})
 	if !ok {
 		return 0, false
 	}
@@ -196,7 +323,9 @@ func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 	return next, true
 }
 
-func hashYTAppItems(styleKey string, view image.Rectangle, sp ytGridSpec, items []ytapp.VideoItem, loadingMore bool) [32]byte {
+// hashYTAppLayout hashes only grid geometry, style, item count, and loading state so arriving
+// thumbnails never invalidate unaffected tiles/rows.
+func hashYTAppLayout(styleKey string, view image.Rectangle, sp ytGridSpec, itemCount int, loadingMore bool) [32]byte {
 	h := sha256.New()
 	var buf [8]byte
 	writeInt := func(v int) {
@@ -211,158 +340,58 @@ func hashYTAppItems(styleKey string, view image.Rectangle, sp ytGridSpec, items 
 	writeInt(sp.cols)
 	writeInt(sp.cardW)
 	writeInt(sp.cardH)
+	writeInt(sp.rowPitch)
 	writeInt(sp.totalH)
+	writeInt(itemCount)
 	if loadingMore {
 		h.Write([]byte{1})
 	} else {
 		h.Write([]byte{0})
-	}
-	for _, it := range items {
-		h.Write([]byte(it.ID))
-		h.Write([]byte{0})
-		h.Write([]byte(it.Title))
-		h.Write([]byte{0})
-		h.Write([]byte(it.Channel))
-		h.Write([]byte{0})
-		h.Write([]byte(it.Meta))
-		h.Write([]byte{0})
-		h.Write([]byte(it.Duration))
-		h.Write([]byte{0})
-		h.Write([]byte(it.ThumbURL))
-		if ytPics.has(it.ThumbURL, sp.cardW, sp.thumbH, false) {
-			h.Write([]byte{1})
-		} else {
-			h.Write([]byte{0})
-		}
-		h.Write([]byte{0xff})
 	}
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out
 }
 
-// prepareYTAppStrip keeps t1 at a bucketed height, paints only visible grid rows (+ lookahead)
-// onto a transparent premultiplied strip, and partial-uploads newly painted bands on scroll.
-func (d *Display) prepareYTAppStrip(gen uint64, styleKey string, view image.Rectangle, sp ytGridSpec, v *ytAppView) ([32]byte, int, bool) {
-	r := d.r
-	st := &d.gpuUI.ytapp
-	skey := hashYTAppItems(styleKey, view, sp, v.items, v.loadingMore)
-
-	canSub := st.stripGen == gen && d.gpuUI.texOwner[fxTexList] == fxOwnerYTApp &&
-		st.stripImg != nil && st.stripTexW == view.Dx() && st.stripTexH > 0
-	newKey := !canSub || st.stripKey != skey
-
-	var needFullUpload bool
-	if newKey {
-		prevTexH := 0
-		if canSub {
-			prevTexH = st.stripTexH
+// hashYTAppRow computes a non-zero 64-bit FNV-1a hash of the video cards in grid row r, including
+// each card's thumbnail availability so a newly decoded thumbnail dirties ONLY its own row/tile.
+func hashYTAppRow(sp ytGridSpec, items []ytapp.VideoItem, row int) uint64 {
+	const (
+		fnvOffset64 uint64 = 14695981039346656037
+		prime       uint64 = 1099511628211
+	)
+	h := fnvOffset64
+	mixStr := func(s string) {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= prime
 		}
-		texH := stripBucketHLimit(sp.totalH, prevTexH, gpuMaxTexLimit(d.dev, fxScrollMaxStripH))
-		stripRect := image.Rect(0, 0, view.Dx(), texH)
-		if st.stripImg == nil || st.stripImg.Rect != stripRect {
-			st.stripImg = image.NewRGBA(stripRect)
-			needFullUpload = true
-		} else if !canSub || st.stripTexH != texH {
-			needFullUpload = true
-		}
-		if needFullUpload {
-			clear(st.stripImg.Pix)
-		}
-		st.stripKey = skey
-		st.stripTotalH = sp.totalH
-		st.stripRowPitch = sp.rowPitch
-		st.stripRows = sp.rows
-		st.stripMax = sp.maxScroll
-		st.stripPaintedLo = 0
-		st.stripPaintedHi = 0
-		st.stripTop = 0
+		h ^= 0xff
+		h *= prime
 	}
-
-	scroll := min(max(v.scroll, 0), sp.maxScroll)
-	texH := st.stripImg.Rect.Dy()
-
-	paintRows := func(lo, hi int, full bool) bool {
-		if lo >= hi && !full {
-			return true
+	for col := 0; col < sp.cols; col++ {
+		idx := row*sp.cols + col
+		if idx >= len(items) {
+			h ^= 0xfe
+			h *= prime
+			break
 		}
-		y0 := 0
-		y1 := 0
-		if lo < hi {
-			y0 = lo * sp.rowPitch
-			y1 = hi * sp.rowPitch
-			if hi == sp.rows && sp.totalH > y1 {
-				y1 = sp.totalH
-			}
-			y1 = min(y1, texH)
-			clearStripRows(st.stripImg, y0, y1)
+		it := items[idx]
+		mixStr(it.ID)
+		mixStr(it.Title)
+		mixStr(it.Channel)
+		mixStr(it.Meta)
+		mixStr(it.Duration)
+		mixStr(it.ThumbURL)
+		if ytPics.has(it.ThumbURL, sp.cardW, sp.thumbH, false) {
+			h ^= 1
+		} else {
+			h ^= 2
 		}
-		// paint is carried by the renderer, not a pointer, so the strip is drawn by pointing the
-		// renderer's own canvas at it for the band and putting it back after (as gpu_dash_fork.go
-		// does); copying paint would copy its zone mutex.
-		origDst, origW, origH := r.paint.dst, r.paint.w, r.paint.h
-		r.paint.dst = st.stripImg
-		r.paint.w = st.stripImg.Rect.Dx()
-		r.paint.h = st.stripImg.Rect.Dy()
-		defer func() { r.paint.dst, r.paint.w, r.paint.h = origDst, origW, origH }()
-		p := &r.paint
-		clip := st.stripImg.Rect
-		for row := lo; row < hi; row++ {
-			ry := row * sp.rowPitch
-			for col := 0; col < sp.cols; col++ {
-				idx := row*sp.cols + col
-				if idx >= len(v.items) {
-					break
-				}
-				x := col * (sp.cardW + sp.gap)
-				cr := image.Rect(x, ry, x+sp.cardW, ry+sp.cardH)
-				r.ytDrawCardTo(p, cr, clip, sp.thumbH, v.items[idx])
-			}
-		}
-
-		upY0, upY1 := y0, y1
-		if full {
-			upY0, upY1 = 0, 0
-		}
-		if err := d.dev.SetFXTexture(fxTexList, st.stripImg, false, upY0, upY1); err != nil {
-			slog.Warn("gpu ui: ytapp strip upload failed", "err", err)
-			st.stripKey = [32]byte{}
-			st.stripPaintedLo, st.stripPaintedHi = 0, 0
-			return false
-		}
-		d.gpuUI.claimSlot(fxTexList, fxOwnerYTApp)
-		st.stripGen = gen
-		st.stripTexW, st.stripTexH = st.stripImg.Rect.Dx(), st.stripImg.Rect.Dy()
-		if y1 > y0 {
-			st.stripTop = max(st.stripTop, brightestRGBARows(st.stripImg, y0, y1))
-		}
-		return true
+		h *= prime
 	}
-
-	wantLo := max(0, scroll/sp.rowPitch)
-	wantHi := min(sp.rows, (scroll+view.Dy()+sp.rowPitch-1)/sp.rowPitch+1)
-
-	if st.stripPaintedLo == st.stripPaintedHi {
-		initHi := min(sp.rows, wantHi+1)
-		if !paintRows(wantLo, initHi, needFullUpload) {
-			return [32]byte{}, 0, false
-		}
-		st.stripPaintedLo, st.stripPaintedHi = wantLo, initHi
-		return skey, scroll, true
+	if h == 0 {
+		return 1 // 0 is reserved for "unpainted in VRAM"
 	}
-	if wantHi > st.stripPaintedHi {
-		newHi := min(sp.rows, wantHi+1)
-		if !paintRows(st.stripPaintedHi, newHi, false) {
-			return [32]byte{}, 0, false
-		}
-		st.stripPaintedHi = newHi
-	}
-	if wantLo < st.stripPaintedLo {
-		newLo := max(0, wantLo-1)
-		if !paintRows(newLo, st.stripPaintedLo, false) {
-			return [32]byte{}, 0, false
-		}
-		st.stripPaintedLo = newLo
-	}
-	return skey, scroll, true
+	return h
 }

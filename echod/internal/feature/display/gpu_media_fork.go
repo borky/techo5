@@ -304,7 +304,7 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 		everyMs, untilMs = 0, 0
 		nextWait = min(nextWait, fxLiftPace)
 	}
-	if !d.dev.PresentFX(skipCanvas, fxProgPassthrough, nil, 0, everyMs, untilMs, m.saverTop) {
+	if !d.dev.PresentFX(skipCanvas, fxProgLayerBase, [][4]float32{{fxBaseModeCanvas, 1, 1, 0}}, 0, everyMs, untilMs, m.saverTop) {
 		m.saverBaseOK = false
 		return 0, false
 	}

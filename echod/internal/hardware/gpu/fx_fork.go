@@ -172,13 +172,16 @@ func (d *Display) Caps() Caps {
 }
 
 type fxState struct {
-	helper *helper
-	gen    uint64
-	tex    [FXMaxTextures]*buffer
-	texW   [FXMaxTextures]int
-	texH   [FXMaxTextures]int
-	params *buffer
-	items  [FXMaxItemSets]*buffer
+	helper         *helper
+	gen            uint64
+	tex            [FXMaxTextures]*buffer
+	texW           [FXMaxTextures]int
+	texH           [FXMaxTextures]int
+	texGen         [FXMaxTextures]uint64
+	punched        [FXMaxTextures]bool
+	budgetOverride uint64 // tests only
+	params         *buffer
+	items          [FXMaxItemSets]*buffer
 }
 
 func (f *fxState) resetSent() {
@@ -187,6 +190,8 @@ func (f *fxState) resetSent() {
 			b.sent = nil
 		}
 		f.texW[i], f.texH[i] = 0, 0
+		f.punched[i] = false
+		f.texGen[i]++
 	}
 	if f.params != nil {
 		f.params.sent = nil
@@ -205,6 +210,8 @@ func (f *fxState) close() {
 			f.tex[i] = nil
 		}
 		f.texW[i], f.texH[i] = 0, 0
+		f.punched[i] = false
+		f.texGen[i]++
 	}
 	if f.params != nil {
 		f.params.close()
@@ -340,13 +347,14 @@ func (d *Display) setFXTexture(slot uint32, img *image.RGBA, linear bool, y0, y1
 	b := d.fx.tex[slot]
 	mu.Lock()
 	sameLive := b.sent != nil && b.sent == running && d.fx.texW[slot] == w && d.fx.texH[slot] == h
+	wasPunched := d.fx.punched[slot]
 	mu.Unlock()
 	if rowsOnly && !sameLive {
 		return ErrSurfaceLost
 	}
 	rowBytes := w * 4
 	firstRow, lastRow := 0, h
-	if y1 > y0 && sameLive {
+	if y1 > y0 && sameLive && (!wasPunched || rowsOnly) {
 		firstRow, lastRow = y0, y1
 	} else {
 		y0, y1 = 0, 0
@@ -383,6 +391,9 @@ func (d *Display) setFXTexture(slot uint32, img *image.RGBA, linear bool, y0, y1
 	mu.Lock()
 	b.sent = hlp
 	d.fx.texW[slot], d.fx.texH[slot] = w, h
+	if !rowsOnly {
+		d.fx.punched[slot] = false
+	}
 	mu.Unlock()
 	return nil
 }
@@ -390,7 +401,11 @@ func (d *Display) setFXTexture(slot uint32, img *image.RGBA, linear bool, y0, y1
 // AllocFXTexture creates or resizes GPU texture slot (0..9) to w×h zeroed pixels (for OP_FX_PASS
 // render targets) without allocating a Go image.RGBA.
 func (d *Display) AllocFXTexture(slot uint32, w, h int, linear bool) error {
-	if slot >= FXMaxTextures || w <= 0 || h <= 0 || w > maxSide || h > maxSide {
+	maxTex := int(d.Caps().MaxTexSize)
+	if maxTex <= 0 || maxTex > maxSide {
+		maxTex = maxSide
+	}
+	if slot >= FXMaxTextures || w <= 0 || h <= 0 || w > maxTex || h > maxTex {
 		return errors.New("gpu: invalid FX texture bounds")
 	}
 	if err := d.reopen(nil); err != nil {
@@ -416,9 +431,13 @@ func (d *Display) AllocFXTexture(slot uint32, w, h int, linear bool) error {
 	if err != nil {
 		return err
 	}
+	// Render targets are written by GL passes (never read back from memfd), so punch immediately.
+	punched := unix.Fallocate(b.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, 0, int64(len(b.mem))) == nil
 	mu.Lock()
 	b.sent = hlp
 	d.fx.texW[slot], d.fx.texH[slot] = w, h
+	d.fx.punched[slot] = punched
+	d.fx.texGen[slot]++
 	mu.Unlock()
 	return nil
 }
@@ -434,8 +453,12 @@ func (d *Display) ReleaseFXTexture(slot uint32) {
 		return
 	}
 	b.close()
+	mu.Lock()
 	d.fx.tex[slot] = nil
 	d.fx.texW[slot], d.fx.texH[slot] = 0, 0
+	d.fx.punched[slot] = false
+	d.fx.texGen[slot]++
+	mu.Unlock()
 	if err := d.reopen(nil); err != nil {
 		return
 	}

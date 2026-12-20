@@ -646,27 +646,40 @@ func TestGPUYTAppSlotsZonesAndBlockers(t *testing.T) {
 		}
 	}
 
-	// --- the strip key follows the feed and the thumbnails ---
+	// --- per-row dirty tracking: layout key vs per-row hashes ---
 	r := newRenderer(image.NewRGBA(image.Rect(0, 0, show8Wide, show8High)))
 	view := image.Rect(0, 200, show8Wide, show8High-r.s(14))
-	items := []ytapp.VideoItem{{ID: "aaaaaaaaaaa", Title: "Lo-fi", Channel: "Lofi Girl", ThumbURL: "preview://hashcheck"}}
+	items := []ytapp.VideoItem{
+		{ID: "aaaaaaaaaaa", Title: "Lo-fi", Channel: "Lofi Girl", ThumbURL: "preview://row0"},
+		{ID: "bbbbbbbbbbb", Title: "Jazz", Channel: "Cafe", ThumbURL: "preview://row0b"},
+		{ID: "ccccccccccc", Title: "Ambient", Channel: "Space", ThumbURL: "preview://row0c"},
+		{ID: "ddddddddddd", Title: "Synthwave", Channel: "Retro", ThumbURL: "preview://row1"},
+	}
 	sp := r.ytGridMetrics(view, len(items), false)
-	base := hashYTAppItems("style", view, sp, items, false)
+	if sp.rows < 2 {
+		t.Fatalf("expected >=2 rows for 4 items, got %d (cols=%d)", sp.rows, sp.cols)
+	}
+	baseLayout := hashYTAppLayout("style", view, sp, len(items), false)
+	row0Base := hashYTAppRow(sp, items, 0)
+	row1Base := hashYTAppRow(sp, items, 1)
 
+	if hashYTAppLayout("style", view, sp, 0, false) == baseLayout {
+		t.Error("an emptied feed must change the layout key")
+	}
+	if hashYTAppLayout("style", view, sp, len(items), true) == baseLayout {
+		t.Error("a loading-more footer must change the layout key")
+	}
 	renamed := append([]ytapp.VideoItem(nil), items...)
-	renamed[0].Title = "Lo-fi (renamed)"
-	if hashYTAppItems("style", view, sp, renamed, false) == base {
-		t.Error("a changed title must change the strip key")
+	renamed[3].Title = "Synthwave (renamed)"
+	if hashYTAppRow(sp, renamed, 1) == row1Base {
+		t.Error("a changed title on row 1 must change row 1's hash")
 	}
-	if hashYTAppItems("style", view, sp, nil, false) == base {
-		t.Error("an emptied feed must change the strip key")
-	}
-	if hashYTAppItems("style", view, sp, items, true) == base {
-		t.Error("a loading-more footer must change the strip key")
+	if hashYTAppRow(sp, renamed, 0) != row0Base {
+		t.Error("a changed title on row 1 must NOT dirty row 0")
 	}
 
-	// A thumbnail arriving in the cache changes what has to be uploaded, so the key must move.
-	key := fmt.Sprintf("%s|%dx%d|false", items[0].ThumbURL, sp.cardW, sp.thumbH)
+	// A thumbnail arriving for row 1 must dirty ONLY row 1 — leaving layoutKey and row 0 untouched!
+	key := fmt.Sprintf("%s|%dx%d|false", items[3].ThumbURL, sp.cardW, sp.thumbH)
 	thumb := image.NewRGBA(image.Rect(0, 0, sp.cardW, sp.thumbH))
 	ytPics.mu.Lock()
 	if ytPics.kept == nil {
@@ -681,11 +694,17 @@ func TestGPUYTAppSlotsZonesAndBlockers(t *testing.T) {
 		delete(ytPics.kept, key)
 		ytPics.mu.Unlock()
 	})
-	if !ytPics.has(items[0].ThumbURL, sp.cardW, sp.thumbH, false) {
+	if !ytPics.has(items[3].ThumbURL, sp.cardW, sp.thumbH, false) {
 		t.Fatal("the seeded thumbnail is not in the cache")
 	}
-	if hashYTAppItems("style", view, sp, items, false) == base {
-		t.Error("a newly decoded thumbnail must change the strip key")
+	if hashYTAppLayout("style", view, sp, len(items), false) != baseLayout {
+		t.Error("a newly decoded thumbnail must NOT invalidate layoutKey")
+	}
+	if hashYTAppRow(sp, items, 0) != row0Base {
+		t.Error("a thumbnail arriving on row 1 must NOT dirty row 0")
+	}
+	if hashYTAppRow(sp, items, 1) == row1Base {
+		t.Error("a newly decoded thumbnail on row 1 must dirty row 1")
 	}
 
 	// --- slot ownership: Settings takes the chrome slot, YouTube keeps only the list ---
@@ -693,7 +712,8 @@ func TestGPUYTAppSlotsZonesAndBlockers(t *testing.T) {
 	rec := &fxReleaseRecorder{}
 	g.claimSlot(fxTexChrome, fxOwnerYTApp)
 	g.claimSlot(fxTexList, fxOwnerYTApp)
-	g.ytapp.chromeGen, g.ytapp.stripGen = 7, 9
+	g.ytapp.chromeGen = 7
+	g.ytapp.ring.slot, g.ytapp.ring.owner, g.ytapp.ring.gen = fxSlotStrip, fxOwnerYTApp, 9
 	if g.texOwner[fxTexChrome] != fxOwnerYTApp || g.texOwner[fxTexList] != fxOwnerYTApp {
 		t.Fatalf("slots after claiming: chrome=%v list=%v, want both %v",
 			g.texOwner[fxTexChrome], g.texOwner[fxTexList], fxOwnerYTApp)
@@ -703,12 +723,10 @@ func TestGPUYTAppSlotsZonesAndBlockers(t *testing.T) {
 	if g.ytapp.chromeGen != 0 {
 		t.Errorf("chromeGen = %d after Settings claimed the chrome slot, want 0", g.ytapp.chromeGen)
 	}
-	if g.ytapp.stripGen != 9 {
-		t.Errorf("stripGen = %d while YouTube still owns the list slot, want it kept at 9", g.ytapp.stripGen)
+	if g.ytapp.ring.gen != 9 {
+		t.Errorf("ring.gen = %d while YouTube still owns the list slot, want it kept at 9", g.ytapp.ring.gen)
 	}
 
-	g.ytapp.chromeImg = image.NewRGBA(image.Rect(0, 0, 4, 4))
-	g.ytapp.stripImg = image.NewRGBA(image.Rect(0, 0, 4, 4))
 	g.resetYTApp(rec)
 	if len(rec.released) != 1 || rec.released[0] != fxTexList {
 		t.Errorf("resetYTApp released %v, want only slot %d (fxTexList)", rec.released, fxTexList)
@@ -719,8 +737,16 @@ func TestGPUYTAppSlotsZonesAndBlockers(t *testing.T) {
 	if g.texOwner[fxTexChrome] != fxOwnerScroll {
 		t.Errorf("chrome slot owner = %v, want it left with %v rather than taken back", g.texOwner[fxTexChrome], fxOwnerScroll)
 	}
-	if g.ytapp.chromeImg != nil || g.ytapp.stripImg != nil {
-		t.Error("resetYTApp left a cached image behind")
+	if g.ytapp.chromeGen != 0 || g.ytapp.ring.gen != 0 || g.ytapp.kbGen != 0 {
+		t.Error("resetYTApp left cached surface state behind")
+	}
+
+	// Keyboard overlay claims t4 (fxSlotDrawer) while typing; Drawer opening later cleanly displaces it.
+	g.claimSlot(fxSlotDrawer, fxOwnerYTApp)
+	g.ytapp.kbGen = 11
+	g.claimSlot(fxSlotDrawer, fxOwnerSlide)
+	if g.ytapp.kbGen != 0 {
+		t.Errorf("kbGen = %d after Drawer claimed fxSlotDrawer, want 0", g.ytapp.kbGen)
 	}
 
 	// --- the GPU frame's hit zones match what the CPU grid draws ---
@@ -1082,9 +1108,19 @@ func TestYTAppInAppOptionsModal(t *testing.T) {
 	}})
 	r5.zmu.Lock()
 	show5Max := r5.ytZones.optMaxScroll
+	topOptCount := 0
+	for _, z := range r5.ytZones.zones {
+		if z.kind == "option" && !z.r.Empty() {
+			topOptCount++
+		}
+	}
 	r5.zmu.Unlock()
 	if show5Max <= 0 {
 		t.Fatalf("Show 5 optMaxScroll = %d, want > 0", show5Max)
+	}
+	// Clipped viewport rendering must show partially visible bottom rows (no blank strip).
+	if topOptCount < 5 {
+		t.Errorf("Show 5 at scroll 0 published only %d option zones, want all 5 (bottom row clipped, not dropped)", topOptCount)
 	}
 	r5.ytappPage(scene{ytapp: &ytAppView{
 		tab:           ytapp.TabHome,
@@ -1104,5 +1140,54 @@ func TestYTAppInAppOptionsModal(t *testing.T) {
 	r5.zmu.Unlock()
 	if !foundLast {
 		t.Errorf("Show 5 scrolled to bottom (%d) did not publish dearrow option zone", show5Max)
+	}
+}
+
+// TestYouTubeTileSeamMatchesFullCard pins Opus Must-Fix #3: painting a YouTube card across a
+// 256 px tile seam with fullClip must match a single unsplit strip paint pixel-for-pixel (no
+// missing title/channel lines, duration badges, or squared corners at tile seams).
+func TestYouTubeTileSeamMatchesFullCard(t *testing.T) {
+	const tileH = 256
+	const stripW, stripH = 440, 512
+	r := newRenderer(image.NewRGBA(image.Rect(0, 0, show8Wide, show8High)))
+	r.useFont()
+
+	it := ytapp.VideoItem{
+		ID:       "seamtest123",
+		Title:    "Long Title Crossing The Exact 256px Tile Seam Boundary Smoothly",
+		Channel:  "Seam Channel",
+		Meta:     "12K views · 2 days ago",
+		Duration: "14:28",
+	}
+	// Place card so its thumbnail bottom, badge, title lines, and card corners straddle y = 256.
+	cr := image.Rect(16, 120, 396, 396)
+	thumbH := 150
+	fullClip := image.Rect(0, 0, stripW, stripH)
+
+	full := image.NewRGBA(fullClip)
+	r.paint.dst, r.paint.w, r.paint.h = full, stripW, stripH
+	r.ytDrawCardTo(&r.paint, cr, fullClip, thumbH, it)
+
+	tiled := image.NewRGBA(fullClip)
+	for tileK := 0; tileK < 2; tileK++ {
+		y0 := tileK * tileH
+		y1 := y0 + tileH
+		tileDst := image.RGBA{
+			Pix:    tiled.Pix[y0*tiled.Stride : y1*tiled.Stride],
+			Stride: tiled.Stride,
+			Rect:   image.Rect(0, y0, stripW, y1),
+		}
+		r.paint.dst, r.paint.w, r.paint.h = &tileDst, stripW, tileH
+		r.ytDrawCardTo(&r.paint, cr, fullClip, thumbH, it)
+	}
+
+	for y := 0; y < stripH; y++ {
+		off0 := y * full.Stride
+		off1 := off0 + stripW*4
+		for x := off0; x < off1; x++ {
+			if full.Pix[x] != tiled.Pix[x] {
+				t.Fatalf("tiled YouTube card pixel mismatch at row %d byte %d: full=%d tiled=%d", y, x-off0, full.Pix[x], tiled.Pix[x])
+			}
+		}
 	}
 }

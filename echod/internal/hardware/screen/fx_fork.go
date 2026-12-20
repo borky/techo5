@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"syscall"
+	"testing"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
@@ -105,6 +106,58 @@ func (d *Device) SetFXTextureRowsOnly(slot uint32, img *image.RGBA, linear bool,
 		return ErrNoGPU
 	}
 	return d.gpu.SetFXTextureRowsOnly(slot, img, linear, y0, y1)
+}
+
+// PaintFXSurface paints directly into slot's shared memfd (zero Go heap RGBA, zero upload copy)
+// and uploads it to the GPU, optionally punching the memfd pages immediately after upload.
+func (d *Device) PaintFXSurface(
+	slot uint32,
+	w, h int,
+	rect image.Rectangle,
+	linear, punchAfter bool,
+	paint func(dst *image.RGBA) (dirtyY0, dirtyY1 int, ok bool),
+) (gpu.FXSurface, error) {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil || (d.yielded && !d.videoSuspended) {
+		return gpu.FXSurface{}, ErrNoGPU
+	}
+	return d.gpu.PaintFXSurface(slot, w, h, rect, linear, punchAfter, paint)
+}
+
+// PaintFXSurfaceRows paints and uploads only dirty rows inside a live same-size GPU texture slot,
+// returning gpu.ErrSurfaceLost if the slot was evicted, resized, or recreated on a new helper.
+func (d *Device) PaintFXSurfaceRows(
+	slot uint32,
+	w, h int,
+	rect image.Rectangle,
+	linear, punchAfter bool,
+	paint func(dst *image.RGBA) (dirtyY0, dirtyY1 int, ok bool),
+) (gpu.FXSurface, error) {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil || (d.yielded && !d.videoSuspended) {
+		return gpu.FXSurface{}, ErrNoGPU
+	}
+	return d.gpu.PaintFXSurfaceRows(slot, w, h, rect, linear, punchAfter, paint)
+}
+
+// FXTexResidentBytes returns the total resident bytes across all unpunched GPU FX memfds.
+func (d *Device) FXTexResidentBytes() uint64 {
+	if d == nil {
+		return 0
+	}
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil {
+		return 0
+	}
+	return d.gpu.FXTexResidentBytes()
+}
+
+// FXTexBudgetBytes returns the device's /proc/meminfo-derived GPU FX surface RAM budget.
+func (d *Device) FXTexBudgetBytes() uint64 {
+	return gpu.FXTexBudgetBytes()
 }
 
 // AllocFXTexture creates or resizes a GPU render-target texture slot to w×h.
@@ -259,4 +312,31 @@ func (d *Device) PresentFX(skipCanvas bool, progSlot uint32, params [][4]float32
 	}
 	d.frames.add(time.Since(began), true)
 	return true
+}
+
+// NewTestGPUDevice creates an in-memory screen.Device backed by the configured GPU helper (e.g.
+// Mesa llvmpipe via TECHO5_GPU_FB_TEST) for end-to-end integration tests in feature/display.
+func NewTestGPUDevice(w, h int) (*Device, error) {
+	if !testing.Testing() {
+		return nil, errors.New("screen: NewTestGPUDevice is for tests only")
+	}
+	pw, ph := w, h
+	if rotated {
+		pw, ph = h, w
+	}
+	d := &Device{
+		panelW:    pw,
+		panelH:    ph,
+		line:      pw * 4,
+		pages:     1,
+		shift:     [4]uint{16, 8, 0, 24},
+		pageBytes: pw * ph * 4,
+		mem:       make([]byte, pw*ph*4),
+		canvas:    image.NewRGBA(image.Rect(0, 0, w, h)),
+	}
+	d.useGPU()
+	if d.gpu == nil {
+		return nil, errors.New("screen: GPU helper did not open")
+	}
+	return d, nil
 }

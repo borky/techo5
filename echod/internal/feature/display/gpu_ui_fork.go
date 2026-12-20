@@ -5,6 +5,7 @@ package display
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -15,26 +16,23 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 )
 
-// Fork-only Mali-T720 / Panfrost GPU UI acceleration using techo5-gpu's built-in OP_FX_* protocol
-// (OP_FX_PROGRAM, OP_FX_TEXTURE, OP_FX_ITEMS, OP_FX_PRESENT). Kept in dedicated *_fork.go files so
-// merges with upstream display.go stay limited to a handful of hook lines.
+// Fork-only GPU UI acceleration using techo5-gpu's OP_FX_* protocol (OP_FX_PROGRAM, OP_FX_TEXTURE,
+// OP_FX_ITEMS, OP_FX_PRESENT). Kept in dedicated *_fork.go files so merges with upstream display.go
+// stay limited to a handful of hook lines.
 //
 // Accelerators:
-//   - Settings and Drawer 60 fps scrolling + GPU press tint (fxScrollShader) and 60 fps Drawer
-//     slide-in over a clean canvas (fxDrawerSlideShader).
+//   - Unified GPU Layer Runtime (gpu_runtime_fork.go): 60 fps 2x-viewport tiled scroll rings +
+//     1:1 finger tracking + Mode B overlays for Settings, Drawer (dedicated t4/t5 slots), YouTube,
+//     Drawn Dashboard, Pickers, and Music Library.
 //   - 30 fps weather particles + refracting glass drops on clock and forecast pages (fxWeatherItemsShader).
-//   - 60 fps voice-turn Cue light band (gpu_turn_fork.go), 60 fps Drawn Dashboard scrolling
-//     (gpu_dash_fork.go), and Glow / Flip clock animations (gpu_clock_fork.go).
+//   - 60 fps voice-turn Cue light, EQ/Orb/Rainbow/Face (gpu_turn_fork.go, gpu_face_fork.go), and
+//     Glow / Flip clock animations (gpu_clock_fork.go).
 
 const (
-	fxProgScroll       uint32 = 0
-	fxProgPassthrough  uint32 = 1
 	fxProgWeatherItems uint32 = 2
 	fxProgCue          uint32 = 3
-	fxProgDash         uint32 = 4
 	fxProgGlow         uint32 = 5
 	fxProgFlip         uint32 = 6
-	fxProgDrawerSlide  uint32 = 7
 	fxProgVolume       uint32 = 8
 	fxProgCrossfade    uint32 = 9
 	fxProgSheetDial    uint32 = 10
@@ -42,196 +40,21 @@ const (
 	fxProgCamera       uint32 = 12
 	fxProgFace         uint32 = 13
 
-	fxTexChrome  uint32 = 0
-	fxTexList    uint32 = 1
-	fxTexOverlay uint32 = 2
+	fxTexChrome  uint32 = fxSlotPage
+	fxTexList    uint32 = fxSlotStrip
+	fxTexOverlay uint32 = fxSlotPageExtra
 
 	fxScrollMaxStripH = 4096
 	fxScrollAnimMs    = 140
 	fxScrollStepMs    = 16
 	fxScrollSlackMs   = 100
 	fxDrawerSlideMs   = 100
+	fxDrawerCloseMs   = 100
+	fxDashSlideMs     = 110
 	fxRowPressDelay   = 90 * time.Millisecond
 	fxWeatherStepMs   = 33
 	fxLiftPace        = 33 * time.Millisecond
 )
-
-// fxDrawerSlideShader is the unified GPU Drawer compositor used for both the 100 ms 60 fps
-// slide-in AND steady-state scrolling, tab switching, and press feedback.
-//
-//   - Backdrop: canvas_tex dimmed by underDim (when p[0].w >= 0.5), or t2 (r.under.pix) once refreshed.
-//
-//   - t0: premultiplied panel-sized chrome (shadow + card + close button + tab strip); tab switches
-//     only partial-upload the ~64 px tab strip band (~190 KB).
-//
-//   - t1: premultiplied lazy viewport-first row strip composited over t0 with scroll easing, edge
-//     fades, scrollbar thumb and press tint.
-//
-//     p[0] = (slideDist, dimTarget, slideDur, useCanvasBG_or_1_plus_slideElapsed)
-//     p[1] = (panelX0, panelY0, panelX1, panelY1)
-//     p[2] = (listX0, listY0, listX1, listY1)
-//     p[3] = (stripW, stripTexH, maxScroll, fadePx)
-//     p[4] = (fromScroll, toScroll, scrollDur, contentH)
-//     p[5] = (thumbX, thumbW, thumbH, padY)
-//     p[6] = (thumbR, thumbG, thumbB, pressRad)
-//     p[7] = (pressX0, pressY0, pressX1, pressY1)
-//     p[8] = (pressR, pressG, pressB, pressAlpha)
-const fxDrawerSlideShader = `
-vec3 fx(vec2 c) {
-	float sdur = p[0].z;
-	float s0 = p[0].w >= 0.5 ? max(p[0].w - 1.0, 0.0) : 0.0;
-	float st = sdur > 0.001 ? clamp((since + s0) / sdur, 0.0, 1.0) : 1.0;
-	float su = 1.0 - st;
-	float sease = 1.0 - su * su * su;
-	float sx = c.x - p[0].x * (1.0 - sease);
-	vec4 pr = p[1];
-	vec4 ch = vec4(0.0);
-	if (sx >= pr.x && sx < pr.z && c.y >= pr.y && c.y < pr.w) {
-		vec2 puv = vec2((sx - pr.x) / (pr.z - pr.x), (c.y - pr.y) / (pr.w - pr.y));
-		ch = texture2D(t0, puv);
-	}
-	vec3 col;
-	if (ch.a >= 0.996) {
-		col = ch.rgb;
-	} else {
-		float dimK = mix(1.0, p[0].y, sease);
-		if (p[0].w >= 0.5) {
-			col = page(c) * dimK;
-		} else {
-			col = texture2D(t2, c / csize).rgb;
-		}
-		if (ch.a > 0.001) {
-			col = clamp(ch.rgb + col * (1.0 - ch.a), 0.0, 1.0);
-		}
-	}
-	vec4 list = p[2];
-	if (sx >= list.x && sx < list.z && c.y >= list.y && c.y < list.w) {
-		float ldur = p[4].z;
-		float lt = ldur > 0.001 ? clamp(since / ldur, 0.0, 1.0) : 1.0;
-		float lu = 1.0 - lt;
-		float lease = 1.0 - lu * lu * lu;
-		float scroll = mix(p[4].x, p[4].y, lease);
-		float sy = c.y - list.y + scroll;
-		float maxS = p[3].z;
-		if (sy >= 0.0 && sy < p[4].w) {
-			vec2 luv = vec2((sx - list.x) / p[3].x, sy / p[3].y);
-			vec4 fg = texture2D(t1, luv);
-			float fade = p[3].w;
-			float vis = 1.0;
-			if (fade > 0.5 && maxS > 0.5) {
-				float dyTop = c.y - list.y;
-				if (scroll > 0.5 && dyTop < fade) {
-					vis *= 1.0 - (1.0 - dyTop / fade) * 0.9 * clamp(scroll / 16.0, 0.0, 1.0);
-				}
-				float dyBot = list.w - c.y;
-				if (scroll < maxS - 0.5 && dyBot < fade) {
-					vis *= 1.0 - (1.0 - dyBot / fade) * 0.9 * clamp((maxS - scroll) / 16.0, 0.0, 1.0);
-				}
-			}
-			col = clamp(fg.rgb * vis + col * (1.0 - fg.a * vis), 0.0, 1.0);
-		}
-		if (maxS > 0.5 && abs(sx - p[5].x) <= p[5].y) {
-			float tx = p[5].x;
-			float tw = p[5].y;
-			float th = p[5].z;
-			float padY = p[5].w;
-			float track = max((list.w - list.y) - 2.0 * padY - th, 0.0);
-			float ty0 = list.y + padY + track * clamp(scroll / maxS, 0.0, 1.0);
-			float ty1 = ty0 + th;
-			float rad = tw * 0.5;
-			float cy = clamp(c.y, ty0 + rad, ty1 - rad);
-			float d = length(vec2(sx, c.y) - vec2(tx, cy)) - rad;
-			float cov = clamp(0.5 - d, 0.0, 1.0);
-			col = mix(col, p[6].rgb, cov);
-		}
-	}
-	vec4 pb = p[7];
-	float pa = p[8].w;
-	if (pa > 0.001 && sx >= pb.x && sx < pb.z && c.y >= pb.y && c.y < pb.w) {
-		vec2 hs = (pb.zw - pb.xy) * 0.5;
-		float prad = min(p[6].w, min(hs.x, hs.y));
-		vec2 q = abs(vec2(sx, c.y) - (pb.xy + hs)) - (hs - vec2(prad));
-		float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - prad;
-		float pcov = clamp(0.5 - d, 0.0, 1.0) * pa;
-		col = mix(col, p[8].rgb, pcov);
-	}
-	return col;
-}
-`
-
-const fxScrollShader = `
-vec3 fx(vec2 c) {
-	vec4 list = p[0];
-	vec3 col;
-	if (c.x >= list.x && c.x < list.z && c.y >= list.y && c.y < list.w) {
-		float dur = p[2].z;
-		float t = dur > 0.001 ? clamp(since / dur, 0.0, 1.0) : 1.0;
-		float u = 1.0 - t;
-		float ease = 1.0 - u * u * u;
-		float scroll = mix(p[2].x, p[2].y, ease);
-		float sy = c.y - list.y + scroll;
-		float maxS = p[1].z;
-
-		vec4 fg = vec4(0.0);
-		float vis = 1.0;
-		if (sy >= 0.0 && sy < p[2].w) {
-			vec2 luv = vec2((c.x - list.x) / p[1].x, sy / p[1].y);
-			fg = texture2D(t1, luv);
-			float fade = p[1].w;
-			if (fade > 0.5 && maxS > 0.5) {
-				float dyTop = c.y - list.y;
-				if (scroll > 0.5 && dyTop < fade) {
-					vis *= 1.0 - (1.0 - dyTop / fade) * 0.9 * clamp(scroll / 16.0, 0.0, 1.0);
-				}
-				float dyBot = list.w - c.y;
-				if (scroll < maxS - 0.5 && dyBot < fade) {
-					vis *= 1.0 - (1.0 - dyBot / fade) * 0.9 * clamp((maxS - scroll) / 16.0, 0.0, 1.0);
-				}
-			}
-		}
-		float fa = fg.a * vis;
-		if (fa >= 0.996) {
-			col = fg.rgb * vis;
-		} else {
-			vec3 base = texture2D(t0, c / csize).rgb;
-			col = fa > 0.001 ? clamp(fg.rgb * vis + base * (1.0 - fa), 0.0, 1.0) : base;
-		}
-		if (maxS > 0.5 && abs(c.x - p[3].w) <= p[4].x) {
-			float tx = p[3].w;
-			float tw = p[4].x;
-			float th = p[4].y;
-			float padY = p[4].z;
-			float track = max((list.w - list.y) - 2.0 * padY - th, 0.0);
-			float ty0 = list.y + padY + track * clamp(scroll / maxS, 0.0, 1.0);
-			float ty1 = ty0 + th;
-			float rad = tw * 0.5;
-			float cy = clamp(c.y, ty0 + rad, ty1 - rad);
-			float d = length(c - vec2(tx, cy)) - rad;
-			float cov = clamp(0.5 - d, 0.0, 1.0);
-			col = mix(col, p[5].rgb, cov);
-		}
-	} else {
-		col = texture2D(t0, c / csize).rgb;
-	}
-	vec4 pr = p[6];
-	float pa = p[7].w;
-	if (pa > 0.001 && c.x >= pr.x && c.x < pr.z && c.y >= pr.y && c.y < pr.w) {
-		vec2 hs = (pr.zw - pr.xy) * 0.5;
-		float prad = min(p[4].w, min(hs.x, hs.y));
-		vec2 q = abs(c - (pr.xy + hs)) - (hs - vec2(prad));
-		float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - prad;
-		float pcov = clamp(0.5 - d, 0.0, 1.0) * pa;
-		col = mix(col, p[7].rgb, pcov);
-	}
-	return col;
-}
-`
-
-const fxPassthroughShader = `
-vec3 fx(vec2 c) {
-	return page(c);
-}
-`
 
 const fxWeatherItemsShader = `
 varying vec2 v_uv;
@@ -363,59 +186,90 @@ const (
 	fxOwnerYTApp
 )
 
+type gpuDrawerCloseState struct {
+	active    bool
+	start     time.Time
+	fullDist  float64
+	panelRect image.Rectangle
+	list      image.Rectangle
+	scroll    int
+	maxScroll int
+	fadePx    float32
+	thumbH    float32
+	thumbX0   float32
+	thumbX1   float32
+	thumbCol  color.RGBA
+	top       int
+}
+
+type gpuRowListState struct {
+	key       [32]byte
+	rowTops   []int
+	rowH      []int
+	rowZones  [][]zone
+	totalH    int
+	maxScroll int
+	ring      gpuScrollRing
+	anim      gpuScrollAnim
+}
+
+func (rl *gpuRowListState) reset(g *gpuUIState, dev interface{ ReleaseFXTexture(uint32) }) {
+	rl.key = [32]byte{}
+	rl.rowTops, rl.rowH, rl.rowZones = nil, nil, nil
+	rl.totalH, rl.maxScroll = 0, 0
+	rl.anim.reset()
+	rl.ring.reset(g, dev)
+}
+
 type gpuUIState struct {
-	progGen        uint64
-	disabled       uint64 // helper gen where base program compilation failed
-	scrollOK       bool
-	weatherOK      bool
-	cueOK          bool
-	cueTried       uint64
-	dashOK         bool
-	dashTried      uint64
-	glowOK         bool
-	glowTried      uint64
-	flipOK         bool
-	flipTried      uint64
-	slideOK        bool
-	slideTried     uint64
-	volOK          bool
-	volTried       uint64
-	xfadeOK        bool
-	xfadeTried     uint64
-	dialOK         bool
-	dialTried      uint64
-	turnVisOK      bool
-	turnVisTried   uint64
-	camOK          bool
-	camTried       uint64
-	faceOK         bool
-	faceTried      uint64
-	overlayOK      bool
-	overlayTried   uint64
-	prewarmGen     uint64
-	prewarmIdx     int
-	canvasKind     gpuCanvasKind
-	canvasFreshGen uint64
-	canvasFreshSeq uint64
-	canvasFreshSec int64
-	canvasSlideOK  bool
-	texOwner       [gpu.FXMaxTextures]fxTexOwner
+	progGen         uint64
+	disabled        uint64 // helper gen where base program compilation failed
+	layerBaseOK     bool
+	layerOK         bool
+	layerTried      uint64
+	extraQuadsOK    bool
+	extraQuadsTried uint64
+	weatherOK       bool
+	cueOK           bool
+	cueTried        uint64
+	glowOK          bool
+	glowTried       uint64
+	flipOK          bool
+	flipTried       uint64
+	volOK           bool
+	volTried        uint64
+	xfadeOK         bool
+	xfadeTried      uint64
+	dialOK          bool
+	dialTried       uint64
+	turnVisOK       bool
+	turnVisTried    uint64
+	camOK           bool
+	camTried        uint64
+	faceOK          bool
+	faceTried       uint64
+	overlayOK       bool
+	overlayTried    uint64
+	prewarmGen      uint64
+	prewarmIdx      int
+	canvasKind      gpuCanvasKind
+	canvasFreshGen  uint64
+	canvasFreshSeq  uint64
+	canvasFreshSec  int64
+	canvasSlideOK   bool
+	texOwner        [gpu.FXMaxTextures]fxTexOwner
 
 	drawerWasOpen bool
+	dashWasOpen   bool
 
-	// Unified GPU drawer panel & backdrop state:
-	//   - drawerPanelShell caches the premultiplied panel (shadow + card + close X + rule) across
-	//     opens and tab switches so opening the drawer or switching tabs never redraws the shadow or
-	//     skin paper texture.
-	//   - drawerPanelImg adds the active tab strip and is uploaded to t0 (partial 64 px upload on tab
-	//     switches!).
-	//   - drawerCanvas* tracks the bare-clock canvas_tex captured on open so the drawer stays on GPU
-	//     with zero post-slide CPU stall; once expired, r.under.pix is uploaded once to t2.
+	drawerClose gpuDrawerCloseState
+
+	// Unified GPU drawer panel (t4), row ring (t5), and backdrop (canvas or t2) state:
 	drawerPanelShellKey string
 	drawerPanelShell    *image.RGBA
 	drawerPanelGen      uint64
 	drawerPanelTab      int
-	drawerPanelImg      *image.RGBA
+	drawerPanelRect     image.Rectangle
 	drawerPanelZones    []zone
 	drawerPanelTop      int
 	drawerCanvasGen     uint64
@@ -427,43 +281,22 @@ type gpuUIState struct {
 	drawerSlideFull     float64
 	drawerBGGen         uint64
 	drawerBGUnderGen    uint64
-	drawerBGImg         *image.RGBA
 	drawerBGTop         int
 	drawerLastTabAt     time.Time
 	drawerLastTab       int
+	drawerList          gpuRowListState
 
-	// Cached Settings chrome state (t0)
+	// Cached Settings chrome state (t0) + tiled row ring (t1)
 	chromeGen      uint64
 	chromeKey      string
 	chromeStyleKey string
 	chromeShellKey baseKey
-	chromeImg      *image.RGBA
 	chromeTexW     int
 	chromeTexH     int
 	chromeZones    []zone
 	chromePortal   image.Rectangle
 	chromeTop      int
-
-	// Shared lazy viewport-first row strip state (t1, used by Settings & Drawer)
-	stripGen       uint64
-	stripKey       [32]byte
-	stripImg       *image.RGBA
-	stripTexW      int
-	stripTexH      int
-	stripTotalH    int
-	stripRowTops   []int
-	stripRowH      []int
-	stripPaintedLo int
-	stripPaintedHi int
-	stripZones     []zone
-	stripMax       int
-	stripTop       int
-
-	lastScrollKey  [32]byte
-	lastScrollFrom float64
-	lastScrollTo   int
-	lastScrollDur  float64
-	lastScrollAt   time.Time
+	sheetList      gpuRowListState
 
 	// Cached GPU weather state
 	weatherGen       uint64
@@ -560,51 +393,51 @@ func (g *gpuUIState) claimSlot(slot uint32, owner fxTexOwner) {
 	if prev := g.texOwner[slot]; prev != owner && prev != fxOwnerNone {
 		switch prev {
 		case fxOwnerScroll:
-			if slot == fxTexChrome {
+			if slot == fxSlotPage {
 				g.chromeGen = 0
 				g.chromeTexW, g.chromeTexH = 0, 0
-			} else if slot == fxTexList {
-				g.stripGen = 0
-				g.stripTexW, g.stripTexH = 0, 0
+			} else if slot == fxSlotStrip {
+				g.sheetList.ring.invalidate()
 			}
 		case fxOwnerSlide:
-			if slot == fxTexChrome {
+			if slot == fxSlotDrawer {
 				g.drawerPanelGen = 0
+				g.drawerClose.active = false
+			} else if slot == fxSlotDrawerRow {
+				g.drawerList.ring.invalidate()
+				g.drawerClose.active = false
 			}
 		case fxOwnerDrawerBG:
-			if slot == fxTexOverlay {
+			if slot == fxSlotPageExtra {
 				g.drawerBGGen = 0
 			}
 		case fxOwnerDash:
 			switch slot {
-			case fxTexChrome:
+			case fxSlotPage:
 				g.dash.bgGen = 0
-			case fxTexList:
-				g.dash.stripGen = 0
-			case fxTexOverlay:
-				g.dash.ovGen = 0
+			case fxSlotStrip:
+				g.dash.ring.invalidate()
 			}
 		case fxOwnerGlow:
-			if slot == fxTexOverlay {
+			if slot == fxSlotPageExtra {
 				g.clock.glowGen = 0
 			}
 		case fxOwnerFlip:
-			if slot == fxTexList {
+			if slot == fxSlotStrip {
 				g.clock.flipGen = 0
 				g.clock.flipActive = false
 			}
 		case fxOwnerPicker:
-			if slot == fxTexChrome {
+			if slot == fxSlotPage {
 				g.picker.chromeGen = 0
-			} else if slot == fxTexList {
-				g.picker.stripGen = 0
-				g.picker.stripTexW, g.picker.stripTexH = 0, 0
+			} else if slot == fxSlotStrip {
+				g.picker.ring.invalidate()
 			}
 		case fxOwnerLibrary:
-			if slot == fxTexChrome {
+			if slot == fxSlotPage {
 				g.library.chromeGen = 0
-			} else if slot == fxTexList {
-				g.library.stripGen = 0
+			} else if slot == fxSlotStrip {
+				g.library.ring.invalidate()
 			}
 		case fxOwnerVolume:
 			if slot == fxTexOverlay {
@@ -638,36 +471,39 @@ func (g *gpuUIState) releaseOwned(dev interface{ ReleaseFXTexture(uint32) }, slo
 	g.texOwner[slot] = fxOwnerNone
 }
 
-func (g *gpuUIState) resetScroll(dev interface{ ReleaseFXTexture(uint32) }) {
+func (g *gpuUIState) resetDrawer(dev interface{ ReleaseFXTexture(uint32) }) {
 	g.drawerCanvasSeq = 0
 	g.drawerCanvasGen = 0
 	g.drawerSlideStart = time.Time{}
-	if g.chromeImg == nil && g.stripImg == nil && g.drawerPanelImg == nil && g.drawerBGImg == nil &&
-		g.texOwner[fxTexChrome] != fxOwnerScroll && g.texOwner[fxTexChrome] != fxOwnerSlide &&
-		g.texOwner[fxTexList] != fxOwnerScroll && g.texOwner[fxTexOverlay] != fxOwnerDrawerBG {
+	g.drawerClose.active = false
+	if g.drawerPanelGen == 0 && g.drawerBGGen == 0 && g.drawerList.ring.gen == 0 &&
+		g.texOwner[fxSlotDrawer] != fxOwnerSlide && g.texOwner[fxSlotDrawerRow] != fxOwnerSlide &&
+		g.texOwner[fxSlotPageExtra] != fxOwnerDrawerBG {
 		return
 	}
-	g.chromeImg = nil
+	g.drawerPanelGen = 0
+	g.drawerBGGen = 0
+	g.drawerBGUnderGen = 0
+	g.drawerList.reset(g, dev)
+	if dev != nil {
+		g.releaseOwned(dev, fxSlotDrawer, fxOwnerSlide)
+		g.releaseOwned(dev, fxSlotPageExtra, fxOwnerDrawerBG)
+	}
+}
+
+func (g *gpuUIState) resetScroll(dev interface{ ReleaseFXTexture(uint32) }) {
+	g.resetDrawer(dev)
+	if g.chromeGen == 0 && g.sheetList.ring.gen == 0 &&
+		g.texOwner[fxSlotPage] != fxOwnerScroll && g.texOwner[fxSlotStrip] != fxOwnerScroll {
+		return
+	}
 	g.chromeKey = ""
 	g.chromeStyleKey = ""
 	g.chromeGen = 0
 	g.chromeTexW, g.chromeTexH = 0, 0
-	g.stripImg = nil
-	g.stripKey = [32]byte{}
-	g.stripGen = 0
-	g.stripTexW, g.stripTexH = 0, 0
-	g.stripPaintedLo, g.stripPaintedHi = 0, 0
-	g.lastScrollKey = [32]byte{}
-	g.drawerPanelImg = nil
-	g.drawerPanelGen = 0
-	g.drawerBGImg = nil
-	g.drawerBGGen = 0
-	g.drawerBGUnderGen = 0
+	g.sheetList.reset(g, dev)
 	if dev != nil {
-		g.releaseOwned(dev, fxTexChrome, fxOwnerScroll)
-		g.releaseOwned(dev, fxTexChrome, fxOwnerSlide)
-		g.releaseOwned(dev, fxTexList, fxOwnerScroll)
-		g.releaseOwned(dev, fxTexOverlay, fxOwnerDrawerBG)
+		g.releaseOwned(dev, fxSlotPage, fxOwnerScroll)
 	}
 }
 
@@ -682,22 +518,32 @@ func (g *gpuUIState) resetForGen(dev any, gen uint64) {
 			}
 		}
 	}
-	g.scrollOK, g.weatherOK = false, false
-	g.cueOK, g.dashOK, g.glowOK, g.flipOK, g.slideOK = false, false, false, false, false
+	g.layerBaseOK, g.layerOK, g.extraQuadsOK, g.weatherOK = false, false, false, false
+	g.cueOK, g.glowOK, g.flipOK = false, false, false
 	g.volOK, g.xfadeOK, g.dialOK, g.turnVisOK, g.camOK, g.faceOK, g.overlayOK = false, false, false, false, false, false, false
-	g.cueTried, g.dashTried, g.glowTried, g.flipTried, g.slideTried = 0, 0, 0, 0, 0
+	g.layerTried, g.extraQuadsTried = 0, 0
+	g.cueTried, g.glowTried, g.flipTried = 0, 0, 0
 	g.volTried, g.xfadeTried, g.dialTried, g.turnVisTried, g.camTried, g.faceTried, g.overlayTried = 0, 0, 0, 0, 0, 0, 0
-	g.chromeGen, g.stripGen, g.weatherGen = 0, 0, 0
-	g.chromeTexW, g.chromeTexH, g.stripTexW, g.stripTexH = 0, 0, 0, 0
+	g.chromeGen, g.weatherGen = 0, 0
+	g.chromeTexW, g.chromeTexH = 0, 0
+	g.sheetList.ring.invalidate()
+	g.drawerList.ring.invalidate()
 	g.drawerPanelGen, g.drawerBGGen, g.drawerCanvasGen, g.drawerCanvasSeq = 0, 0, 0, 0
 	g.weatherItemsOK, g.weatherBaseOK, g.forecastBaseOK = false, false, false
 	g.turn.reset()
 	g.turn.rbBaseOK = false
 	g.turn.visGen = 0
-	g.dash.bgGen, g.dash.stripGen, g.dash.ovGen = 0, 0, 0
+	g.dash.bgGen, g.dash.layoutGen, g.dash.slideStart = 0, 0, time.Time{}
+	g.dash.ring.invalidate()
 	g.clock.glowGen, g.clock.flipGen, g.clock.flipActive = 0, 0, false
-	g.picker.chromeGen, g.picker.stripGen, g.picker.stripTexW, g.picker.stripTexH = 0, 0, 0, 0
-	g.library.chromeGen, g.library.stripGen = 0, 0
+	g.picker.chromeGen = 0
+	g.picker.ring.invalidate()
+	g.library.chromeGen, g.library.layoutGen = 0, 0
+	g.library.ring.invalidate()
+	g.invalidateYTAppSlot(fxSlotPage)
+	g.invalidateYTAppSlot(fxSlotStrip)
+	g.invalidateYTAppSlot(fxSlotDrawer)
+	g.drawerClose.active = false
 	g.volume.gen = 0
 	g.media.slideGen, g.media.saverGen, g.media.saverBaseOK, g.media.radarGen = 0, 0, false, 0
 	g.controls.gen = 0
@@ -736,19 +582,19 @@ func (g *gpuUIState) ensurePrograms(dev interface {
 	}
 	g.resetForGen(dev, gen)
 
-	if err := dev.SetFXProgram(fxProgScroll, gpu.FXPresent, fxScrollShader); err != nil {
-		slog.Warn("gpu ui: scroll shader failed; using CPU", "err", err)
+	if err := dev.SetFXProgram(fxProgLayerBase, gpu.FXPresent, fxLayerBaseShader); err != nil {
+		slog.Warn("gpu ui: layer base shader failed; using CPU", "err", err)
 	} else {
-		g.scrollOK = true
+		g.layerBaseOK = true
 	}
-	if err := dev.SetFXProgram(fxProgPassthrough, gpu.FXPresent, fxPassthroughShader); err != nil {
-		slog.Warn("gpu ui: passthrough shader failed; using CPU", "err", err)
-	} else if err := dev.SetFXProgram(fxProgWeatherItems, gpu.FXItems, fxWeatherItemsShader); err != nil {
-		slog.Warn("gpu ui: weather shader failed; using CPU", "err", err)
-	} else {
-		g.weatherOK = true
+	if g.layerBaseOK {
+		if err := dev.SetFXProgram(fxProgWeatherItems, gpu.FXItems, fxWeatherItemsShader); err != nil {
+			slog.Warn("gpu ui: weather shader failed; using CPU", "err", err)
+		} else {
+			g.weatherOK = true
+		}
 	}
-	if !g.scrollOK && !g.weatherOK {
+	if !g.layerBaseOK {
 		g.disabled = gen
 		return 0
 	}
@@ -776,29 +622,6 @@ func (g *gpuUIState) ensureCueProgram(dev interface {
 		return 0
 	}
 	g.cueOK = true
-	return gen
-}
-
-func (g *gpuUIState) ensureDashProgram(dev interface {
-	GPUFXGen() uint64
-	SetFXProgram(slot, kind uint32, src string) error
-}) uint64 {
-	gen := g.ensurePrograms(dev)
-	if gen == 0 {
-		return 0
-	}
-	if g.dashTried == gen {
-		if g.dashOK {
-			return gen
-		}
-		return 0
-	}
-	g.dashTried = gen
-	if err := dev.SetFXProgram(fxProgDash, gpu.FXPresent, fxDashShader); err != nil {
-		slog.Warn("gpu ui: dashboard shader failed; using CPU", "err", err)
-		return 0
-	}
-	g.dashOK = true
 	return gen
 }
 
@@ -845,29 +668,6 @@ func (g *gpuUIState) ensureFlipProgram(dev interface {
 		return 0
 	}
 	g.flipOK = true
-	return gen
-}
-
-func (g *gpuUIState) ensureDrawerSlideProgram(dev interface {
-	GPUFXGen() uint64
-	SetFXProgram(slot, kind uint32, src string) error
-}) uint64 {
-	gen := g.ensurePrograms(dev)
-	if gen == 0 {
-		return 0
-	}
-	if g.slideTried == gen {
-		if g.slideOK {
-			return gen
-		}
-		return 0
-	}
-	g.slideTried = gen
-	if err := dev.SetFXProgram(fxProgDrawerSlide, gpu.FXPresent, fxDrawerSlideShader); err != nil {
-		slog.Warn("gpu ui: drawer slide shader failed; using CPU", "err", err)
-		return 0
-	}
-	g.slideOK = true
 	return gen
 }
 
@@ -1030,11 +830,11 @@ func (g *gpuUIState) prewarmStep(dev interface {
 	case 0:
 		g.ensurePrograms(dev)
 	case 1:
-		g.ensureDrawerSlideProgram(dev)
+		g.ensureLayerRuntime(dev)
 	case 2:
-		g.ensureCueProgram(dev)
+		g.ensureOverlayProgram(dev)
 	case 3:
-		g.ensureDashProgram(dev)
+		g.ensureCueProgram(dev)
 	case 4:
 		g.ensureGlowProgram(dev)
 	case 5:
@@ -1052,7 +852,7 @@ func (g *gpuUIState) prewarmStep(dev interface {
 	case 11:
 		g.ensureFaceProgram(dev)
 	case 12:
-		g.ensureOverlayProgram(dev)
+		g.ensureExtraQuadsV2(dev)
 	default:
 		return
 	}
@@ -1090,35 +890,60 @@ func (r *renderer) clearGPUOverlaysEx(portalPill image.Rectangle, clearAlerts, y
 // scrolling, Glow clock, Cue voice-turn light and Forecast weather animations on the GPU using
 // OP_FX_*. Returns (nextWait, true) when handled; false falls back cleanly to CPU.
 func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
-	// Track drawer open transitions before every early return (including shots and blockers) so a
-	// drawer opened while blocked never replays a slide-in over itself when the blocker clears.
+	// Track drawer and dashboard open/close transitions before every early return (including shots
+	// and blockers) so a panel opened while blocked never replays a slide when the blocker clears.
 	openingDrawer := s.showDrawer && !d.gpuUI.drawerWasOpen
+	closingDrawer := !s.showDrawer && d.gpuUI.drawerWasOpen
 	d.gpuUI.drawerWasOpen = s.showDrawer
+	openingDash := s.showDash && !d.gpuUI.dashWasOpen
+	d.gpuUI.dashWasOpen = s.showDash
 
+	if s.showDrawer {
+		d.gpuUI.drawerClose.active = false
+	}
 	if d.dev == nil || d.r == nil || len(d.shots) > 0 {
+		d.gpuUI.drawerClose.active = false
 		return 0, false
 	}
 	if next, ok := d.tryGPUVolume(s, now); ok {
+		d.gpuUI.drawerClose.active = false
 		d.gpuUI.prof.lastPath = "volume"
 		return next, true
 	}
 	if next, ok := d.tryGPUCueFX(s, now, true); ok {
+		d.gpuUI.drawerClose.active = false
 		d.gpuUI.prof.lastPath = "cue"
 		return next, true
 	}
-	if next, ok := d.tryGPURainbowSettled(s, now); ok {
+	if next, ok := d.tryGPURainbow(s, now); ok {
+		d.gpuUI.drawerClose.active = false
 		d.gpuUI.prof.lastPath = "rainbow"
 		return next, true
 	}
 	if next, ok := d.tryGPUFaceTurn(s, now); ok {
+		d.gpuUI.drawerClose.active = false
 		d.gpuUI.prof.lastPath = "face_turn"
 		return next, true
 	}
 	if next, ok := d.tryGPUTurnVis(s, now); ok {
+		d.gpuUI.drawerClose.active = false
 		d.gpuUI.prof.lastPath = "turn_vis"
 		return next, true
 	}
 	if !s.showSheet && !s.showDrawer {
+		// Evaluate drawer close slide-out BEFORE resetScroll (which calls resetDrawer and releases
+		// t4/t5 + clears drawerCanvasSeq). While the 100 ms slide-out runs, keep t4/t5 live.
+		if closingDrawer && d.canStartDrawerClose(s, now) {
+			d.gpuUI.drawerClose.active = true
+			d.gpuUI.drawerClose.start = now
+		}
+		if d.gpuUI.drawerClose.active {
+			if next, ok := d.tryGPUDrawerClose(s, now); ok {
+				d.gpuUI.prof.lastPath = "drawer_close"
+				return next, true
+			}
+			d.gpuUI.drawerClose.active = false
+		}
 		d.gpuUI.resetScroll(d.dev)
 		d.gpuUI.resetPicker(d.dev)
 		if next, ok := d.tryGPUYTApp(s, now); ok {
@@ -1137,7 +962,7 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 			d.gpuUI.prof.lastPath = "controls"
 			return next, true
 		}
-		if next, ok := d.tryGPUDashboard(s, now); ok {
+		if next, ok := d.tryGPUDashboard(s, now, openingDash); ok {
 			d.gpuUI.prof.lastPath = "dash"
 			return next, true
 		}
@@ -1169,19 +994,30 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	d.gpuUI.forecastBaseOK = false
-	d.gpuUI.resetYTApp(d.dev)
-	d.gpuUI.resetDash(d.dev)
-	d.gpuUI.resetLibrary(d.dev)
-	d.gpuUI.resetControls(d.dev)
-	d.gpuUI.resetCamera(d.dev)
-	d.gpuUI.resetMedia(d.dev)
-	d.releaseGlow(d.dev)
-	d.releaseFlip(d.dev)
+	if s.showSheet {
+		d.gpuUI.resetDrawer(d.dev)
+		d.gpuUI.resetYTApp(d.dev)
+		d.gpuUI.resetDash(d.dev)
+		d.gpuUI.resetLibrary(d.dev)
+		d.gpuUI.resetControls(d.dev)
+		d.gpuUI.resetCamera(d.dev)
+		d.gpuUI.resetMedia(d.dev)
+		d.releaseGlow(d.dev)
+		d.releaseFlip(d.dev)
+	} else {
+		// Drawer uses dedicated slots t4/t5 (and optional t2 backdrop), leaving YouTube,
+		// Dashboard, and Settings hot in t0/t1 so closing the drawer resumes immediately.
+		d.gpuUI.resetControls(d.dev)
+		d.gpuUI.resetCamera(d.dev)
+		d.gpuUI.resetMedia(d.dev)
+		d.releaseGlow(d.dev)
+		d.releaseFlip(d.dev)
+	}
 	if gpuTakeoverBlocked(s) || s.ytapp != nil {
 		return 0, false
 	}
-	gen := d.gpuUI.ensurePrograms(d.dev)
-	if gen == 0 || !d.gpuUI.scrollOK {
+	gen := d.gpuUI.ensureLayerRuntime(d.dev)
+	if gen == 0 {
 		return 0, false
 	}
 	if s.showSheet {
@@ -1327,12 +1163,12 @@ func (r *renderer) drawDrawerTabsInto(panel image.Rectangle, seg image.Rectangle
 	}
 }
 
-// tryGPUDrawerUnified handles the entire GPU Drawer lifecycle: snappy 100 ms 60 fps slide-in over
-// canvas_tex, immediate post-slide scrolling and tab switching without a CPU underDrawer stall,
-// cached panel shell with 64 px partial tab-strip uploads, and lazy viewport-first row rendering
-// across scrollable, short, and empty-note tabs.
+// tryGPUDrawerUnified handles the entire GPU Drawer lifecycle via the Unified GPU Layer Runtime:
+// dedicated t4 panel chrome + t5 2x-viewport tiled row ring (leaving YouTube/Dashboard/Settings
+// hot in t0/t1!), 100 ms 60 fps slide-in over canvas_tex, direct-paint punched t2 backdrop,
+// 64 px partial tab-strip uploads, 1:1 finger tracking, and Mode B overlays/header.
 func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool) (time.Duration, bool) {
-	gen := d.gpuUI.ensureDrawerSlideProgram(d.dev)
+	gen := d.gpuUI.ensureLayerRuntime(d.dev)
 	if gen == 0 {
 		return 0, false
 	}
@@ -1344,28 +1180,21 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 	}
 	panel := image.Rect(r.w-r.cardIn()-r.drawerW(), r.cardIn(), r.w-r.cardIn(), r.h-r.cardIn())
 	list := image.Rect(panel.Min.X, panel.Min.Y+r.headerH(), panel.Max.X, panel.Max.Y-r.s(8))
-	if len(rows) > 0 {
-		if totalH := r.rowsHeight(panel, rows); totalH > gpuMaxTexLimit(d.dev, fxScrollMaxStripH) {
-			return 0, false
-		}
-	}
 
 	if d.gpuUI.drawerLastTab != s.drawerTab {
 		d.gpuUI.drawerLastTab = s.drawerTab
 		d.gpuUI.drawerLastTabAt = now
 	}
 
-	// Choose backdrop: prefer the clean canvas_tex captured on open (zero behind-drawer CPU redraw
-	// for slide-in AND initial interaction), falling back seamlessly to t2 (r.under.pix) once it
-	// expires, when Mode B needs canvas_tex for overlays/header, or when opened over a non-canvas
-	// screen (GPU Glow / GPU Dashboard / camera).
 	modeBHeader := s.headerShown()
 	modeBWanted := gpuOverlayActive(s) || modeBHeader
 	ukey := underKey(s, r.dst.Rect)
-	var useCanvasBG float32
-	var slideDist, slideDur, slideRem float32
+	var useCanvasBG bool
+	var slideDist, slideDur, slideRem, slideElapsed float32
+	var baseMode float32 = fxBaseModeT2
+	var baseReads uint32
+	dim0, dim1, dimDur := float32(1), float32(1), float32(0)
 	bgTop := 224
-	reads := uint32((1 << fxTexChrome) | (1 << fxTexList))
 
 	if modeBWanted {
 		d.gpuUI.drawerCanvasSeq = 0
@@ -1380,31 +1209,32 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 			d.gpuUI.drawerSlideStart = now
 			d.gpuUI.drawerSlideFull = float64(r.w - panel.Min.X)
 			d.gpuUI.clearCanvasFresh()
-			useCanvasBG = 1
+			useCanvasBG = true
 			slideDist = float32(r.w - panel.Min.X)
 			slideDur = float32(fxDrawerSlideMs) / 1000.0
 			slideRem = slideDur
+			dim0, dim1, dimDur = 1, float32(1-underDim), slideDur
 		} else {
 			d.gpuUI.drawerCanvasSeq = 0
 			d.gpuUI.drawerSlideStart = time.Time{}
 		}
 	}
-	if useCanvasBG == 0 {
+	if !useCanvasBG {
 		if !modeBWanted && d.gpuUI.drawerCanvasGen == gen && d.gpuUI.drawerCanvasSeq != 0 &&
 			d.dev.CanvasSeq() == d.gpuUI.drawerCanvasSeq && d.gpuUI.drawerCanvasUK == ukey &&
 			!now.Before(d.gpuUI.drawerCanvasAt) && now.Sub(d.gpuUI.drawerCanvasAt) < 5*time.Second &&
 			s.now.Truncate(time.Minute) == d.gpuUI.drawerCanvasMin {
-			useCanvasBG = 1
-			// If a wake (e.g. PokeGroup/Prewarm) arrived mid-slide, continue smoothly from the
-			// exact elapsed offset so neither position nor backdrop dimming jumps or snaps.
+			useCanvasBG = true
+			dim0, dim1 = float32(1-underDim), float32(1-underDim)
 			if !d.gpuUI.drawerSlideStart.IsZero() {
 				fullDur := float64(fxDrawerSlideMs) / 1000.0
 				elapsed := now.Sub(d.gpuUI.drawerSlideStart).Seconds()
 				if elapsed >= 0 && elapsed < fullDur-0.012 {
-					useCanvasBG = 1 + float32(elapsed)
+					slideElapsed = float32(elapsed)
 					slideDist = float32(d.gpuUI.drawerSlideFull)
 					slideDur = float32(fullDur)
 					slideRem = float32(fullDur - elapsed)
+					dim0, dim1, dimDur = 1, float32(1-underDim), slideDur
 				} else {
 					d.gpuUI.drawerSlideStart = time.Time{}
 				}
@@ -1414,7 +1244,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 			d.gpuUI.drawerSlideStart = time.Time{}
 			underWindow := underFor
 			interacting := s.press.on ||
-				(!d.gpuUI.lastScrollAt.IsZero() && now.Sub(d.gpuUI.lastScrollAt) < 1500*time.Millisecond) ||
+				(!d.gpuUI.drawerList.anim.at.IsZero() && now.Sub(d.gpuUI.drawerList.anim.at) < 1500*time.Millisecond) ||
 				(!d.gpuUI.drawerLastTabAt.IsZero() && now.Sub(d.gpuUI.drawerLastTabAt) < 1500*time.Millisecond)
 			if interacting {
 				underWindow = 5 * time.Second
@@ -1424,27 +1254,32 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 				return 0, false
 			}
 			if d.gpuUI.drawerBGGen != gen || d.gpuUI.drawerBGUnderGen != r.under.gen ||
-				d.gpuUI.texOwner[fxTexOverlay] != fxOwnerDrawerBG || d.gpuUI.drawerBGImg == nil ||
-				d.gpuUI.drawerBGImg.Rect != r.dst.Rect {
-				if d.gpuUI.drawerBGImg == nil || d.gpuUI.drawerBGImg.Rect != r.dst.Rect {
-					d.gpuUI.drawerBGImg = image.NewRGBA(r.dst.Rect)
-				}
-				copy(d.gpuUI.drawerBGImg.Pix, r.under.pix)
-				d.gpuUI.drawerBGTop = brightestRGBAFast(d.gpuUI.drawerBGImg)
-				if err := d.dev.SetFXTexture(fxTexOverlay, d.gpuUI.drawerBGImg, false, 0, 0); err != nil {
-					slog.Warn("gpu ui: drawer backdrop upload failed", "err", err)
+				d.gpuUI.texOwner[fxSlotPageExtra] != fxOwnerDrawerBG {
+				var btop int
+				err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPageExtra, fxOwnerDrawerBG, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+					copy(dst.Pix, r.under.pix)
+					btop = brightestRGBAFast(dst)
+					return 0, 0, true
+				})
+				if err != nil {
+					slog.Warn("gpu ui: drawer backdrop surface paint failed", "err", err)
 					return 0, false
 				}
-				d.gpuUI.claimSlot(fxTexOverlay, fxOwnerDrawerBG)
 				d.gpuUI.drawerBGGen = gen
 				d.gpuUI.drawerBGUnderGen = r.under.gen
+				d.gpuUI.drawerBGTop = btop
 			}
 			bgTop = d.gpuUI.drawerBGTop
-			reads |= 1 << fxTexOverlay
+			baseMode = fxBaseModeT2
+			baseReads = 1 << fxSlotPageExtra
 		}
 	}
+	if useCanvasBG {
+		baseMode = fxBaseModeCanvas
+		baseReads = 0
+	}
 
-	// Build or incrementally update premultiplied drawer panel chrome in t0.
+	// Build or incrementally update premultiplied drawer panel chrome in dedicated slot t4.
 	sk := skin()
 	fk := r.faceKey()
 	pack := skinPackOf(sk)
@@ -1463,34 +1298,43 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 	seg := image.Rect(panel.Min.X+ipad, panel.Min.Y+r.s(18), panel.Min.X+ipad+r.drawerSeg(), panel.Min.Y+r.s(64))
 
 	panelHot := d.gpuUI.drawerPanelGen == gen && d.gpuUI.drawerPanelShellKey == shellKey &&
-		d.gpuUI.texOwner[fxTexChrome] == fxOwnerSlide && d.gpuUI.drawerPanelImg != nil &&
-		d.gpuUI.drawerPanelImg.Rect == panelRect && d.gpuUI.drawerPanelShell != nil &&
-		d.gpuUI.drawerPanelShell.Rect == panelRect
+		d.gpuUI.texOwner[fxSlotDrawer] == fxOwnerSlide && d.gpuUI.drawerPanelRect == panelRect &&
+		d.gpuUI.drawerPanelShell != nil && d.gpuUI.drawerPanelShell.Rect == panelRect
 
-	if panelHot {
-		if d.gpuUI.drawerPanelTab != s.drawerTab {
-			// Fast tab switch: restore only the ~64 px tab strip rows from cached shell, redraw
-			// tabs, and partial-upload only that narrow band (~190 KB) into t0.
-			tabY0 := max(seg.Min.Y-r.s(12), panelRect.Min.Y)
-			tabY1 := min(seg.Max.Y+r.s(14), panelRect.Max.Y)
-			copyRectRows(d.gpuUI.drawerPanelImg, d.gpuUI.drawerPanelShell, panelRect.Min.X, panelRect.Max.X, tabY0, tabY1)
+	needFullPanel := !panelHot
+	if panelHot && d.gpuUI.drawerPanelTab != s.drawerTab {
+		// Fast tab switch: restore only the ~64 px tab strip band from drawerPanelShell directly
+		// into t4 memfd and partial-upload (~190 KB), re-punching t4 afterward.
+		tabY0 := max(seg.Min.Y-r.s(12), panelRect.Min.Y)
+		tabY1 := min(seg.Max.Y+r.s(14), panelRect.Max.Y)
+		var ttop int
+		_, err := d.dev.PaintFXSurfaceRows(fxSlotDrawer, panelRect.Dx(), panelRect.Dy(), panelRect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			copyRectRows(dst, d.gpuUI.drawerPanelShell, panelRect.Min.X, panelRect.Max.X, tabY0, tabY1)
 			origDst := r.dst
 			origPress := r.press
-			r.dst = d.gpuUI.drawerPanelImg
+			r.dst = dst
 			r.press.on = false
 			r.drawDrawerTabsInto(panel, seg, ids, s.drawerTab)
+			ttop = brightestRGBARows(dst, tabY0-panelRect.Min.Y, tabY1-panelRect.Min.Y)
 			r.dst = origDst
 			r.press = origPress
-
-			if err := d.dev.SetFXTexture(fxTexChrome, d.gpuUI.drawerPanelImg, false, tabY0, tabY1); err != nil {
-				slog.Warn("gpu ui: drawer tab partial upload failed", "err", err)
-				return 0, false
+			return tabY0 - panelRect.Min.Y, tabY1 - panelRect.Min.Y, true
+		})
+		if errors.Is(err, gpu.ErrSurfaceLost) {
+			needFullPanel = true
+		} else if err != nil {
+			slog.Warn("gpu ui: drawer tab partial paint failed", "err", err)
+			if d.gpuUI.texOwner[fxSlotDrawer] == fxOwnerSlide {
+				d.gpuUI.texOwner[fxSlotDrawer] = fxOwnerNone
 			}
+			d.gpuUI.drawerPanelGen = 0
+			return 0, false
+		} else {
 			d.gpuUI.drawerPanelTab = s.drawerTab
-			d.gpuUI.drawerPanelTop = max(d.gpuUI.drawerPanelTop, brightestRGBARows(d.gpuUI.drawerPanelImg, tabY0, tabY1))
+			d.gpuUI.drawerPanelTop = max(d.gpuUI.drawerPanelTop, ttop)
 		}
-	} else {
-		// Rebuild cached panel shell only when theme/skin/size/tabs actually changed (survives close).
+	}
+	if needFullPanel {
 		if d.gpuUI.drawerPanelShellKey != shellKey || d.gpuUI.drawerPanelShell == nil || d.gpuUI.drawerPanelShell.Rect != panelRect {
 			if d.gpuUI.drawerPanelShell == nil || d.gpuUI.drawerPanelShell.Rect != panelRect {
 				d.gpuUI.drawerPanelShell = image.NewRGBA(panelRect)
@@ -1531,62 +1375,115 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 			r.dst = origDst
 			r.press = origPress
 		}
-		if d.gpuUI.drawerPanelImg == nil || d.gpuUI.drawerPanelImg.Rect != panelRect {
-			d.gpuUI.drawerPanelImg = image.NewRGBA(panelRect)
-		}
-		copy(d.gpuUI.drawerPanelImg.Pix, d.gpuUI.drawerPanelShell.Pix)
-		origDst := r.dst
-		origPress := r.press
-		r.dst = d.gpuUI.drawerPanelImg
-		r.press.on = false
-		r.drawDrawerTabsInto(panel, seg, ids, s.drawerTab)
-		d.gpuUI.drawerPanelTop = brightestRGBAFast(d.gpuUI.drawerPanelImg)
-		r.dst = origDst
-		r.press = origPress
-
-		if err := d.dev.SetFXTexture(fxTexChrome, d.gpuUI.drawerPanelImg, false, 0, 0); err != nil {
-			slog.Warn("gpu ui: drawer panel upload failed", "err", err)
+		var ptop int
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotDrawer, fxOwnerSlide, panelRect.Dx(), panelRect.Dy(), panelRect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			copy(dst.Pix, d.gpuUI.drawerPanelShell.Pix)
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press.on = false
+			r.drawDrawerTabsInto(panel, seg, ids, s.drawerTab)
+			ptop = brightestRGBAFast(dst)
+			r.dst = origDst
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: drawer panel surface paint failed", "err", err)
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexChrome, fxOwnerSlide)
 		d.gpuUI.drawerPanelGen = gen
 		d.gpuUI.drawerPanelTab = s.drawerTab
+		d.gpuUI.drawerPanelRect = panelRect
+		d.gpuUI.drawerPanelTop = ptop
 	}
 
-	// Prepare lazy viewport-first row strip in t1.
-	skey, scroll, ok := d.prepareLazyStrip(gen, styleKey, panel, list, rows, note, s.drawerScroll, surface(2))
+	// Sync drawer tiled row ring in dedicated slot t5 (drawer scrolls by SwipeUp/Down notches).
+	scroll, fromScroll, scrollDur, everyMs, untilMs, ok := d.syncRowListRing(
+		&d.gpuUI.drawerList, gen, fxSlotDrawerRow, fxOwnerSlide,
+		styleKey, panel, list, rows, note, s.drawerScroll, surface(2), false, now,
+	)
 	if !ok {
 		return 0, false
 	}
-	maxScroll := d.gpuUI.stripMax
-	pressRect, pressAlpha, pressWake := d.publishScrollZones(d.gpuUI.drawerPanelZones, list, scroll, maxScroll, s.press, now, false)
-	fromScroll, scrollDur, everyMs, untilMs := d.stepScrollEase(skey, scroll, now)
+	dl := &d.gpuUI.drawerList
+	pressRect, pressAlpha, pressWake := d.publishRowListZones(dl, d.gpuUI.drawerPanelZones, list, scroll, s.press, now, false)
 
 	if slideDist > 0 {
 		everyMs = fxScrollStepMs
 		untilMs = uint32(slideRem*1000) + fxScrollSlackMs
 	}
-	contentH := float32(max(d.gpuUI.stripTotalH, 1))
-	thumbH := max(float32(list.Dy())*float32(list.Dy())/contentH, float32(r.sf(30)))
-	thumbCol := lerp(dim, cream, 0.2)
-	params := [][4]float32{
-		{slideDist, float32(1 - underDim), slideDur, useCanvasBG},
-		{float32(panelRect.Min.X), float32(panelRect.Min.Y), float32(panelRect.Max.X), float32(panelRect.Max.Y)},
-		{float32(list.Min.X), float32(list.Min.Y), float32(list.Max.X), float32(list.Max.Y)},
-		{float32(d.gpuUI.stripImg.Rect.Dx()), float32(d.gpuUI.stripImg.Rect.Dy()), float32(maxScroll), float32(r.s(26))},
-		{float32(fromScroll), float32(scroll), scrollDur, contentH},
-		{float32(list.Max.X - r.s(10)), float32(r.sk() * 4), thumbH, float32(r.s(4))},
-		{float32(thumbCol.R) / 255, float32(thumbCol.G) / 255, float32(thumbCol.B) / 255, float32(r.sf(10))},
-		{float32(pressRect.Min.X), float32(pressRect.Min.Y), float32(pressRect.Max.X), float32(pressRect.Max.Y)},
-		{float32(cream.R) / 255, float32(cream.G) / 255, float32(cream.B) / 255, pressAlpha},
+
+	panelQuads := [][12]float32{{
+		float32(panelRect.Min.X), float32(panelRect.Min.Y), float32(panelRect.Max.X), float32(panelRect.Max.Y),
+		0, 0, float32(panelRect.Dx()), float32(panelRect.Dy()),
+		float32(fxQuadFlagSlide), 1, 0, 0,
+	}}
+	rowQuads := dl.ring.tileQuads(list, fromScroll, float64(scroll), fxQuadFlagScroll|fxQuadFlagSlide)
+
+	var sdfQuads [][12]float32
+	var thumbH float32
+	if dl.maxScroll > 0 {
+		contentH := float32(max(dl.totalH, 1))
+		thumbH = max(float32(list.Dy())*float32(list.Dy())/contentH, float32(r.sf(30)))
+		thumbCol := lerp(dim, cream, 0.2)
+		tx0 := float32(list.Max.X - r.s(10))
+		sdfQuads = append(sdfQuads, sdfThumbItem(tx0, tx0+float32(r.sk()*4), thumbCol, fxSDFFlagSlide))
 	}
-	top := max(bgTop, d.gpuUI.drawerPanelTop, d.gpuUI.stripTop)
-	if d.dev.LiftBusy() {
-		everyMs, untilMs = 0, 0
+	if pressAlpha > 0.001 && !pressRect.Empty() {
+		sdfQuads = append(sdfQuads, sdfRectItem(pressRect, cream, pressAlpha, float32(r.sf(10)), fxSDFFlagSlide))
 	}
-	nextCap, ok := d.presentFXModeB(s, gen, fxProgDrawerSlide, params, reads, everyMs, untilMs, top, image.Rectangle{}, true, modeBHeader, false)
+
+	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+		baseMode:     baseMode,
+		baseReads:    baseReads,
+		dim0:         dim0,
+		dim1:         dim1,
+		dimDur:       dimDur,
+		slideDistX:   slideDist,
+		slideDur:     slideDur,
+		slideElapsed: slideElapsed,
+		list:         list,
+		fromScroll:   fromScroll,
+		toScroll:     scroll,
+		scrollDur:    scrollDur,
+		maxScroll:    dl.maxScroll,
+		fadePx:       float32(r.s(26)),
+		thumbH:       thumbH,
+		thumbPadY:    float32(r.s(4)),
+		set0Prog:     fxProgQuadT4,
+		set0Reads:    1 << fxSlotDrawer,
+		set0TexW:     panelRect.Dx(),
+		set0TexH:     panelRect.Dy(),
+		set0Quads:    panelQuads,
+		set1Prog:     fxProgQuadT5,
+		set1Reads:    1 << fxSlotDrawerRow,
+		set1TexW:     dl.ring.texW,
+		set1TexH:     dl.ring.texH,
+		set1Quads:    rowQuads,
+		sdfQuads:     sdfQuads,
+		everyMs:      everyMs,
+		untilMs:      untilMs,
+		baseTop:      max(bgTop, d.gpuUI.drawerPanelTop, dl.ring.top),
+		portalPill:   image.Rectangle{},
+		clearAlerts:  true,
+		forceHeader:  modeBHeader,
+	})
 	if !ok {
 		return 0, false
+	}
+	d.gpuUI.drawerClose = gpuDrawerCloseState{
+		fullDist:  float64(r.w - panel.Min.X),
+		panelRect: panelRect,
+		list:      list,
+		scroll:    scroll,
+		maxScroll: dl.maxScroll,
+		fadePx:    float32(r.s(26)),
+		thumbH:    thumbH,
+		thumbX0:   float32(list.Max.X - r.s(10)),
+		thumbX1:   float32(list.Max.X - r.s(10) + int(r.sk()*4)),
+		thumbCol:  lerp(dim, cream, 0.2),
+		top:       max(bgTop, d.gpuUI.drawerPanelTop, dl.ring.top),
 	}
 	next := 500 * time.Millisecond
 	if nextCap > 0 && nextCap < next {
@@ -1604,6 +1501,104 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 	return next, true
 }
 
+func (d *Display) canStartDrawerClose(s scene, now time.Time) bool {
+	if d.dev == nil || d.r == nil || s.showDrawer || s.showSheet || s.showDash || s.press.on ||
+		!gpuSlideBackdropOK(s) || gpuOverlayActive(s) || s.headerShown() ||
+		cueLit(s.cue) || d.r.rainbow.Busy() {
+		return false
+	}
+	g := &d.gpuUI
+	if g.progGen == 0 || !g.layerOK || g.drawerClose.fullDist <= 0 ||
+		g.drawerPanelGen != g.progGen || g.drawerList.ring.gen != g.progGen ||
+		g.texOwner[fxSlotDrawer] != fxOwnerSlide || g.texOwner[fxSlotDrawerRow] != fxOwnerSlide {
+		return false
+	}
+	ukey := underKey(s, d.r.dst.Rect)
+	return g.drawerCanvasGen == g.progGen && g.drawerCanvasSeq != 0 &&
+		d.dev.CanvasSeq() == g.drawerCanvasSeq && g.drawerCanvasUK == ukey &&
+		!now.Before(g.drawerCanvasAt) && now.Sub(g.drawerCanvasAt) < 5*time.Second &&
+		s.now.Truncate(time.Minute) == g.drawerCanvasMin
+}
+
+// tryGPUDrawerClose animates a 100 ms 60 fps slide-out of the cached drawer panel (t4/t5) back
+// off-screen right while smoothly un-dimming the preserved base page in canvas_tex.
+func (d *Display) tryGPUDrawerClose(s scene, now time.Time) (time.Duration, bool) {
+	if !d.canStartDrawerClose(s, now) {
+		return 0, false
+	}
+	g := &d.gpuUI
+	dc := &g.drawerClose
+	fullDur := float64(fxDrawerCloseMs) / 1000.0
+	elapsed := now.Sub(dc.start).Seconds()
+	if elapsed < 0 || elapsed >= fullDur-0.010 {
+		return 0, false
+	}
+	gen := d.gpuUI.ensureLayerRuntime(d.dev)
+	if gen == 0 || gen != g.progGen {
+		return 0, false
+	}
+
+	shiftX := float32(dc.fullDist)
+	panelQuads := [][12]float32{{
+		float32(dc.panelRect.Min.X) + shiftX, float32(dc.panelRect.Min.Y),
+		float32(dc.panelRect.Max.X) + shiftX, float32(dc.panelRect.Max.Y),
+		0, 0, float32(dc.panelRect.Dx()), float32(dc.panelRect.Dy()),
+		float32(fxQuadFlagSlide), 1, 0, 0,
+	}}
+	dl := &g.drawerList
+	rowQuads := dl.ring.tileQuads(dc.list, float64(dc.scroll), float64(dc.scroll), fxQuadFlagScroll|fxQuadFlagSlide)
+	for i := range rowQuads {
+		rowQuads[i][0] += shiftX
+		rowQuads[i][2] += shiftX
+	}
+	var sdfQuads [][12]float32
+	if dc.maxScroll > 0 && dc.thumbH > 0 {
+		sdfQuads = append(sdfQuads, sdfThumbItem(dc.thumbX0+shiftX, dc.thumbX1+shiftX, dc.thumbCol, fxSDFFlagSlide))
+	}
+
+	rem := fullDur - elapsed
+	_, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+		baseMode:     fxBaseModeCanvas,
+		dim0:         float32(1 - underDim),
+		dim1:         1,
+		dimDur:       float32(fullDur),
+		slideDistX:   -shiftX,
+		slideDur:     float32(fullDur),
+		slideElapsed: float32(elapsed),
+		list:         dc.list,
+		fromScroll:   float64(dc.scroll),
+		toScroll:     dc.scroll,
+		maxScroll:    dc.maxScroll,
+		fadePx:       dc.fadePx,
+		thumbH:       dc.thumbH,
+		thumbPadY:    float32(d.r.s(4)),
+		set0Prog:     fxProgQuadT4,
+		set0Reads:    1 << fxSlotDrawer,
+		set0TexW:     dc.panelRect.Dx(),
+		set0TexH:     dc.panelRect.Dy(),
+		set0Quads:    panelQuads,
+		set1Prog:     fxProgQuadT5,
+		set1Reads:    1 << fxSlotDrawerRow,
+		set1TexW:     dl.ring.texW,
+		set1TexH:     dl.ring.texH,
+		set1Quads:    rowQuads,
+		sdfQuads:     sdfQuads,
+		everyMs:      fxScrollStepMs,
+		untilMs:      uint32(rem*1000) + fxScrollSlackMs,
+		baseTop:      dc.top,
+		portalPill:   image.Rectangle{},
+		clearAlerts:  true,
+	})
+	if !ok {
+		return 0, false
+	}
+	next := time.Duration(rem*1000+16) * time.Millisecond
+	if d.dev.LiftBusy() {
+		next = min(next, fxLiftPace)
+	}
+	return next, true
+}
+
 func (d *Display) tryGPUSettingsScroll(s scene, now time.Time, gen uint64) (time.Duration, bool) {
 	r := d.r
 	r.useFont()
@@ -1614,11 +1609,6 @@ func (d *Display) tryGPUSettingsScroll(s scene, now time.Time, gen uint64) (time
 	}
 	card := r.nextCard(r.w, r.h)
 	list := image.Rect(card.Min.X, card.Min.Y+r.headerH(), card.Max.X, card.Max.Y-r.s(8))
-	if len(v.rows) > 0 {
-		if totalH := r.rowsHeight(card, v.rows); totalH > gpuMaxTexLimit(d.dev, fxScrollMaxStripH) {
-			return 0, false
-		}
-	}
 
 	sk := skin()
 	fk := r.faceKey()
@@ -1629,111 +1619,153 @@ func (d *Display) tryGPUSettingsScroll(s scene, now time.Time, gen uint64) (time
 		styleKey, sv.st.cat, v.title, v.blurb, v.actions, s.muted, s.linkDown, s.addonListening, s.unlitMute)
 	shellKey := baseKey{g: walnut, a: amber, t: cream, d: dim, rl: ember, w: r.w, h: r.h, font: fk, lang: screenLang(), skin: sk, pack: pack}
 
-	if d.gpuUI.chromeGen != gen || d.gpuUI.chromeKey != chromeKey || d.gpuUI.chromeImg == nil ||
-		d.gpuUI.texOwner[fxTexChrome] != fxOwnerScroll {
-		// Fast incremental category switch: when the Settings shell and target rail strip are
-		// already cached and t0 holds Settings chrome at the same size, update only the left rail
-		// and card header band and partial-upload (0..dirtyY1) instead of copying/uploading 4 MB.
+	if d.gpuUI.chromeGen != gen || d.gpuUI.chromeKey != chromeKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerScroll {
 		railStrip := r.railStrips[sv.st.cat]
 		canPartial := d.gpuUI.chromeGen == gen && d.gpuUI.chromeStyleKey == styleKey &&
-			d.gpuUI.chromeShellKey == shellKey && d.gpuUI.texOwner[fxTexChrome] == fxOwnerScroll &&
-			d.gpuUI.chromeImg != nil && d.gpuUI.chromeImg.Rect == r.dst.Rect &&
-			d.gpuUI.chromeTexW == r.dst.Rect.Dx() && d.gpuUI.chromeTexH == r.dst.Rect.Dy() &&
+			d.gpuUI.chromeShellKey == shellKey && d.gpuUI.texOwner[fxSlotPage] == fxOwnerScroll &&
+			d.gpuUI.chromeTexW == r.w && d.gpuUI.chromeTexH == r.h &&
 			r.shell != nil && r.shellKey == shellKey && r.railKey == shellKey && railStrip != nil
 
-		if d.gpuUI.chromeImg == nil || d.gpuUI.chromeImg.Rect != r.dst.Rect {
-			d.gpuUI.chromeImg = image.NewRGBA(r.dst.Rect)
-			canPartial = false
-		}
-		origDst := r.dst
-		origPress := r.press
-		r.dst = d.gpuUI.chromeImg
-		r.press.on = false
-		r.marked = false
-		r.pending = r.pending[:0]
+		var (
+			zones  []zone
+			portal image.Rectangle
+			ctop   int
+		)
+		paintChrome := func(dst *image.RGBA, partial bool) (int, int, bool) {
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press.on = false
+			r.marked = false
+			r.pending = r.pending[:0]
 
-		var dirtyY1 int
-		if canPartial {
-			hdrY1 := min(card.Min.Y+r.headerH()+r.s(4), r.h)
-			navBottom := min(r.navTop()+int(categories)*(r.navH()+r.navGap())+r.s(28), r.h)
-			dirtyY1 = max(hdrY1, navBottom)
-			railX1 := railStrip.Rect.Max.X
-			copyRectRows(d.gpuUI.chromeImg, railStrip, 0, railX1, 0, dirtyY1)
-			copyRectRows(d.gpuUI.chromeImg, r.shell, railX1, r.w, 0, hdrY1)
-			fc := r.faces()
-			room := card.Dx() - 2*r.rowIn()
-			r.text(fc.header, r.fit(fc.header, v.title, room), card.Min.X+r.rowIn(), card.Min.Y+r.grownForText(r.s(46)), cream)
-			r.text(fc.sub, r.fit(fc.sub, v.blurb, room), card.Min.X+r.rowIn(), card.Min.Y+r.grownForText(r.s(72)), dim)
-			r.rule(card.Min.X+r.s(22), card.Max.X-r.s(22), card.Min.Y+r.headerH()-r.s(2), 1)
-		} else {
-			r.settingsBase(sv.st.cat, v.title, v.blurb)
+			var dirtyY1 int
+			if partial {
+				hdrY1 := min(card.Min.Y+r.headerH()+r.s(4), r.h)
+				navBottom := min(r.navTop()+int(categories)*(r.navH()+r.navGap())+r.s(28), r.h)
+				dirtyY1 = max(hdrY1, navBottom)
+				railX1 := railStrip.Rect.Max.X
+				copyRectRows(dst, railStrip, 0, railX1, 0, dirtyY1)
+				copyRectRows(dst, r.shell, railX1, r.w, 0, dirtyY1)
+				fc := r.faces()
+				room := card.Dx() - 2*r.rowIn()
+				r.text(fc.header, r.fit(fc.header, v.title, room), card.Min.X+r.rowIn(), card.Min.Y+r.grownForText(r.s(46)), cream)
+				r.text(fc.sub, r.fit(fc.sub, v.blurb, room), card.Min.X+r.rowIn(), card.Min.Y+r.grownForText(r.s(72)), dim)
+				r.rule(card.Min.X+r.s(22), card.Max.X-r.s(22), card.Min.Y+r.headerH()-r.s(2), 1)
+			} else {
+				r.settingsBase(sv.st.cat, v.title, v.blurb)
+			}
+			for c := category(0); c < categories; c++ {
+				top := r.navTop() + int(c)*(r.navH()+r.navGap())
+				r.addZone(zone{r: image.Rect(0, top-r.navGap()/2, r.railW(), top+r.navH()+r.navGap()/2), kind: zoneCat, cat: c})
+			}
+			r.addZone(zone{r: image.Rect(0, r.h-r.s(74), r.railW(), r.h), kind: zoneDone})
+			x := card.Max.X - r.s(26)
+			for _, a := range v.actions {
+				left := r.pillButton(x, card.Min.Y+r.headerH()/2-r.s(2), a.label, a.style)
+				r.addZone(zone{r: image.Rect(left-r.s(4), card.Min.Y+r.s(8), x+r.s(4), card.Min.Y+r.headerH()-r.s(8)), kind: zoneAction, id: a.id})
+				x = left - r.s(12)
+			}
+			r.setPortalPill(image.Rectangle{})
+			r.header(s)
+			portal = r.portalPillAt()
+			zones = append(zones[:0], r.pending...)
+			if partial {
+				ctop = max(d.gpuUI.chromeTop, brightestRGBARows(dst, 0, dirtyY1))
+			} else {
+				ctop = brightestRGBAFast(dst)
+			}
+			r.dst = origDst
+			r.press = origPress
+			if partial {
+				return 0, dirtyY1, true
+			}
+			return 0, 0, true
 		}
-		for c := category(0); c < categories; c++ {
-			top := r.navTop() + int(c)*(r.navH()+r.navGap())
-			r.addZone(zone{r: image.Rect(0, top-r.navGap()/2, r.railW(), top+r.navH()+r.navGap()/2), kind: zoneCat, cat: c})
-		}
-		r.addZone(zone{r: image.Rect(0, r.h-r.s(74), r.railW(), r.h), kind: zoneDone})
-		x := card.Max.X - r.s(26)
-		for _, a := range v.actions {
-			left := r.pillButton(x, card.Min.Y+r.headerH()/2-r.s(2), a.label, a.style)
-			r.addZone(zone{r: image.Rect(left-r.s(4), card.Min.Y+r.s(8), x+r.s(4), card.Min.Y+r.headerH()-r.s(8)), kind: zoneAction, id: a.id})
-			x = left - r.s(12)
-		}
-		r.setPortalPill(image.Rectangle{})
-		r.header(s)
-		d.gpuUI.chromePortal = r.portalPillAt()
-		d.gpuUI.chromeZones = append(d.gpuUI.chromeZones[:0], r.pending...)
-		if canPartial {
-			d.gpuUI.chromeTop = max(d.gpuUI.chromeTop, brightestRGBARows(d.gpuUI.chromeImg, 0, dirtyY1))
-		} else {
-			d.gpuUI.chromeTop = brightestRGBAFast(d.gpuUI.chromeImg)
-		}
-		r.dst = origDst
-		r.press = origPress
 
-		var upY1 int
+		var err error
 		if canPartial {
-			upY1 = dirtyY1
+			_, err = d.dev.PaintFXSurfaceRows(fxSlotPage, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+				return paintChrome(dst, true)
+			})
+			if errors.Is(err, gpu.ErrSurfaceLost) {
+				canPartial = false
+			} else if err != nil {
+				if d.gpuUI.texOwner[fxSlotPage] == fxOwnerScroll {
+					d.gpuUI.texOwner[fxSlotPage] = fxOwnerNone
+				}
+				d.gpuUI.chromeGen = 0
+			}
 		}
-		if err := d.dev.SetFXTexture(fxTexChrome, d.gpuUI.chromeImg, false, 0, upY1); err != nil {
-			slog.Warn("gpu ui: settings chrome upload failed", "err", err)
+		if !canPartial {
+			err = d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerScroll, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+				return paintChrome(dst, false)
+			})
+		}
+		if err != nil {
+			slog.Warn("gpu ui: settings chrome surface paint failed", "err", err)
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexChrome, fxOwnerScroll)
+		d.gpuUI.chromePortal = portal
+		d.gpuUI.chromeZones = append(d.gpuUI.chromeZones[:0], zones...)
+		d.gpuUI.chromeTop = ctop
 		d.gpuUI.chromeGen = gen
 		d.gpuUI.chromeKey = chromeKey
 		d.gpuUI.chromeStyleKey = styleKey
 		d.gpuUI.chromeShellKey = shellKey
-		d.gpuUI.chromeTexW, d.gpuUI.chromeTexH = d.gpuUI.chromeImg.Rect.Dx(), d.gpuUI.chromeImg.Rect.Dy()
+		d.gpuUI.chromeTexW, d.gpuUI.chromeTexH = r.w, r.h
 	}
 
-	skey, scroll, ok := d.prepareLazyStrip(gen, styleKey, card, list, v.rows, v.note, v.scroll, surface(1))
+	// Settings scrolls by SwipeUp/Down notches while the finger is down; ease every notch over 140 ms.
+	scroll, fromScroll, scrollDur, everyMs, untilMs, ok := d.syncRowListRing(
+		&d.gpuUI.sheetList, gen, fxSlotStrip, fxOwnerScroll,
+		styleKey, card, list, v.rows, v.note, v.scroll, surface(1), false, now,
+	)
 	if !ok {
 		return 0, false
 	}
-	maxScroll := d.gpuUI.stripMax
-	pressRect, pressAlpha, pressWake := d.publishScrollZones(d.gpuUI.chromeZones, list, scroll, maxScroll, s.press, now, true)
-	fromScroll, scrollDur, everyMs, untilMs := d.stepScrollEase(skey, scroll, now)
+	sl := &d.gpuUI.sheetList
+	pressRect, pressAlpha, pressWake := d.publishRowListZones(sl, d.gpuUI.chromeZones, list, scroll, s.press, now, true)
 
-	contentH := float32(max(d.gpuUI.stripTotalH, 1))
-	thumbH := max(float32(list.Dy())*float32(list.Dy())/contentH, float32(r.sf(30)))
-	thumbCol := lerp(dim, cream, 0.2)
-	params := [][4]float32{
-		{float32(list.Min.X), float32(list.Min.Y), float32(list.Max.X), float32(list.Max.Y)},
-		{float32(d.gpuUI.stripImg.Rect.Dx()), float32(d.gpuUI.stripImg.Rect.Dy()), float32(maxScroll), float32(r.s(26))},
-		{float32(fromScroll), float32(scroll), scrollDur, contentH},
-		{0, 0, 0, float32(list.Max.X - r.s(10))},
-		{float32(r.sk() * 4), thumbH, float32(r.s(4)), float32(r.sf(10))},
-		{float32(thumbCol.R) / 255, float32(thumbCol.G) / 255, float32(thumbCol.B) / 255, 1},
-		{float32(pressRect.Min.X), float32(pressRect.Min.Y), float32(pressRect.Max.X), float32(pressRect.Max.Y)},
-		{float32(cream.R) / 255, float32(cream.G) / 255, float32(cream.B) / 255, pressAlpha},
+	rowQuads := sl.ring.tileQuads(list, fromScroll, float64(scroll), fxQuadFlagScroll)
+	var sdfQuads [][12]float32
+	var thumbH float32
+	if sl.maxScroll > 0 {
+		contentH := float32(max(sl.totalH, 1))
+		thumbH = max(float32(list.Dy())*float32(list.Dy())/contentH, float32(r.sf(30)))
+		thumbCol := lerp(dim, cream, 0.2)
+		tx0 := float32(list.Max.X - r.s(10))
+		sdfQuads = append(sdfQuads, sdfThumbItem(tx0, tx0+float32(r.sk()*4), thumbCol, 0))
 	}
-	reads := uint32((1 << fxTexChrome) | (1 << fxTexList))
-	top := max(d.gpuUI.chromeTop, d.gpuUI.stripTop)
-	if d.dev.LiftBusy() {
-		everyMs, untilMs = 0, 0
+	if pressAlpha > 0.001 && !pressRect.Empty() {
+		sdfQuads = append(sdfQuads, sdfRectItem(pressRect, cream, pressAlpha, float32(r.sf(10)), 0))
 	}
-	nextCap, ok := d.presentFXModeB(s, gen, fxProgScroll, params, reads, everyMs, untilMs, top, d.gpuUI.chromePortal, true, false, false)
+
+	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+		baseMode:    fxBaseModeT0,
+		baseReads:   1 << fxSlotPage,
+		dim0:        1,
+		dim1:        1,
+		list:        list,
+		fromScroll:  fromScroll,
+		toScroll:    scroll,
+		scrollDur:   scrollDur,
+		maxScroll:   sl.maxScroll,
+		fadePx:      float32(r.s(26)),
+		thumbH:      thumbH,
+		thumbPadY:   float32(r.s(4)),
+		set0Prog:    fxProgQuadT1,
+		set0Reads:   1 << fxSlotStrip,
+		set0TexW:    sl.ring.texW,
+		set0TexH:    sl.ring.texH,
+		set0Quads:   rowQuads,
+		sdfQuads:    sdfQuads,
+		everyMs:     everyMs,
+		untilMs:     untilMs,
+		baseTop:     max(d.gpuUI.chromeTop, sl.ring.top),
+		portalPill:  d.gpuUI.chromePortal,
+		clearAlerts: true,
+	})
 	if !ok {
 		return 0, false
 	}
@@ -1806,209 +1838,112 @@ func hashRows(styleKey string, card, list image.Rectangle, bg color.RGBA, rows [
 	return out
 }
 
-// prepareLazyStrip keeps t1 at a stable bucketed height so switching tabs/sections avoids Panfrost
-// glTexImage2D reallocations, renders ONLY the rows intersecting the visible viewport (+ lookahead),
-// and uploads only the newly rendered y0..y1 slice via glTexSubImage2D.
-func (d *Display) prepareLazyStrip(gen uint64, styleKey string, card, list image.Rectangle, rows []settingRow, note string, rawScroll int, bg color.RGBA) ([32]byte, int, bool) {
+// syncRowListRing manages a 2x-viewport tiled scroll ring for Settings (t1) or Drawer (t5) rows
+// (or empty-tab note) with zero Go heap strip allocation, zero resident memfd after punch-hole,
+// unlimited list height, and per-row cached content-space hit zones.
+func (d *Display) syncRowListRing(
+	st *gpuRowListState,
+	gen uint64,
+	slot uint32,
+	owner fxTexOwner,
+	styleKey string,
+	card, list image.Rectangle,
+	rows []settingRow,
+	note string,
+	rawScroll int,
+	bg color.RGBA,
+	fingerDown bool,
+	now time.Time,
+) (scroll int, fromScroll float64, scrollDur float32, everyMs, untilMs uint32, ok bool) {
 	r := d.r
 	skey := hashRows(styleKey, card, list, bg, rows, note)
-
-	canSub := d.gpuUI.stripGen == gen && d.gpuUI.texOwner[fxTexList] == fxOwnerScroll &&
-		d.gpuUI.stripImg != nil && d.gpuUI.stripTexW == card.Dx() && d.gpuUI.stripTexH > 0
-	newKey := !canSub || d.gpuUI.stripKey != skey
-
-	var needFullUpload bool
-	if newKey {
+	if st.key != skey {
+		st.key = skey
+		st.rowTops = st.rowTops[:0]
+		st.rowH = st.rowH[:0]
 		var totalH int
 		if len(rows) > 0 {
-			d.gpuUI.stripRowTops = d.gpuUI.stripRowTops[:0]
-			d.gpuUI.stripRowH = d.gpuUI.stripRowH[:0]
 			for _, row := range rows {
 				rh := r.rowHeight(card, row)
-				d.gpuUI.stripRowTops = append(d.gpuUI.stripRowTops, totalH)
-				d.gpuUI.stripRowH = append(d.gpuUI.stripRowH, rh)
+				st.rowTops = append(st.rowTops, totalH)
+				st.rowH = append(st.rowH, rh)
 				totalH += rh
 			}
-			if totalH > gpuMaxTexLimit(d.dev, fxScrollMaxStripH) {
-				return [32]byte{}, 0, false
-			}
+			st.rowZones = make([][]zone, len(rows))
 		} else {
-			d.gpuUI.stripRowTops = d.gpuUI.stripRowTops[:0]
-			d.gpuUI.stripRowH = d.gpuUI.stripRowH[:0]
+			st.rowZones = nil
 			fc := r.faces()
 			lines := r.wrapLines(fc.value, note, card.Dx()-2*r.rowIn())
 			totalH = min(list.Dy(), max(r.s(50)+len(lines)*r.s(36)+r.s(20), r.s(120)))
 		}
-
-		prevTexH := 0
-		if canSub {
-			prevTexH = d.gpuUI.stripTexH
-		}
-		texH := stripBucketHLimit(totalH, prevTexH, gpuMaxTexLimit(d.dev, fxScrollMaxStripH))
-		stripRect := image.Rect(card.Min.X, 0, card.Max.X, texH)
-		if d.gpuUI.stripImg == nil || d.gpuUI.stripImg.Rect != stripRect {
-			d.gpuUI.stripImg = image.NewRGBA(stripRect)
-			needFullUpload = true
-		} else if !canSub || d.gpuUI.stripTexH != texH {
-			needFullUpload = true
-		}
-		if needFullUpload {
-			clear(d.gpuUI.stripImg.Pix)
-		}
-		d.gpuUI.stripKey = skey
-		d.gpuUI.stripTotalH = totalH
-		d.gpuUI.stripMax = max(totalH-list.Dy(), 0)
-		d.gpuUI.stripPaintedLo = 0
-		d.gpuUI.stripPaintedHi = 0
-		d.gpuUI.stripZones = d.gpuUI.stripZones[:0]
-		d.gpuUI.stripTop = 0
+		st.totalH = totalH
+		st.maxScroll = max(totalH-list.Dy(), 0)
 	}
 
-	scroll := min(max(rawScroll, 0), d.gpuUI.stripMax)
-	texH := d.gpuUI.stripImg.Rect.Dy()
+	scroll = min(max(rawScroll, 0), st.maxScroll)
+	fromScroll, scrollDur, everyMs, untilMs = st.anim.step(skey, scroll, fingerDown, now, fxScrollAnimMs)
 
-	// Empty-tab note path (len(rows) == 0).
-	if len(rows) == 0 {
-		if newKey {
-			y1 := min(d.gpuUI.stripTotalH+2, texH)
-			clearStripRows(d.gpuUI.stripImg, 0, y1)
-			origDst := r.dst
-			origPress := r.press
-			r.dst = d.gpuUI.stripImg
-			r.press.on = false
+	tileHash := func(tileK int) uint64 { return uint64(tileK) + 1 }
+	paintTile := func(tileDst *image.RGBA, tileK, cY0, cY1 int) {
+		origDst := r.dst
+		origPress := r.press
+		r.dst = tileDst
+		r.press.on = false
+		defer func() {
+			r.dst = origDst
+			r.press = origPress
+		}()
+		if len(rows) == 0 {
 			fc := r.faces()
 			y := r.s(50)
 			for _, line := range r.wrapLines(fc.value, note, card.Dx()-2*r.rowIn()) {
 				r.text(fc.value, line, card.Min.X+r.rowIn(), y, dim)
 				y += r.s(36)
 			}
-			d.gpuUI.stripTop = brightestRGBARows(d.gpuUI.stripImg, 0, y1)
-			r.dst = origDst
-			r.press = origPress
-
-			upY0, upY1 := 0, y1
-			if needFullUpload {
-				upY0, upY1 = 0, 0
+			return
+		}
+		n := len(rows)
+		for i := 0; i < n; i++ {
+			top, rh := st.rowTops[i], st.rowH[i]
+			if top+rh <= cY0 || top >= cY1 {
+				continue
 			}
-			if err := d.dev.SetFXTexture(fxTexList, d.gpuUI.stripImg, true, upY0, upY1); err != nil {
-				slog.Warn("gpu ui: note strip upload failed", "err", err)
-				d.gpuUI.stripKey = [32]byte{}
-				d.gpuUI.stripZones = d.gpuUI.stripZones[:0]
-				return [32]byte{}, 0, false
-			}
-			d.gpuUI.claimSlot(fxTexList, fxOwnerScroll)
-			d.gpuUI.stripGen = gen
-			d.gpuUI.stripTexW, d.gpuUI.stripTexH = d.gpuUI.stripImg.Rect.Dx(), texH
-		}
-		return skey, 0, true
-	}
-
-	// Determine the row range intersecting the visible viewport plus lookahead buffer.
-	wantY0 := max(scroll-r.s(100), 0)
-	wantY1 := min(scroll+list.Dy()+r.s(180), d.gpuUI.stripTotalH)
-	tops, heights := d.gpuUI.stripRowTops, d.gpuUI.stripRowH
-	n := len(rows)
-	wantLo := 0
-	for wantLo < n && tops[wantLo]+heights[wantLo] <= wantY0 {
-		wantLo++
-	}
-	wantHi := wantLo
-	for wantHi < n && tops[wantHi] < wantY1 {
-		wantHi++
-	}
-	if wantHi <= wantLo {
-		wantHi = min(wantLo+1, n)
-	}
-
-	paintRange := func(r0, r1 int, full bool) bool {
-		y0 := tops[r0]
-		y1 := tops[r1-1] + heights[r1-1]
-		if r1 == n {
-			y1 = min(y1+2, texH) // transparent guard rows for linear filtering at list end
-		}
-		if !full {
-			clearStripRows(d.gpuUI.stripImg, y0, y1)
-		}
-		origDst := r.dst
-		origPress := r.press
-		r.dst = d.gpuUI.stripImg
-		r.press.on = false
-		r.pending = r.pending[:0]
-		for i := r0; i < r1; i++ {
-			row := rows[i]
-			top := tops[i]
-			// Draw top divider inside row i's own [top, top+rh) band so adjacent lazy chunks never
-			// overwrite each other's divider rule.
-			if i > 0 && rows[i-1].kind != ctlHeading && row.kind != ctlHeading {
+			r.pending = r.pending[:0]
+			if i > 0 && rows[i-1].kind != ctlHeading && rows[i].kind != ctlHeading {
 				r.rule(card.Min.X+r.rowIn(), card.Max.X-r.rowIn(), top, 0.6)
 			}
-			r.settingRow(card, top, row)
+			r.settingRow(card, top, rows[i])
+			if i < len(st.rowZones) && st.rowZones[i] == nil && len(r.pending) > 0 {
+				st.rowZones[i] = append([]zone(nil), r.pending...)
+			}
 		}
-		d.gpuUI.stripZones = append(d.gpuUI.stripZones, r.pending...)
-		d.gpuUI.stripTop = max(d.gpuUI.stripTop, brightestRGBARows(d.gpuUI.stripImg, y0, y1))
-		r.dst = origDst
-		r.press = origPress
-
-		upY0, upY1 := y0, y1
-		if full {
-			upY0, upY1 = 0, 0
-		}
-		if err := d.dev.SetFXTexture(fxTexList, d.gpuUI.stripImg, true, upY0, upY1); err != nil {
-			slog.Warn("gpu ui: list strip upload failed", "err", err)
-			d.gpuUI.stripKey = [32]byte{}
-			d.gpuUI.stripPaintedLo, d.gpuUI.stripPaintedHi = 0, 0
-			d.gpuUI.stripZones = d.gpuUI.stripZones[:0]
-			return false
-		}
-		d.gpuUI.claimSlot(fxTexList, fxOwnerScroll)
-		d.gpuUI.stripGen = gen
-		d.gpuUI.stripTexW, d.gpuUI.stripTexH = d.gpuUI.stripImg.Rect.Dx(), texH
-		return true
 	}
 
-	if d.gpuUI.stripPaintedLo == d.gpuUI.stripPaintedHi {
-		if !paintRange(wantLo, wantHi, needFullUpload) {
-			return [32]byte{}, 0, false
-		}
-		d.gpuUI.stripPaintedLo = wantLo
-		d.gpuUI.stripPaintedHi = wantHi
-		return skey, scroll, true
+	snapped, synced := st.ring.sync(d, gen, slot, owner, skey, card.Min.X, card.Dx(), list.Dy(), st.totalH, int(fromScroll), scroll, tileHash, paintTile)
+	if !synced {
+		return 0, 0, 0, 0, 0, false
 	}
-	if wantHi > d.gpuUI.stripPaintedHi {
-		// Extend downward by at least half a viewport so flicks amortize uploads cleanly.
-		extY := min(wantY1+list.Dy()/2, d.gpuUI.stripTotalH)
-		newHi := wantHi
-		for newHi < n && tops[newHi] < extY {
-			newHi++
-		}
-		if !paintRange(d.gpuUI.stripPaintedHi, newHi, false) {
-			return [32]byte{}, 0, false
-		}
-		d.gpuUI.stripPaintedHi = newHi
+	if snapped {
+		st.anim.snap(scroll)
+		fromScroll, scrollDur, everyMs, untilMs = float64(scroll), 0, 0, 0
 	}
-	if wantLo < d.gpuUI.stripPaintedLo {
-		extY := max(wantY0-list.Dy()/2, 0)
-		newLo := wantLo
-		for newLo > 0 && tops[newLo-1]+heights[newLo-1] > extY {
-			newLo--
-		}
-		if !paintRange(newLo, d.gpuUI.stripPaintedLo, false) {
-			return [32]byte{}, 0, false
-		}
-		d.gpuUI.stripPaintedLo = newLo
-	}
-	return skey, scroll, true
+	return scroll, fromScroll, scrollDur, everyMs, untilMs, true
 }
 
-func (d *Display) publishScrollZones(chromeZones []zone, list image.Rectangle, scroll, maxScroll int, press pressView, now time.Time, isSheet bool) (image.Rectangle, float32, time.Duration) {
+func (d *Display) publishRowListZones(st *gpuRowListState, chromeZones []zone, list image.Rectangle, scroll int, press pressView, now time.Time, isSheet bool) (image.Rectangle, float32, time.Duration) {
 	r := d.r
 	r.pending = r.pending[:0]
 	r.pending = append(r.pending, chromeZones...)
 	dy := list.Min.Y - scroll
-	for _, z := range d.gpuUI.stripZones {
-		z.r = z.r.Add(image.Pt(0, dy)).Intersect(list)
-		if !z.r.Empty() {
-			r.pending = append(r.pending, z)
+	for i := range st.rowZones {
+		if i < len(st.rowTops) && (st.rowTops[i]+st.rowH[i] <= scroll || st.rowTops[i] >= scroll+list.Dy()) {
+			continue
+		}
+		for _, z := range st.rowZones[i] {
+			z.r = z.r.Add(image.Pt(0, dy)).Intersect(list)
+			if !z.r.Empty() {
+				r.pending = append(r.pending, z)
+			}
 		}
 	}
 	var pressRect image.Rectangle
@@ -2025,58 +1960,14 @@ func (d *Display) publishScrollZones(chromeZones []zone, list image.Rectangle, s
 			}
 		}
 	}
-
 	r.zmu.Lock()
 	r.zones, r.pending = r.pending, r.zones
 	if isSheet {
 		r.sheetFrames++
 	}
-	r.cardMax, r.pickMax = maxScroll, 0
+	r.cardMax, r.pickMax = st.maxScroll, 0
 	r.zmu.Unlock()
 	return pressRect, pressAlpha, pressWake
-}
-
-func (d *Display) stepScrollEase(skey [32]byte, scroll int, now time.Time) (fromScroll float64, animDur float32, everyMs, untilMs uint32) {
-	fromScroll = float64(scroll)
-	baseDur := float64(fxScrollAnimMs) / 1000.0
-	if d.gpuUI.lastScrollKey == skey {
-		cur := float64(d.gpuUI.lastScrollTo)
-		prevDur := d.gpuUI.lastScrollDur
-		if prevDur <= 0 {
-			prevDur = baseDur
-		}
-		var dt float64
-		inFlight := false
-		if !d.gpuUI.lastScrollAt.IsZero() {
-			dt = now.Sub(d.gpuUI.lastScrollAt).Seconds()
-			if dt >= 0 && dt < prevDur {
-				u := 1 - dt/prevDur
-				ease := 1 - u*u*u
-				cur = d.gpuUI.lastScrollFrom + (float64(d.gpuUI.lastScrollTo)-d.gpuUI.lastScrollFrom)*ease
-				inFlight = true
-			}
-		}
-		if d.gpuUI.lastScrollTo != scroll {
-			fromScroll = cur
-			everyMs = fxScrollStepMs
-			untilMs = fxScrollAnimMs + fxScrollSlackMs
-			animDur = float32(baseDur)
-			d.gpuUI.lastScrollDur = baseDur
-			d.gpuUI.lastScrollAt = now
-		} else if inFlight && math.Abs(cur-float64(scroll)) > 0.5 {
-			rem := prevDur - dt
-			fromScroll = cur
-			everyMs = fxScrollStepMs
-			untilMs = uint32(rem*1000) + fxScrollSlackMs
-			animDur = float32(rem)
-			d.gpuUI.lastScrollDur = rem
-			d.gpuUI.lastScrollAt = now
-		}
-	}
-	d.gpuUI.lastScrollKey = skey
-	d.gpuUI.lastScrollFrom = fromScroll
-	d.gpuUI.lastScrollTo = scroll
-	return fromScroll, animDur, everyMs, untilMs
 }
 
 func weatherParticleTop(fx skyFx) int {
@@ -2112,7 +2003,7 @@ func gpuWeatherFXBlocked(s scene) bool {
 		s.streaming || s.listening || s.updateActive
 }
 
-// tryGPUWeatherFX runs smooth 30 fps Mali-T720 weather particles (rain, pouring, snow, sleet, hail
+// tryGPUWeatherFX runs smooth 30 fps GPU weather particles (rain, pouring, snow, sleet, hail
 // + refracting glass drops) over the kept clock backdrop (r.skyUnder) using OP_FX_ITEMS + self-timed
 // OP_FX_PRESENT. Returns (nextWait, true) when handled.
 func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (time.Duration, bool) {
@@ -2171,7 +2062,7 @@ func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (tim
 		everyMs, untilMs = 0, 0
 		nextWait = min(nextWait, fxLiftPace)
 	}
-	if !d.dev.PresentFX(skipCanvas, fxProgPassthrough, nil, 0, everyMs, untilMs, d.gpuUI.weatherTop) {
+	if !d.dev.PresentFX(skipCanvas, fxProgLayerBase, [][4]float32{{fxBaseModeCanvas, 1, 1, 0}}, 0, everyMs, untilMs, d.gpuUI.weatherTop) {
 		d.gpuUI.weatherBaseOK = false
 		return 0, false
 	}
@@ -2255,7 +2146,7 @@ func (d *Display) tryGPUWeatherForecast(s scene, now time.Time) (time.Duration, 
 		everyMs, untilMs = 0, 0
 		nextWait = min(nextWait, fxLiftPace)
 	}
-	if !d.dev.PresentFX(skipCanvas, fxProgPassthrough, nil, 0, everyMs, untilMs, d.gpuUI.weatherTop) {
+	if !d.dev.PresentFX(skipCanvas, fxProgLayerBase, [][4]float32{{fxBaseModeCanvas, 1, 1, 0}}, 0, everyMs, untilMs, d.gpuUI.weatherTop) {
 		d.gpuUI.forecastBaseOK = false
 		return 0, false
 	}

@@ -159,42 +159,39 @@ func (d *Display) tryGPUFaceTurn(s scene, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 
-	bgKey := fmt.Sprintf("face|%s|%s|%v|%s|%s|%s|%.3f|%v|%v|%v|%v|%s|%v|%v|%s|%dx%d|%v|%s|%d",
+	bgKey := fmt.Sprintf("face|%s|%s|%v|%s|%s|%s|%.3f|%v|%v|%v|%v|%v|%s|%v|%v|%s|%dx%d|%v|%s|%d",
 		s.phase, s.eq.phase, s.eq.night, s.heard, s.reply, s.failed, s.said,
-		ground, cream, dim, s.muted, s.linkDown, s.addonListening, s.unlitMute,
+		ground, cream, dim, s.muted, s.micOffSaid(), s.linkDown, s.addonListening, s.unlitMute,
 		skin(), r.w, r.h, r.faceKey(), screenLang(), r.textSize)
 
 	ts := &d.gpuUI.turn
-	if ts.visGen != gen || ts.visKey != bgKey || ts.visBGImg == nil || ts.visBGImg.Rect != r.dst.Rect ||
-		d.gpuUI.texOwner[fxTexChrome] != fxOwnerTurnVis {
-		if ts.visBGImg == nil || ts.visBGImg.Rect != r.dst.Rect {
-			ts.visBGImg = image.NewRGBA(r.dst.Rect)
-		}
-		origDst := r.dst
-		origPress := r.press
-		r.dst = ts.visBGImg
-		r.press.on = false
-		fillCanvas(r.dst, ground)
-		left := split + r.s(24)
-		lines := r.eqWords(s, bottom-top, r.w-r.margin-left)
-		words := 0
-		for _, l := range lines {
-			words += l.lineH
-		}
-		y := top + max(0, (bottom-top-words)/2)
-		r.eqTextAt(lines, y, bottom, left)
-		r.setPortalPill(image.Rectangle{})
-		r.header(s)
-		ts.visPortal = r.portalPillAt()
-		ts.visTop = max(brightestRGBAFast(ts.visBGImg), 240)
-		r.dst = origDst
-		r.press = origPress
-
-		if err := d.dev.SetFXTexture(fxTexChrome, ts.visBGImg, false, 0, 0); err != nil {
+	if ts.visGen != gen || ts.visKey != bgKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerTurnVis {
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerTurnVis, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press.on = false
+			fillCanvas(r.dst, ground)
+			left := split + r.s(24)
+			lines := r.eqWords(s, bottom-top, r.w-r.margin-left)
+			words := 0
+			for _, l := range lines {
+				words += l.lineH
+			}
+			y := top + max(0, (bottom-top-words)/2)
+			r.eqTextAt(lines, y, bottom, left)
+			r.setPortalPill(image.Rectangle{})
+			r.header(s)
+			ts.visPortal = r.portalPillAt()
+			ts.visTop = max(brightestRGBAFast(dst), 240)
+			r.dst = origDst
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
 			slog.Warn("gpu ui: face bg upload failed", "err", err)
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexChrome, fxOwnerTurnVis)
 		ts.visGen = gen
 		ts.visKey = bgKey
 	}
@@ -255,7 +252,7 @@ func (d *Display) tryGPUFaceTurn(s scene, now time.Time) (time.Duration, bool) {
 		{float32(ground.R) / 255, float32(ground.G) / 255, float32(ground.B) / 255, 0},
 	}
 
-	if !d.dev.PresentFX(true, fxProgFace, params, 1<<fxTexChrome, 0, 0, ts.visTop) {
+	if !d.dev.PresentFX(true, fxProgFace, params, 1<<fxSlotPage, 0, 0, ts.visTop) {
 		return 0, false
 	}
 	r.clearGPUOverlays(ts.visPortal, true)
@@ -267,5 +264,5 @@ func (d *Display) tryGPUFaceTurn(s scene, now time.Time) (time.Duration, bool) {
 	if s.eq.phase == "lingering" && s.eq.quiet && faceSettled(s.eq) {
 		return time.Second, true
 	}
-	return eqFrame, true
+	return 33 * time.Millisecond, true
 }
