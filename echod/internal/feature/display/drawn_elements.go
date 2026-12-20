@@ -130,6 +130,21 @@ func (r *paint) wholePicture(frame image.Rectangle, p dashboard.Picture, pal das
 	r.zone(tiles, pic, dashboard.Tile{Tap: p.Tap})
 }
 
+// wholePictureZones records wholePicture's tap zones during dashVisMode=1 measurement without
+// drawing pixels.
+func (r *paint) wholePictureZones(frame image.Rectangle, p dashboard.Picture, tiles *[]dashTile) {
+	pic := fit(shapeOf(p), frame)
+	if _, ok := pictureNote(p); ok && !p.TooLarge && !p.Failed {
+		return
+	}
+	for i := len(p.Elements) - 1; i >= 0; i-- {
+		if box := elementBox(p.Elements[i], pic, r.s(elementSide)).Intersect(pic); !box.Empty() {
+			r.zone(tiles, box, dashboard.Tile{Tap: p.Elements[i].Tap, Entity: p.Elements[i].Entity})
+		}
+	}
+	r.zone(tiles, pic, dashboard.Tile{Tap: p.Tap})
+}
+
 // element draws what an element shows, centered in its box: an icon, a state icon's lit when its
 // entity is on, or a state label's or a service button's words, in the style's color when it gives
 // one. The words are on a see-through pill of the page's color, so that they stay readable on any

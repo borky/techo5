@@ -809,13 +809,13 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	if st.media.slideGen != 0 || st.media.radarGen != 0 {
 		t.Fatalf("media gens survived Picker claiming t1: slide=%d radar=%d, want 0 0", st.media.slideGen, st.media.radarGen)
 	}
-	st.media.slideFGImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	st.media.slideFGKey = "slfg-k"
 	released = len(dev.released)
 	st.resetMedia(dev)
 	if len(dev.released) != released {
 		t.Fatalf("resetMedia released %v, want nothing (Picker owns t1)", dev.released[released:])
 	}
-	if st.media.slideFGImg != nil {
+	if st.media.slideFGKey != "" {
 		t.Fatal("resetMedia left its own state behind")
 	}
 	if st.texOwner[fxTexList] != fxOwnerPicker {

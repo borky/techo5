@@ -105,6 +105,7 @@ type scene struct {
 	dash        dashboard.View
 	dashKbd     dashKeyboard // the keyboard over the streamed page, while a field on it has focus
 	drawn       dashboard.Drawn
+	dashPath    string
 	dashScroll  int
 	dashAdjust  dashAdjusting         // a level a finger is sliding
 	dashTiles   string                // the Dashboard tiles setting: "", "large" or "fill"

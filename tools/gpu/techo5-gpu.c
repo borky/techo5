@@ -563,7 +563,7 @@ static struct {
 	uint32_t mm_bw, mm_bh, mm_k, mm_th;
 	// linear NV12 frames: the planes' textures, their size and filter, the programs by variant
 	GLuint nv_ytex, nv_uvtex, p_nv12[16];
-	uint32_t nv_w, nv_h;
+	uint32_t nv_w, nv_h, nv_tex_w;
 	int nv_nearest;
 	// the CRTC's color properties (0 when it has none), and whether either was ever set
 	uint32_t ctm_prop, lut_prop, lut_size;
@@ -1539,11 +1539,25 @@ static const char *fs_nv12 =
 	"  gl_FragColor = vec4(v, 1.0);\n"
 	"}\n";
 
-// The clamp to the crop is needed only when the crop is less than the whole texture: a frame de-tiled to its crop
-// (what echod sends) needs none, and the clamp costs ~1.3 ms a draw on the T720.
+// Align linear NV12 GL texture width up to 64 bytes on tiled GPUs with partial_upload_pct < 100
+// (e.g. Mali-T720 Panfrost): Panfrost switches streaming GL_LUMINANCE/GL_LUMINANCE_ALPHA textures
+// from 16x16 u-interleaved to 64-byte-stride linear after a few frames and under-allocates the BO
+// when align64(w) > align16(w) (e.g. 854x480 -> stride 896 > 864), causing GPU TRANSLATION_FAULTs.
+static uint32_t nv12_tex_width(uint32_t bw)
+{
+	if (g.caps.partial_upload_pct && g.caps.partial_upload_pct < 100) {
+		uint32_t tw = (bw + 63u) & ~63u;
+		if (!g.caps.max_tex_size || tw <= g.caps.max_tex_size)
+			return tw;
+	}
+	return bw;
+}
+
+// The clamp to the crop is needed only when the crop is less than the allocated texture: a frame
+// de-tiled to a 64-byte-aligned crop needs none, saving ~1.3 ms a draw on the T720.
 static int nv12_clamp_needed(const struct mm21 *m)
 {
-	return m->cx || m->cy || m->cw != m->bw || m->ch != m->bh;
+	return m->cx || m->cy || m->cw != nv12_tex_width(m->bw) || m->ch != m->bh;
 }
 
 static GLuint nv12_program(int v)
@@ -1563,27 +1577,28 @@ static GLuint nv12_program(int v)
 static int nv12_load(const struct mm21 *m)
 {
 	int nearest = m->flags & MM_NEAREST;
-	if (m->bw != g.nv_w || m->bh != g.nv_h || !g.nv_ytex) {
+	uint32_t tw = nv12_tex_width(m->bw);
+	if (m->bw != g.nv_w || m->bh != g.nv_h || tw != g.nv_tex_w || !g.nv_ytex) {
 		GLint max = 0;
 		glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max);
-		if (m->bw > (uint32_t)max || m->bh > (uint32_t)max)
+		if (tw > (uint32_t)max || m->bh > (uint32_t)max)
 			return -EINVAL;
 		if (!g.nv_ytex) {
 			g.nv_ytex = texture();
 			g.nv_uvtex = texture();
 		}
-		g.nv_w = g.nv_h = 0; // not valid until both textures are made
+		g.nv_w = g.nv_h = g.nv_tex_w = 0; // not valid until both textures are made
 		g.nv_nearest = -1;
 		glGetError(); // anything left from before is not this frame's
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, g.nv_ytex);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, m->bw, m->bh, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, NULL);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, tw, m->bh, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, NULL);
 		glBindTexture(GL_TEXTURE_2D, g.nv_uvtex);
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, m->bw / 2, m->bh / 2, 0, GL_LUMINANCE_ALPHA,
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, tw / 2, m->bh / 2, 0, GL_LUMINANCE_ALPHA,
 			     GL_UNSIGNED_BYTE, NULL);
 		if (glGetError() != GL_NO_ERROR)
 			return -ENOMEM;
-		g.nv_w = m->bw, g.nv_h = m->bh;
+		g.nv_w = m->bw, g.nv_h = m->bh, g.nv_tex_w = tw;
 	}
 	glGetError();
 	if (nearest != g.nv_nearest) {
@@ -1608,14 +1623,15 @@ static int nv12_load(const struct mm21 *m)
 		const char *u = getenv("TECHO5_GPU_UPLOAD");
 		whole = u && !strcmp(u, "image");
 	}
+	int use_whole = whole && tw == m->bw;
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.nv_ytex);
-	if (whole)
+	if (use_whole)
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, m->bw, m->bh, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, y);
 	else
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, m->bw, y1 - y0, GL_LUMINANCE, GL_UNSIGNED_BYTE, y + (size_t)y0 * m->bw);
 	glBindTexture(GL_TEXTURE_2D, g.nv_uvtex);
-	if (whole)
+	if (use_whole)
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, m->bw / 2, m->bh / 2, 0, GL_LUMINANCE_ALPHA,
 			     GL_UNSIGNED_BYTE, uvp);
 	else
@@ -1629,6 +1645,7 @@ static void nv12_draw(GLuint prog, const struct mm21 *m, const float *dst)
 	static const float c709[4] = { 1.5748f, -0.187324f, -0.468124f, 1.8556f };
 	static const float c601[4] = { 1.402f, -0.344136f, -0.714136f, 1.772f };
 	const float *cf = m->flags & MM_709 ? c709 : c601;
+	uint32_t tw = g.nv_tex_w ? g.nv_tex_w : m->bw;
 	glUseProgram(prog);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.nv_ytex);
@@ -1639,14 +1656,14 @@ static void nv12_draw(GLuint prog, const struct mm21 *m, const float *dst)
 	glUniform4f(glGetUniformLocation(prog, "dst"), dst[0], dst[1], dst[2], dst[3]);
 	glUniform4f(glGetUniformLocation(prog, "crop"), m->cx, m->cy, m->cw, m->ch);
 	glUniform2f(glGetUniformLocation(prog, "scale"), m->cw / (dst[2] - dst[0]), m->ch / (dst[3] - dst[1]));
-	glUniform2f(glGetUniformLocation(prog, "size"), m->bw, m->bh);
+	glUniform2f(glGetUniformLocation(prog, "size"), tw, m->bh);
 	if (nv12_clamp_needed(m)) {
 		// the centers of the crop's first and last texels, luma and chroma (a chroma texel covers 2x2 luma)
 		glUniform4f(glGetUniformLocation(prog, "ylim"), m->cx + 0.5f, m->cy + 0.5f, m->cx + m->cw - 0.5f, m->cy + m->ch - 0.5f);
 		glUniform4f(glGetUniformLocation(prog, "climit"), floorf(m->cx * 0.5f) + 0.5f, floorf(m->cy * 0.5f) + 0.5f,
 			    floorf((m->cx + m->cw - 1) * 0.5f) + 0.5f, floorf((m->cy + m->ch - 1) * 0.5f) + 0.5f);
 	}
-	glUniform4f(glGetUniformLocation(prog, "isz"), 1.0f / m->bw, 1.0f / m->bh, 2.0f / m->bw, 2.0f / m->bh);
+	glUniform4f(glGetUniformLocation(prog, "isz"), 1.0f / tw, 1.0f / m->bh, 2.0f / tw, 2.0f / m->bh);
 	if (m->flags & MM_FULL)
 		glUniform4f(glGetUniformLocation(prog, "csc"), 1, 0, 1, -128.0f / 255);
 	else

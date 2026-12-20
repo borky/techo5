@@ -3,6 +3,7 @@
 package display
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 	xdraw "golang.org/x/image/draw"
 )
 
@@ -58,12 +60,11 @@ vec3 fx(vec2 c) {
 `
 
 type gpuMediaState struct {
-	// Slideshow crossfade cache
+	// Slideshow crossfade cache (foreground painted directly into hole-punched t2 memfd)
 	slideGen     uint64
 	slidePrevPtr *image.RGBA
 	slideCurPtr  *image.RGBA
 	slideFGKey   string
-	slideFGImg   *image.RGBA
 	slideFGPort  image.Rectangle
 	slideTop     int
 
@@ -74,17 +75,13 @@ type gpuMediaState struct {
 	saverCanvasSeq uint64
 	saverTop       int
 
-	// Radar loop cache
+	// Radar loop cache (overlays & scaled frames painted directly into hole-punched t0/t1/t2 memfds)
 	radarGen      uint64
 	radarBaseKey  string
 	radarFrameIdx int
 	radarClockMin time.Time
 	radarSwap     bool
-	radarPrevImg  *image.RGBA
-	radarCurImg   *image.RGBA
-	radarScaleBuf [2]*image.RGBA
-	radarScaleIdx int
-	radarOvImg    *image.RGBA
+	radarHasFrame bool
 	radarOvTop    int
 	radarLastAt   time.Time
 }
@@ -92,15 +89,14 @@ type gpuMediaState struct {
 func (g *gpuUIState) resetMedia(dev interface{ ReleaseFXTexture(uint32) }) {
 	m := &g.media
 	m.saverBaseOK = false
-	if m.slideFGImg == nil && m.radarOvImg == nil &&
+	if m.slideGen == 0 && m.slideFGKey == "" && m.radarGen == 0 && m.radarBaseKey == "" &&
 		g.texOwner[fxTexChrome] != fxOwnerMedia &&
 		g.texOwner[fxTexList] != fxOwnerMedia &&
 		g.texOwner[fxTexOverlay] != fxOwnerMedia {
 		return
 	}
-	m.slideGen, m.slidePrevPtr, m.slideCurPtr, m.slideFGKey, m.slideFGImg = 0, nil, nil, "", nil
-	m.radarGen, m.radarBaseKey, m.radarPrevImg, m.radarCurImg, m.radarOvImg = 0, "", nil, nil, nil
-	m.radarScaleBuf = [2]*image.RGBA{}
+	m.slideGen, m.slidePrevPtr, m.slideCurPtr, m.slideFGKey = 0, nil, nil, ""
+	m.radarGen, m.radarBaseKey, m.radarHasFrame = 0, "", false
 	m.radarFrameIdx = -1
 	m.radarClockMin = time.Time{}
 	m.radarSwap = false
@@ -140,19 +136,25 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 	m := &d.gpuUI.media
 	// Upload outgoing (t0) and incoming (t1) photos once per transition pair.
 	if m.slideGen != gen || m.slidePrevPtr != prev || d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia {
+		d.gpuUI.claimSlot(fxTexChrome, fxOwnerMedia)
 		if err := d.dev.SetFXTexture(fxTexChrome, prev, false, 0, 0); err != nil {
+			if d.gpuUI.texOwner[fxTexChrome] == fxOwnerMedia {
+				d.gpuUI.texOwner[fxTexChrome] = fxOwnerNone
+			}
 			slog.Warn("gpu ui: slideshow prev upload failed", "err", err)
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexChrome, fxOwnerMedia)
 		m.slidePrevPtr = prev
 	}
 	if m.slideGen != gen || m.slideCurPtr != cur || d.gpuUI.texOwner[fxTexList] != fxOwnerMedia {
+		d.gpuUI.claimSlot(fxTexList, fxOwnerMedia)
 		if err := d.dev.SetFXTexture(fxTexList, cur, false, 0, 0); err != nil {
+			if d.gpuUI.texOwner[fxTexList] == fxOwnerMedia {
+				d.gpuUI.texOwner[fxTexList] = fxOwnerNone
+			}
 			slog.Warn("gpu ui: slideshow cur upload failed", "err", err)
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexList, fxOwnerMedia)
 		m.slideCurPtr = cur
 	}
 
@@ -168,33 +170,32 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 	fgKey := fmt.Sprintf("slfg|%p|%s|%v|%v|%v|%v|%s|%v|%d|%v|%v|%dx%d",
 		cur, clockFrameKey(s), s.slideshowOverlay, s.slideshowClockAt, s.saverWeather,
 		s.slideshowCaptions, s.slideshowCollageTitle, s.saverCountdown, fgCountdown, walnut, cream, r.w, r.h)
-	if m.slideGen != gen || m.slideFGKey != fgKey || m.slideFGImg == nil ||
-		d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia {
-		if m.slideFGImg == nil || m.slideFGImg.Rect != r.dst.Rect {
-			m.slideFGImg = image.NewRGBA(r.dst.Rect)
-		}
-		clear(m.slideFGImg.Pix)
-		fgScene := s
-		if fgScene.slideshowScreensaver != nil {
-			fgScene.slideshowScreensaver = cur
-		} else {
-			fgScene.slideshow = cur
-		}
-		origDst := r.dst
-		r.dst = m.slideFGImg
-		r.transparentGround = true
-		r.draw(fgScene)
-		r.transparentGround = false
-		m.slideFGPort = r.portalPillAt()
-		r.dst = origDst
-
-		if err := d.dev.SetFXTexture(fxTexOverlay, m.slideFGImg, false, 0, 0); err != nil {
+	if m.slideGen != gen || m.slideFGKey != fgKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia {
+		var fgTop int
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			fgScene := s
+			if fgScene.slideshowScreensaver != nil {
+				fgScene.slideshowScreensaver = cur
+			} else {
+				fgScene.slideshow = cur
+			}
+			origDst := r.dst
+			r.dst = dst
+			r.transparentGround = true
+			r.draw(fgScene)
+			r.transparentGround = false
+			m.slideFGPort = r.portalPillAt()
+			fgTop = brightestRGBAFast(dst)
+			r.dst = origDst
+			return 0, 0, true
+		})
+		if err != nil {
 			slog.Warn("gpu ui: slideshow overlay upload failed", "err", err)
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexOverlay, fxOwnerMedia)
 		m.slideFGKey = fgKey
-		m.slideTop = max(brightestRGBAFast(prev), brightestRGBAFast(cur), brightestRGBAFast(m.slideFGImg))
+		m.slideTop = max(brightestRGBAFast(prev), brightestRGBAFast(cur), fgTop)
 	}
 	m.slideGen = gen
 
@@ -320,17 +321,23 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 	return nextWait, true
 }
 
-func (m *gpuMediaState) fitRadarFrame(src *image.RGBA, dstRect image.Rectangle) *image.RGBA {
+// uploadRadarFrame writes src directly into GPU texture slot, scaling on the fly into the
+// hole-punched shared memfd when src's size differs from dstRect (zero Go-heap staging buffer).
+func (d *Display) uploadRadarFrame(slot uint32, src *image.RGBA, dstRect image.Rectangle) error {
 	if src.Rect.Size() == dstRect.Size() {
-		return src
+		d.gpuUI.claimSlot(slot, fxOwnerMedia)
+		if err := d.dev.SetFXTexture(slot, src, false, 0, 0); err != nil {
+			if d.gpuUI.texOwner[slot] == fxOwnerMedia {
+				d.gpuUI.texOwner[slot] = fxOwnerNone
+			}
+			return err
+		}
+		return nil
 	}
-	slot := m.radarScaleIdx & 1
-	m.radarScaleIdx++
-	if m.radarScaleBuf[slot] == nil || m.radarScaleBuf[slot].Rect != dstRect {
-		m.radarScaleBuf[slot] = image.NewRGBA(dstRect)
-	}
-	xdraw.ApproxBiLinear.Scale(m.radarScaleBuf[slot], dstRect, src, cover(src.Rect, dstRect), xdraw.Src, nil)
-	return m.radarScaleBuf[slot]
+	return d.gpuUI.paintOwnedSurface(d.dev, slot, fxOwnerMedia, dstRect.Dx(), dstRect.Dy(), dstRect, false, true, func(dst *image.RGBA) (int, int, bool) {
+		xdraw.ApproxBiLinear.Scale(dst, dstRect, src, cover(src.Rect, dstRect), xdraw.Src, nil)
+		return 0, 0, true
+	})
 }
 
 // tryGPURadarFX caches the static radar map overlays (alert polygons, alert pills, home ring, town
@@ -376,75 +383,12 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 		r.w, r.h, screenLang(), alertSig)
 	topBandH := min(r.margin+r.s(42), r.h)
 
-	// Build full static premultiplied overlay in t2 once per radar view, or partial-update only the
-	// top timestamp/clock band when the frame or minute advances.
-	ovFullRebuild := m.radarGen != gen || m.radarBaseKey != baseKey || m.radarOvImg == nil ||
-		m.radarOvImg.Rect != r.dst.Rect || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia
-	if ovFullRebuild {
-		if m.radarOvImg == nil || m.radarOvImg.Rect != r.dst.Rect {
-			m.radarOvImg = image.NewRGBA(r.dst.Rect)
-		}
-		clear(m.radarOvImg.Pix)
+	// Build full static premultiplied overlay in hole-punched t2 once per radar view, or
+	// partial-update only the top 60 px timestamp/clock band via PaintFXSurfaceRows on step/minute.
+	paintTopBand := func(dst *image.RGBA) {
+		clearStripRows(dst, 0, topBandH)
 		origDst := r.dst
-		r.dst = m.radarOvImg
-		r.clearAlertTaps()
-
-		alertShapes(r.dst, v, s.alerts.Near, image.Point{}, 1, nil, &r.shapes)
-		pillY := r.margin + r.s(42) + r.s(10)
-		pills, _, _ := r.alertPills(s.alerts.Here, r.margin, pillY)
-		h := v.Home
-		r.ring(h, r.s(9), walnut)
-		r.ring(h, r.s(7), amber)
-		r.ring(h, r.s(5), amber)
-
-		keep := []image.Rectangle{
-			image.Rect(0, 0, r.w, topBandH),
-			image.Rect(0, r.h-r.s(34), r.w, r.h),
-			image.Rect(r.w-r.s(200), r.h-r.s(110), r.w, r.h),
-			image.Rect(h.X-r.s(12), h.Y-r.s(12), h.X+r.s(12), h.Y+r.s(12)),
-		}
-		keep = append(keep, pills...)
-		if v.Note != "" {
-			room := r.weatherButton().Min.X - r.s(12) - r.margin
-			keep = append(keep, image.Rect(0, r.h-r.s(62), r.margin+r.width(r.tiny, clipText(r, r.tiny, v.Note, room))+r.s(10), r.h-r.s(34)))
-		}
-		drawPlaces(r.dst, r.tiny, v.Places, keep, func(b image.Rectangle) bool { return b.In(r.dst.Bounds()) }, 14)
-
-		shade := func(rect image.Rectangle) { washOver(r.dst, rect, color.RGBA{0, 0, 0, 150}) }
-		label := tr("ui_radar") + "  " + clockText(f.At.Local())
-		if idx == n-1 {
-			label += "  (" + tr("ui_radar_latest") + ")"
-		}
-		shade(image.Rect(0, 0, r.w, topBandH))
-		r.text(r.small, label, r.margin, r.margin+r.s(26), amber)
-		r.cornerClock(s)
-		r.drawAlertPills(s.alerts.Here, r.margin, pillY)
-
-		credit := clipText(r, r.tiny, v.Credit, r.w-2*r.margin)
-		shade(image.Rect(0, r.h-r.s(34), r.w, r.h))
-		r.text(r.tiny, credit, r.margin, r.h-r.s(10), dim)
-		if v.Note != "" {
-			room := r.weatherButton().Min.X - r.s(12) - r.margin
-			note := clipText(r, r.tiny, v.Note, room)
-			shade(image.Rect(0, r.h-r.s(62), r.margin+r.width(r.tiny, note)+r.s(10), r.h-r.s(34)))
-			r.text(r.tiny, note, r.margin, r.h-r.s(40), amber)
-		}
-		r.weatherToggle(tr("ui_forecast"))
-		r.header(s)
-		m.radarOvTop = brightestRGBAFast(m.radarOvImg)
-		r.dst = origDst
-
-		if err := d.dev.SetFXTexture(fxTexOverlay, m.radarOvImg, false, 0, 0); err != nil {
-			slog.Warn("gpu ui: radar overlay upload failed", "err", err)
-			return 0, false
-		}
-		d.gpuUI.claimSlot(fxTexOverlay, fxOwnerMedia)
-		m.radarBaseKey = baseKey
-	} else if m.radarFrameIdx != idx || m.radarClockMin != s.now.Truncate(time.Minute) {
-		// Fast partial update of only the top 60 px timestamp/clock band when the step or minute changes.
-		clearStripRows(m.radarOvImg, 0, topBandH)
-		origDst := r.dst
-		r.dst = m.radarOvImg
+		r.dst = dst
 		washOver(r.dst, image.Rect(0, 0, r.w, topBandH), color.RGBA{0, 0, 0, 150})
 		label := tr("ui_radar") + "  " + clockText(f.At.Local())
 		if idx == n-1 {
@@ -454,11 +398,80 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 		r.cornerClock(s)
 		r.header(s)
 		r.dst = origDst
-
-		if err := d.dev.SetFXTexture(fxTexOverlay, m.radarOvImg, false, 0, topBandH); err != nil {
+	}
+	ovFullRebuild := m.radarGen != gen || m.radarBaseKey != baseKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia
+	if !ovFullRebuild && (m.radarFrameIdx != idx || m.radarClockMin != s.now.Truncate(time.Minute)) {
+		_, err := d.dev.PaintFXSurfaceRows(fxTexOverlay, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			paintTopBand(dst)
+			return 0, topBandH, true
+		})
+		if errors.Is(err, gpu.ErrSurfaceLost) {
+			ovFullRebuild = true
+		} else if err != nil {
 			slog.Warn("gpu ui: radar top band upload failed", "err", err)
 			return 0, false
 		}
+	}
+	if ovFullRebuild {
+		var ovTop int
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			origDst := r.dst
+			r.dst = dst
+			r.clearAlertTaps()
+
+			alertShapes(r.dst, v, s.alerts.Near, image.Point{}, 1, nil, &r.shapes)
+			pillY := r.margin + r.s(42) + r.s(10)
+			pills, _, _ := r.alertPills(s.alerts.Here, r.margin, pillY)
+			h := v.Home
+			r.ring(h, r.s(9), walnut)
+			r.ring(h, r.s(7), amber)
+			r.ring(h, r.s(5), amber)
+
+			keep := []image.Rectangle{
+				image.Rect(0, 0, r.w, topBandH),
+				image.Rect(0, r.h-r.s(34), r.w, r.h),
+				image.Rect(r.w-r.s(200), r.h-r.s(110), r.w, r.h),
+				image.Rect(h.X-r.s(12), h.Y-r.s(12), h.X+r.s(12), h.Y+r.s(12)),
+			}
+			keep = append(keep, pills...)
+			if v.Note != "" {
+				room := r.weatherButton().Min.X - r.s(12) - r.margin
+				keep = append(keep, image.Rect(0, r.h-r.s(62), r.margin+r.width(r.tiny, clipText(r, r.tiny, v.Note, room))+r.s(10), r.h-r.s(34)))
+			}
+			drawPlaces(r.dst, r.tiny, v.Places, keep, func(b image.Rectangle) bool { return b.In(r.dst.Bounds()) }, 14)
+
+			shade := func(rect image.Rectangle) { washOver(r.dst, rect, color.RGBA{0, 0, 0, 150}) }
+			label := tr("ui_radar") + "  " + clockText(f.At.Local())
+			if idx == n-1 {
+				label += "  (" + tr("ui_radar_latest") + ")"
+			}
+			shade(image.Rect(0, 0, r.w, topBandH))
+			r.text(r.small, label, r.margin, r.margin+r.s(26), amber)
+			r.cornerClock(s)
+			r.drawAlertPills(s.alerts.Here, r.margin, pillY)
+
+			credit := clipText(r, r.tiny, v.Credit, r.w-2*r.margin)
+			shade(image.Rect(0, r.h-r.s(34), r.w, r.h))
+			r.text(r.tiny, credit, r.margin, r.h-r.s(10), dim)
+			if v.Note != "" {
+				room := r.weatherButton().Min.X - r.s(12) - r.margin
+				note := clipText(r, r.tiny, v.Note, room)
+				shade(image.Rect(0, r.h-r.s(62), r.margin+r.width(r.tiny, note)+r.s(10), r.h-r.s(34)))
+				r.text(r.tiny, note, r.margin, r.h-r.s(40), amber)
+			}
+			r.weatherToggle(tr("ui_forecast"))
+			r.header(s)
+			ovTop = brightestRGBAFast(dst)
+			r.dst = origDst
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: radar overlay upload failed", "err", err)
+			return 0, false
+		}
+		m.radarOvTop = ovTop
+		m.radarBaseKey = baseKey
 	}
 	m.radarClockMin = s.now.Truncate(time.Minute)
 
@@ -466,32 +479,26 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 	// and blend smoothly over 180 ms on GPU.
 	fadeDur := float32(0)
 	var everyMs, untilMs uint32
-	if ovFullRebuild || m.radarCurImg == nil || d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia ||
+	if ovFullRebuild || !m.radarHasFrame || d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia ||
 		d.gpuUI.texOwner[fxTexList] != fxOwnerMedia {
-		curImg := m.fitRadarFrame(f.Image, r.dst.Rect)
-		if err := d.dev.SetFXTexture(fxTexChrome, curImg, false, 0, 0); err != nil {
+		if err := d.uploadRadarFrame(fxTexChrome, f.Image, r.dst.Rect); err != nil {
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexChrome, fxOwnerMedia)
-		if err := d.dev.SetFXTexture(fxTexList, curImg, false, 0, 0); err != nil {
+		if err := d.uploadRadarFrame(fxTexList, f.Image, r.dst.Rect); err != nil {
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexList, fxOwnerMedia)
-		m.radarPrevImg, m.radarCurImg = curImg, curImg
+		m.radarHasFrame = true
 		m.radarFrameIdx = idx
 		m.radarSwap = false
 	} else if m.radarFrameIdx != idx {
-		curImg := m.fitRadarFrame(f.Image, r.dst.Rect)
 		m.radarSwap = !m.radarSwap
 		dstSlot := fxTexList
 		if m.radarSwap {
 			dstSlot = fxTexChrome
 		}
-		if err := d.dev.SetFXTexture(dstSlot, curImg, false, 0, 0); err != nil {
+		if err := d.uploadRadarFrame(dstSlot, f.Image, r.dst.Rect); err != nil {
 			return 0, false
 		}
-		m.radarPrevImg = m.radarCurImg
-		m.radarCurImg = curImg
 		m.radarFrameIdx = idx
 		m.radarLastAt = now
 		fadeDur = 0.18

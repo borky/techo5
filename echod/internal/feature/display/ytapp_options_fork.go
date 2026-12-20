@@ -172,13 +172,20 @@ func (r *renderer) ytDrawOptionsIcon(box image.Rectangle) {
 	}
 }
 
-// ytDrawOptionsModal draws the scrollable, fully device-themed modular YouTube Options overlay
-// and returns its maxScroll in pixels.
-func (r *renderer) ytDrawOptionsModal(v *ytAppView, zones *[]ytZone) int {
-	fc := r.faces()
-	r.dimAll(0.72)
-	*zones = append(*zones, ytZone{r: image.Rect(0, 0, r.w, r.h), kind: "modalclose"})
+type ytOptionsMetrics struct {
+	sections  []ytOptionSection
+	card      image.Rectangle
+	listView  image.Rectangle
+	secHdrH   int
+	rowH      int
+	rowGap    int
+	secGap    int
+	totalH    int
+	maxScroll int
+	rowRight  int
+}
 
+func (r *renderer) ytOptionsLayout() ytOptionsMetrics {
 	sections := ytAppOptionSections()
 	secHdrH := r.s(28)
 	rowH := r.s(60)
@@ -201,12 +208,38 @@ func (r *renderer) ytDrawOptionsModal(v *ytAppView, zones *[]ytZone) int {
 	cw := min(r.s(740), r.w-r.s(56))
 	ch := min(r.h-r.s(44), hdrH+totalH+r.s(20))
 	card := image.Rect((r.w-cw)/2, (r.h-ch)/2, (r.w+cw)/2, (r.h+ch)/2)
+	listView := image.Rect(card.Min.X+r.s(22), card.Min.Y+hdrH+r.s(4), card.Max.X-r.s(22), card.Max.Y-r.s(12))
+	maxScroll := max(0, totalH-listView.Dy())
+	barReserve := 0
+	if maxScroll > 0 {
+		barReserve = r.s(12)
+	}
+	return ytOptionsMetrics{
+		sections:  sections,
+		card:      card,
+		listView:  listView,
+		secHdrH:   secHdrH,
+		rowH:      rowH,
+		rowGap:    rowGap,
+		secGap:    secGap,
+		totalH:    totalH,
+		maxScroll: maxScroll,
+		rowRight:  listView.Max.X - barReserve,
+	}
+}
+
+// ytDrawOptionsChrome draws the Options modal card shadow, frame, title, close button, divider,
+// and scrollbar track (without the backdrop scrim), recording modalclose/noop/close zones.
+func (r *renderer) ytDrawOptionsChrome(m ytOptionsMetrics, zones *[]ytZone) {
+	fc := r.faces()
+	card := m.card
+	hdrH := r.s(62)
+	*zones = append(*zones, ytZone{r: image.Rect(0, 0, r.w, r.h), kind: "modalclose"})
 	r.roundShadow(card, r.sf(24), r.sf(22), r.s(8), shadowAlpha()*1.2)
 	r.cardTwo(card, r.sf(24), surface(3), surface(2))
 	r.roundHighlight(card, r.sf(24))
 	*zones = append(*zones, ytZone{r: card, kind: "noop"})
 
-	// Header
 	title := tr("ytapp_options_title")
 	r.text(fc.header, title, card.Min.X+r.s(26), card.Min.Y+r.s(41), cream)
 	closeR := image.Rect(card.Max.X-r.s(62), card.Min.Y+r.s(10), card.Max.X-r.s(18), card.Min.Y+r.s(54))
@@ -217,39 +250,31 @@ func (r *renderer) ytDrawOptionsModal(v *ytAppView, zones *[]ytZone) int {
 	r.aaLine(cx-arm, cy+arm, cx+arm, cy-arm, r.sf(26)/10, cream)
 	*zones = append(*zones, ytZone{r: closeR.Inset(-r.s(6)), kind: "modalclose"})
 	r.rule(card.Min.X+r.s(22), card.Max.X-r.s(22), card.Min.Y+hdrH-r.s(2), 1)
-
-	listView := image.Rect(card.Min.X+r.s(22), card.Min.Y+hdrH+r.s(4), card.Max.X-r.s(22), card.Max.Y-r.s(12))
-	maxScroll := max(0, totalH-listView.Dy())
-	scroll := min(max(v.optionsScroll, 0), maxScroll)
-
-	barReserve := 0
-	if maxScroll > 0 {
-		barReserve = r.s(12)
+	if m.maxScroll > 0 {
+		track := image.Rect(m.listView.Max.X-r.s(6), m.listView.Min.Y+r.s(4), m.listView.Max.X, m.listView.Max.Y-r.s(4))
+		r.roundFill(track, r.sf(3), surface(4), surface(4))
 	}
-	rowRight := listView.Max.X - barReserve
+}
 
-	// Clip all scrollable sections and rows strictly to listView via SubImage so partial rows at
-	// the top/bottom of smaller displays (e.g. Show 5) scroll smoothly without blank gaps or bleed.
-	clipped := r.dst.SubImage(listView).(*image.RGBA)
-	origDst := r.dst
-	r.dst = clipped
-
-	y := listView.Min.Y + r.s(6) - scroll
-	for si, sec := range sections {
+// ytDrawOptionsItems draws all sections & rows starting at originX, originY into r.dst,
+// optionally clipping/emitting tap zones against clipRect (when zones != nil).
+func (r *renderer) ytDrawOptionsItems(m ytOptionsMetrics, originX, originY int, clipRect image.Rectangle, zones *[]ytZone) {
+	fc := r.faces()
+	rowW := m.rowRight - m.listView.Min.X
+	y := originY + r.s(6)
+	for si, sec := range m.sections {
 		if si > 0 {
-			y += secGap
+			y += m.secGap
 		}
-		// Section label
-		if y+secHdrH > listView.Min.Y && y < listView.Max.Y {
-			ty := y + r.s(20)
-			r.text(fc.navBold, sec.Title(), listView.Min.X+r.s(6), ty, amber)
+		if y+m.secHdrH > clipRect.Min.Y && y < clipRect.Max.Y {
+			r.text(fc.navBold, sec.Title(), originX+r.s(6), y+r.s(20), amber)
 		}
-		y += secHdrH
+		y += m.secHdrH
 
 		for _, it := range sec.Items {
-			rr := image.Rect(listView.Min.X, y, rowRight, y+rowH)
-			y += rowH + rowGap
-			vis := rr.Intersect(listView)
+			rr := image.Rect(originX, y, originX+rowW, y+m.rowH)
+			y += m.rowH + m.rowGap
+			vis := rr.Intersect(clipRect)
 			if vis.Empty() {
 				continue
 			}
@@ -261,7 +286,7 @@ func (r *renderer) ytDrawOptionsModal(v *ytAppView, zones *[]ytZone) int {
 			case ytOptToggle:
 				on := it.On != nil && it.On()
 				tw, th := r.s(64), r.s(36)
-				trRect := image.Rect(rr.Max.X-tw-r.s(16), rr.Min.Y+(rowH-th)/2, rr.Max.X-r.s(16), rr.Min.Y+(rowH+th)/2)
+				trRect := image.Rect(rr.Max.X-tw-r.s(16), rr.Min.Y+(m.rowH-th)/2, rr.Max.X-r.s(16), rr.Min.Y+(m.rowH+th)/2)
 				ctlLeft = trRect.Min.X - r.s(14)
 				if on {
 					r.roundFill(trRect, float64(th)/2, shift(amber, 8), shift(amber, -8))
@@ -287,7 +312,7 @@ func (r *renderer) ytDrawOptionsModal(v *ytAppView, zones *[]ytZone) int {
 				}
 				bw := max(r.s(104), r.width(fc.navBold, val)+r.s(28))
 				bh := r.s(42)
-				br := image.Rect(rr.Max.X-bw-r.s(14), rr.Min.Y+(rowH-bh)/2, rr.Max.X-r.s(14), rr.Min.Y+(rowH+bh)/2)
+				br := image.Rect(rr.Max.X-bw-r.s(14), rr.Min.Y+(m.rowH-bh)/2, rr.Max.X-r.s(14), rr.Min.Y+(m.rowH+bh)/2)
 				ctlLeft = br.Min.X - r.s(14)
 				r.roundFill(br, r.sf(14), surface(5), surface(4))
 				r.roundStroke(br, r.sf(14), r.sf(1), ember)
@@ -304,22 +329,53 @@ func (r *renderer) ytDrawOptionsModal(v *ytAppView, zones *[]ytZone) int {
 				r.text(fc.labelBold, ytTruncate(r, fc.labelBold, lbl, textW), rr.Min.X+r.s(16), rr.Min.Y+r.s(25), cream)
 				r.text(fc.sub, ytTruncate(r, fc.sub, sub, textW), rr.Min.X+r.s(16), rr.Min.Y+r.s(46), dim)
 			} else {
-				r.text(fc.labelBold, ytTruncate(r, fc.labelBold, lbl, textW), rr.Min.X+r.s(16), rr.Min.Y+rowH/2+r.s(6), cream)
+				r.text(fc.labelBold, ytTruncate(r, fc.labelBold, lbl, textW), rr.Min.X+r.s(16), rr.Min.Y+m.rowH/2+r.s(6), cream)
 			}
-			if vis.Dy() >= r.s(12) {
+			if zones != nil && vis.Dy() >= r.s(12) {
 				*zones = append(*zones, ytZone{r: vis, kind: "option", id: it.ID})
 			}
 		}
 	}
+}
+
+// ytOptionsRowZones computes visible option tap zones in canvas coordinates at scroll without painting.
+func (r *renderer) ytOptionsRowZones(m ytOptionsMetrics, scroll int, zones *[]ytZone) {
+	y := m.listView.Min.Y + r.s(6) - scroll
+	for si, sec := range m.sections {
+		if si > 0 {
+			y += m.secGap
+		}
+		y += m.secHdrH
+		for _, it := range sec.Items {
+			rr := image.Rect(m.listView.Min.X, y, m.rowRight, y+m.rowH)
+			y += m.rowH + m.rowGap
+			if vis := rr.Intersect(m.listView); vis.Dy() >= r.s(12) {
+				*zones = append(*zones, ytZone{r: vis, kind: "option", id: it.ID})
+			}
+		}
+	}
+}
+
+// ytDrawOptionsModal draws the scrollable, fully device-themed modular YouTube Options overlay
+// and returns its maxScroll in pixels.
+func (r *renderer) ytDrawOptionsModal(v *ytAppView, zones *[]ytZone) int {
+	r.dimAll(0.72)
+	m := r.ytOptionsLayout()
+	r.ytDrawOptionsChrome(m, zones)
+
+	scroll := min(max(v.optionsScroll, 0), m.maxScroll)
+	clipped := r.dst.SubImage(m.listView).(*image.RGBA)
+	origDst := r.dst
+	r.dst = clipped
+	r.ytDrawOptionsItems(m, m.listView.Min.X, m.listView.Min.Y-scroll, m.listView, zones)
 	r.dst = origDst
 
-	if maxScroll > 0 {
-		track := image.Rect(listView.Max.X-r.s(6), listView.Min.Y+r.s(4), listView.Max.X, listView.Max.Y-r.s(4))
-		r.roundFill(track, r.sf(3), surface(4), surface(4))
-		thumbLen := max(r.s(36), track.Dy()*listView.Dy()/max(totalH, 1))
-		thumbTop := track.Min.Y + (track.Dy()-thumbLen)*scroll/maxScroll
+	if m.maxScroll > 0 {
+		track := image.Rect(m.listView.Max.X-r.s(6), m.listView.Min.Y+r.s(4), m.listView.Max.X, m.listView.Max.Y-r.s(4))
+		thumbLen := max(r.s(36), track.Dy()*m.listView.Dy()/max(m.totalH, 1))
+		thumbTop := track.Min.Y + (track.Dy()-thumbLen)*scroll/m.maxScroll
 		th := image.Rect(track.Min.X, thumbTop, track.Max.X, thumbTop+thumbLen)
 		r.roundFill(th, r.sf(3), lerp(dim, cream, 0.4), lerp(dim, cream, 0.4))
 	}
-	return maxScroll
+	return m.maxScroll
 }

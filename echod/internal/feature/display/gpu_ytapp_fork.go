@@ -40,6 +40,18 @@ type gpuYTAppState struct {
 	kbKey   string
 	kbZones []ytZone
 	kbTop   int
+
+	// GPU YouTube Options modal (t4 card chrome + t5 scrollable row strip over frosted t8/t3).
+	optChromeGen   uint64
+	optChromeKey   string
+	optChromeZones []ytZone
+	optChromeTop   int
+	optStripGen    uint64
+	optStripKey    string
+	optStripW      int
+	optStripH      int
+	optStripTop    int
+	optAnim        gpuScrollAnim
 }
 
 func (g *gpuUIState) invalidateYTAppSlot(slot uint32) {
@@ -50,11 +62,16 @@ func (g *gpuUIState) invalidateYTAppSlot(slot uint32) {
 		g.ytapp.ring.invalidate()
 	case fxSlotDrawer:
 		g.ytapp.kbGen = 0
+		g.ytapp.optChromeGen = 0
+	case fxSlotDrawerRow:
+		g.ytapp.optStripGen = 0
 	}
 }
 
 func (g *gpuUIState) resetYTApp(dev interface{ ReleaseFXTexture(uint32) }) {
-	if g.ytapp.chromeGen == 0 && g.ytapp.ring.gen == 0 && g.ytapp.kbGen == 0 &&
+	g.clearLastLive("ytapp")
+	hadOpt := g.ytapp.optChromeGen != 0 || g.ytapp.optStripGen != 0 || g.texOwner[fxSlotDrawerRow] == fxOwnerYTApp
+	if g.ytapp.chromeGen == 0 && g.ytapp.ring.gen == 0 && g.ytapp.kbGen == 0 && !hadOpt &&
 		g.texOwner[fxSlotPage] != fxOwnerYTApp && g.texOwner[fxSlotStrip] != fxOwnerYTApp &&
 		g.texOwner[fxSlotDrawer] != fxOwnerYTApp {
 		return
@@ -65,11 +82,19 @@ func (g *gpuUIState) resetYTApp(dev interface{ ReleaseFXTexture(uint32) }) {
 	g.ytapp.kbGen = 0
 	g.ytapp.kbKey = ""
 	g.ytapp.kbZones = nil
+	g.ytapp.optChromeGen, g.ytapp.optChromeKey, g.ytapp.optChromeZones = 0, "", nil
+	g.ytapp.optStripGen, g.ytapp.optStripKey, g.ytapp.optStripW, g.ytapp.optStripH = 0, "", 0, 0
+	g.ytapp.optAnim.reset()
 	g.ytapp.anim.reset()
 	g.ytapp.ring.reset(g, dev)
 	if dev != nil {
 		g.releaseOwned(dev, fxSlotPage, fxOwnerYTApp)
 		g.releaseOwned(dev, fxSlotDrawer, fxOwnerYTApp)
+		g.releaseOwned(dev, fxSlotDrawerRow, fxOwnerYTApp)
+		if g.freeze.source == "ytapp" {
+			g.resetBlur(dev)
+			g.resetFreeze(dev)
+		}
 	}
 }
 
@@ -83,9 +108,29 @@ func gpuYTAppBlocked(s scene) bool {
 
 func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 	v := s.ytapp
-	if v == nil || gpuYTAppBlocked(s) || v.optionsOpen || v.profilesOpen || v.loginOpen ||
-		v.needsSignIn || v.resolving || (v.tab == ytapp.TabPlaylists && v.openPlaylistID == "") ||
-		len(v.items) == 0 {
+	if v == nil || gpuYTAppBlocked(s) {
+		d.gpuUI.resetYTApp(d.dev)
+		return 0, false
+	}
+	if v.optionsOpen && !v.profilesOpen && !v.loginOpen {
+		return d.tryGPUYTAppOptions(s, now)
+	}
+	if d.gpuUI.ytapp.optChromeGen != 0 || d.gpuUI.ytapp.optStripGen != 0 ||
+		d.gpuUI.texOwner[fxSlotDrawerRow] == fxOwnerYTApp {
+		d.gpuUI.ytapp.optChromeGen, d.gpuUI.ytapp.optChromeKey, d.gpuUI.ytapp.optChromeZones = 0, "", nil
+		d.gpuUI.ytapp.optStripGen, d.gpuUI.ytapp.optStripKey, d.gpuUI.ytapp.optStripW, d.gpuUI.ytapp.optStripH = 0, "", 0, 0
+		d.gpuUI.ytapp.optAnim.reset()
+		d.gpuUI.releaseOwned(d.dev, fxSlotDrawerRow, fxOwnerYTApp)
+		if !v.typing {
+			d.gpuUI.releaseOwned(d.dev, fxSlotDrawer, fxOwnerYTApp)
+		}
+		if d.gpuUI.freeze.source == "ytapp" {
+			d.gpuUI.resetBlur(d.dev)
+			d.gpuUI.resetFreeze(d.dev)
+		}
+	}
+	if v.profilesOpen || v.loginOpen || v.needsSignIn || v.resolving ||
+		(v.tab == ytapp.TabPlaylists && v.openPlaylistID == "") || len(v.items) == 0 {
 		d.gpuUI.resetYTApp(d.dev)
 		return 0, false
 	}
@@ -243,6 +288,7 @@ func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 			st.kbTop = ktop
 			st.kbGen = gen
 			st.kbKey = kbKey
+			st.optChromeGen = 0
 		}
 		kbProg = fxProgQuadT4
 		kbSetReads = 1 << fxSlotDrawer
@@ -280,35 +326,36 @@ func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 		baseTop = max(baseTop, st.kbTop)
 	}
 	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseMode:    fxBaseModeT0,
-		baseReads:   1 << fxSlotPage,
-		dim0:        1,
-		dim1:        1,
-		list:        viewRect,
-		fromScroll:  fromScroll,
-		toScroll:    scroll,
-		scrollDur:   scrollDur,
-		maxScroll:   sp.maxScroll,
-		fadePx:      float32(r.s(18)),
-		thumbH:      thumbH,
-		thumbPadY:   float32(r.s(4)),
-		set0Prog:    fxProgQuadT1,
-		set0Reads:   1 << fxSlotStrip,
-		set0TexW:    st.ring.texW,
-		set0TexH:    st.ring.texH,
-		set0Quads:   quads,
-		set1Prog:    kbProg,
-		set1Reads:   kbSetReads,
-		set1TexW:    r.w,
-		set1TexH:    r.h,
-		set1Quads:   kbQuads,
-		sdfQuads:    sdfQuads,
-		everyMs:     everyMs,
-		untilMs:     untilMs,
-		baseTop:     baseTop,
-		portalPill:  st.chromePortal,
-		clearAlerts: true,
-		ytappActive: true,
+		baseMode:       fxBaseModeT0,
+		baseReads:      1 << fxSlotPage,
+		dim0:           1,
+		dim1:           1,
+		list:           viewRect,
+		fromScroll:     fromScroll,
+		toScroll:       scroll,
+		scrollDur:      scrollDur,
+		maxScroll:      sp.maxScroll,
+		fadePx:         float32(r.s(18)),
+		thumbH:         thumbH,
+		thumbPadY:      float32(r.s(4)),
+		set0Prog:       fxProgQuadT1,
+		set0Reads:      1 << fxSlotStrip,
+		set0TexW:       st.ring.texW,
+		set0TexH:       st.ring.texH,
+		set0Quads:      quads,
+		set1Prog:       kbProg,
+		set1Reads:      kbSetReads,
+		set1TexW:       r.w,
+		set1TexH:       r.h,
+		set1Quads:      kbQuads,
+		sdfQuads:       sdfQuads,
+		everyMs:        everyMs,
+		untilMs:        untilMs,
+		baseTop:        baseTop,
+		portalPill:     st.chromePortal,
+		clearAlerts:    true,
+		ytappActive:    true,
+		snapshotSource: "ytapp",
 	})
 	if !ok {
 		return 0, false
@@ -394,4 +441,199 @@ func hashYTAppRow(sp ytGridSpec, items []ytapp.VideoItem, row int) uint64 {
 		return 1 // 0 is reserved for "unpainted in VRAM"
 	}
 	return h
+}
+
+// tryGPUYTAppOptions renders the scrollable YouTube Options modal at 60 fps (including smooth
+// 140 ms cubic scrolling on Show 5) over a frosted v2 Kawase YouTube backdrop (t3 -> t7 -> t8),
+// keeping the hot YouTube grid intact in t0/t1. On stock abi=0 helpers without v2 t3 flattening,
+// it falls back to CPU so the dimmed video grid stays visible behind the modal.
+func (d *Display) tryGPUYTAppOptions(s scene, now time.Time) (time.Duration, bool) {
+	v := s.ytapp
+	if v == nil || d.dev == nil || d.r == nil {
+		return 0, false
+	}
+	gen := d.gpuUI.ensureLayerRuntime(d.dev)
+	if gen == 0 {
+		return 0, false
+	}
+	r := d.r
+	r.useFont()
+	st := &d.gpuUI.ytapp
+
+	// Backdrop: flatten live YouTube grid (t0+t1) into t3 and Kawase blur into t8 (v2 helper).
+	snapKey, ok := d.snapshotLivePageToT3(gen, "ytapp")
+	if !ok {
+		return 0, false
+	}
+	baseProg := fxProgLayerBase
+	baseMode := fxBaseModeT3
+	baseReads := uint32(1 << fxSlotFrozen)
+	bgTop := d.gpuUI.freeze.top
+	if d.gpuUI.prepareKawaseBlur(d.dev, "ytopt|"+snapKey, 4.0, 1<<fxSlotFrozen, r.w, r.h, 1.0) {
+		baseProg = fxProgBlurBase
+		baseReads = 1 << fxSlotBlurB
+	}
+
+	m := r.ytOptionsLayout()
+	maxTex := gpuMaxTexLimit(d.dev, fxScrollMaxStripH)
+	if m.totalH <= 0 || m.totalH > maxTex || m.listView.Dx() <= 0 || m.listView.Dy() <= 0 {
+		return 0, false
+	}
+
+	sk := skin()
+	fk := r.faceKey()
+	pack := skinPackOf(sk)
+	styleKey := fmt.Sprintf("ytopt|%v|%v|%v|%v|%v|%v|%dx%d|%v|%s|%s|%p",
+		walnut, amber, cream, dim, ember, dark(), r.w, r.h, fk, screenLang(), sk, pack)
+
+	// 1. Options modal card chrome (shadow, card, title, close button, track) in hole-punched t4.
+	chromeKey := fmt.Sprintf("%s|%v|%v|%d", styleKey, m.card, m.listView, m.maxScroll)
+	if st.optChromeGen != gen || st.optChromeKey != chromeKey || d.gpuUI.texOwner[fxSlotDrawer] != fxOwnerYTApp {
+		var cz []ytZone
+		var ctop int
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotDrawer, fxOwnerYTApp, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press.on = false
+			r.ytDrawOptionsChrome(m, &cz)
+			ctop = brightestRGBAFast(dst)
+			r.dst = origDst
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: ytapp options chrome surface paint failed", "err", err)
+			return 0, false
+		}
+		st.optChromeZones = append(st.optChromeZones[:0], cz...)
+		st.optChromeTop = ctop
+		st.optChromeGen = gen
+		st.optChromeKey = chromeKey
+		st.kbGen = 0
+	}
+
+	// 2. Options scrollable section & row strip in hole-punched t5.
+	stripKey := styleKey + fmt.Sprintf("|%d|%d", m.listView.Dx(), m.totalH)
+	for _, sec := range m.sections {
+		stripKey += "|" + sec.Title()
+		for _, it := range sec.Items {
+			on := it.On != nil && it.On()
+			val := ""
+			if it.Value != nil {
+				val = it.Value()
+			}
+			sub := ""
+			if it.Sub != nil {
+				sub = it.Sub()
+			}
+			stripKey += fmt.Sprintf("|%s:%s:%s:%t:%s", it.ID, it.Label(), sub, on, val)
+		}
+	}
+	stripW, stripH := m.listView.Dx(), m.totalH
+	if st.optStripGen != gen || st.optStripKey != stripKey || st.optStripW != stripW || st.optStripH != stripH ||
+		d.gpuUI.texOwner[fxSlotDrawerRow] != fxOwnerYTApp {
+		var stop int
+		stripRect := image.Rect(0, 0, stripW, stripH)
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotDrawerRow, fxOwnerYTApp, stripW, stripH, stripRect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			origDst, origW, origH := r.paint.dst, r.paint.w, r.paint.h
+			origPress := r.press
+			r.paint.dst, r.paint.w, r.paint.h = dst, stripW, stripH
+			r.press.on = false
+			r.ytDrawOptionsItems(m, 0, 0, stripRect, nil)
+			stop = brightestRGBAFast(dst)
+			r.paint.dst, r.paint.w, r.paint.h = origDst, origW, origH
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: ytapp options strip surface paint failed", "err", err)
+			return 0, false
+		}
+		st.optStripGen = gen
+		st.optStripKey = stripKey
+		st.optStripW, st.optStripH = stripW, stripH
+		st.optStripTop = stop
+	}
+
+	scroll := min(max(v.optionsScroll, 0), m.maxScroll)
+	animKey := sha256.Sum256([]byte(chromeKey))
+	fromScroll, scrollDur, everyMs, untilMs := st.optAnim.step(animKey, scroll, false, now, fxScrollAnimMs)
+
+	// Publish exact hit zones (modal backdrop close, card noop, close button, visible option rows).
+	zones := make([]ytZone, 0, len(st.optChromeZones)+8)
+	zones = append(zones, st.optChromeZones...)
+	r.ytOptionsRowZones(m, scroll, &zones)
+	r.zmu.Lock()
+	r.ytZones = ytAppZones{zones: zones, optMaxScroll: m.maxScroll}
+	r.zmu.Unlock()
+
+	cardQuads := [][12]float32{{
+		0, 0, float32(r.w), float32(r.h),
+		0, 0, float32(r.w), float32(r.h),
+		0, 1, 0, 0,
+	}}
+	listQuads := [][12]float32{{
+		float32(m.listView.Min.X), float32(m.listView.Min.Y),
+		float32(m.listView.Max.X), float32(m.listView.Min.Y + stripH),
+		0, 0, float32(stripW), float32(stripH),
+		float32(fxQuadFlagScroll), 1, 0, 0,
+	}}
+	var sdfQuads [][12]float32
+	var thumbH float32
+	if m.maxScroll > 0 {
+		trackH := max(m.listView.Dy()-2*r.s(4), 1)
+		thumbH = float32(max(r.s(36), trackH*m.listView.Dy()/max(m.totalH, 1)))
+		thumbCol := lerp(dim, cream, 0.4)
+		sdfQuads = append(sdfQuads, sdfThumbItem(float32(m.listView.Max.X-r.s(6)), float32(m.listView.Max.X), thumbCol, 0))
+	}
+
+	// Match ytDrawOptionsModal's r.dimAll(0.72): remaining backdrop brightness = 1 - 0.72 = 0.28.
+	const optDim float32 = 1.0 - 0.72
+	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+		baseProg:    baseProg,
+		baseMode:    baseMode,
+		baseReads:   baseReads,
+		dim0:        optDim,
+		dim1:        optDim,
+		list:        m.listView,
+		fromScroll:  fromScroll,
+		toScroll:    scroll,
+		scrollDur:   scrollDur,
+		maxScroll:   m.maxScroll,
+		fadePx:      0,
+		thumbH:      thumbH,
+		thumbPadY:   float32(r.s(4)),
+		set0Prog:    fxProgQuadT4,
+		set0Reads:   1 << fxSlotDrawer,
+		set0TexW:    r.w,
+		set0TexH:    r.h,
+		set0Quads:   cardQuads,
+		set1Prog:    fxProgQuadT5,
+		set1Reads:   1 << fxSlotDrawerRow,
+		set1TexW:    stripW,
+		set1TexH:    stripH,
+		set1Quads:   listQuads,
+		sdfQuads:    sdfQuads,
+		everyMs:     everyMs,
+		untilMs:     untilMs,
+		baseTop:     max(bgTop, st.optChromeTop, st.optStripTop),
+		portalPill:  st.chromePortal,
+		clearAlerts: true,
+		forceHeader: s.headerShown(),
+		ytappActive: true,
+	})
+	if !ok {
+		return 0, false
+	}
+	next := 500 * time.Millisecond
+	if nextCap > 0 && nextCap < next {
+		next = nextCap
+	}
+	if d.dev.LiftBusy() {
+		next = min(next, fxLiftPace)
+	}
+	return next, true
 }

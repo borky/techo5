@@ -4,16 +4,21 @@ package display
 
 import (
 	"container/list"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/ytapp"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/screen"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
@@ -1190,5 +1195,191 @@ func TestYouTubeTileSeamMatchesFullCard(t *testing.T) {
 				t.Fatalf("tiled YouTube card pixel mismatch at row %d byte %d: full=%d tiled=%d", y, x-off0, full.Pix[x], tiled.Pix[x])
 			}
 		}
+	}
+}
+
+// TestLLVMPipeGPUYTAppOptionsFrostedAndScroll verifies P3 GPU YouTube Options modal on Show 5
+// (960x480) clamped Mesa llvmpipe (max_tex=2048, max_units=8): live YouTube grid flattens into t3
+// + Kawase blurs into t8, Options card chrome & scrollable list render in t4/t5 with optMaxScroll>0,
+// and scrolling visibly shifts framebuffer list pixels while keeping t0/t1/t3/t8 cached.
+func TestLLVMPipeGPUYTAppOptionsFrostedAndScroll(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("cc not installed")
+	}
+	pkgFlags, err := exec.Command("pkg-config", "--cflags", "--libs", "egl", "glesv2", "gbm", "libdrm").Output()
+	if err != nil {
+		t.Skip("GLES2/EGL/GBM/DRM dev libraries not installed")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcPath := filepath.Join(repoRoot, "tools", "gpu", "techo5-gpu.c")
+	if _, err := os.Stat(srcPath); err != nil {
+		t.Skipf("techo5-gpu.c not found at %s", srcPath)
+	}
+	binPath := filepath.Join(t.TempDir(), "techo5-gpu-ytopt")
+	args := append([]string{"-O2", "-o", binPath, srcPath}, strings.Fields(string(pkgFlags))...)
+	args = append(args, "-lm")
+	if out, err := exec.Command("cc", args...).CombinedOutput(); err != nil {
+		t.Fatalf("compile techo5-gpu.c: %v\n%s", err, out)
+	}
+
+	const dw, dh = 960, 480
+	fbPath := filepath.Join(t.TempDir(), "fb0")
+	if err := os.WriteFile(fbPath, make([]byte, dw*dh*4), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TECHO5_GPU_FB_TEST", "480x960:"+fbPath)
+	t.Setenv("TECHO5_GPU_MAX_TEX", "2048")
+	t.Setenv("TECHO5_GPU_MAX_UNITS", "8")
+	t.Setenv("LIBGL_ALWAYS_SOFTWARE", "1")
+
+	oldRetry := gpu.RetryAfter
+	gpu.RetryAfter = 0
+	gpu.Stop(errors.New("reset before ytopt gate"))
+	t.Cleanup(func() {
+		gpu.Stop(errors.New("ytopt gate cleanup"))
+		gpu.SetHelperPath("/usr/local/bin/techo5-gpu")
+		gpu.RetryAfter = oldRetry
+	})
+	gpu.SetHelperPath(binPath)
+
+	sdev, err := screen.NewTestGPUDevice(dw, dh)
+	if err != nil {
+		t.Skipf("host surfaceless GLES2 unavailable: %v", err)
+	}
+	defer sdev.Close()
+
+	readFB := func() *image.RGBA {
+		t.Helper()
+		if err := sdev.Settle(); err != nil {
+			t.Fatalf("Settle: %v", err)
+		}
+		raw, err := os.ReadFile(fbPath)
+		if err != nil {
+			t.Fatalf("read fb0: %v", err)
+		}
+		const pw = dh
+		img := image.NewRGBA(image.Rect(0, 0, dw, dh))
+		for cy := 0; cy < dh; cy++ {
+			px := pw - 1 - cy
+			for cx := 0; cx < dw; cx++ {
+				py := cx
+				src := (py*pw + px) * 4
+				dst := cy*img.Stride + cx*4
+				img.Pix[dst], img.Pix[dst+1], img.Pix[dst+2], img.Pix[dst+3] = raw[src+2], raw[src+1], raw[src], 255
+			}
+		}
+		return img
+	}
+
+	r := newRenderer(sdev.Canvas())
+	d := &Display{dev: sdev, r: r}
+	now := time.Date(2026, 12, 20, 15, 0, 0, 0, time.Local)
+
+	gridView := &ytAppView{
+		tab: ytapp.TabHome,
+		items: []ytapp.VideoItem{
+			{ID: "v1", Title: "First Video", Channel: "Chan A", Meta: "10K views", Duration: "12:34"},
+			{ID: "v2", Title: "Second Video", Channel: "Chan B", Meta: "5K views", Duration: "08:21"},
+			{ID: "v3", Title: "Third Video", Channel: "Chan C", Meta: "2K views", Duration: "04:15"},
+			{ID: "v4", Title: "Fourth Video", Channel: "Chan D", Meta: "1K views", Duration: "19:00"},
+		},
+	}
+	// Present once while typing (keyboard in t4) to verify S2: lastLive must drop t4 overlay quads
+	// so opening Options right after typing never flattens a ghost Options/KB card into t3.
+	typingView := *gridView
+	typingView.typing = true
+	if _, ok := d.tryGPUUI(scene{now: now, phase: "idle", ytapp: &typingView}, now); !ok || d.gpuUI.prof.lastPath != "ytapp" {
+		t.Fatalf("GPU YouTube grid (typing) failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if len(d.gpuUI.lastLive.frame.set1Quads) != 0 {
+		t.Fatalf("lastLive retained %d t4 keyboard quads", len(d.gpuUI.lastLive.frame.set1Quads))
+	}
+
+	optView := *gridView
+	optView.optionsOpen = true
+	optView.optionsScroll = 0
+	if _, ok := d.tryGPUUI(scene{now: now, phase: "idle", ytapp: &optView}, now); !ok || d.gpuUI.prof.lastPath != "ytapp" {
+		t.Fatalf("GPU YouTube Options (scroll=0) failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if d.gpuUI.texOwner[fxSlotFrozen] != fxOwnerFreeze || d.gpuUI.texOwner[fxSlotBlurB] != fxOwnerBlur {
+		t.Fatalf("expected t3=Freeze & t8=Blur behind YouTube Options, got t3=%v t8=%v",
+			d.gpuUI.texOwner[fxSlotFrozen], d.gpuUI.texOwner[fxSlotBlurB])
+	}
+	r.zmu.Lock()
+	optMax := r.ytZones.optMaxScroll
+	r.zmu.Unlock()
+	if optMax <= 0 {
+		t.Fatalf("Show 5 YouTube Options optMaxScroll = %d, want > 0", optMax)
+	}
+	fbOpt0 := readFB()
+
+	// M1 regression: toggling addonListening while Options is open must draw a crisp Mode B header
+	// pill at r.headerPillAt(pillScene) (top-center) on top of the dimmed/blurred Options backdrop.
+	pillScene := scene{now: now, phase: "idle", ytapp: &optView, addonListening: true}
+	if _, ok := d.tryGPUUI(pillScene, now); !ok {
+		t.Fatal("GPU YouTube Options with addonListening failed")
+	}
+	fbOptPill := readFB()
+	pillBox := r.headerPillAt(pillScene)
+	if pillBox.Empty() {
+		t.Fatal("headerPillAt returned empty rect for addonListening")
+	}
+	pillDiff := 0
+	for y := pillBox.Min.Y; y < pillBox.Max.Y; y++ {
+		for x := pillBox.Min.X; x < pillBox.Max.X; x++ {
+			if fbOpt0.RGBAAt(x, y) != fbOptPill.RGBAAt(x, y) {
+				pillDiff++
+			}
+		}
+	}
+	if pillDiff < 40 {
+		t.Fatalf("M1 regression: addonListening header pill %v did not render over GPU YouTube Options (diff=%d)", pillBox, pillDiff)
+	}
+
+	// Scroll to bottom of Options list and verify framebuffer list region shifts UP by exactly optMax px.
+	optScrolled := optView
+	optScrolled.optionsScroll = optMax
+	t1 := now.Add(200 * time.Millisecond)
+	if _, ok := d.tryGPUUI(scene{now: t1, phase: "idle", ytapp: &optScrolled}, t1); !ok || d.gpuUI.prof.lastPath != "ytapp" {
+		t.Fatalf("GPU YouTube Options (scrolled) failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	// Present once more past the 140 ms ease so settled scrolled pixels land in fb0.
+	t2 := t1.Add(200 * time.Millisecond)
+	if _, ok := d.tryGPUUI(scene{now: t2, phase: "idle", ytapp: &optScrolled}, t2); !ok {
+		t.Fatal("GPU YouTube Options settled frame failed")
+	}
+	fbOpt1 := readFB()
+	m := r.ytOptionsLayout()
+	absDiff := func(a, b int) int {
+		if a < b {
+			return b - a
+		}
+		return a - b
+	}
+	pxNear := func(a, b color.RGBA, tol int) bool {
+		return absDiff(int(a.R), int(b.R)) <= tol && absDiff(int(a.G), int(b.G)) <= tol && absDiff(int(a.B), int(b.B)) <= tol
+	}
+	matched, wrong, total, moved := 0, 0, 0, 0
+	for y := m.listView.Min.Y + 4; y < m.listView.Max.Y-optMax-4; y++ {
+		for x := m.listView.Min.X + 8; x < m.rowRight-8; x++ {
+			total++
+			p0, p1 := fbOpt0.RGBAAt(x, y), fbOpt1.RGBAAt(x, y)
+			if !pxNear(p0, p1, 4) {
+				moved++
+			}
+			if pxNear(fbOpt0.RGBAAt(x, y+optMax), p1, 4) {
+				matched++
+			}
+			if pxNear(fbOpt0.RGBAAt(x, y+optMax/2), p1, 4) {
+				wrong++
+			}
+		}
+	}
+	if moved < 500 || total == 0 || matched*100/total < 95 || matched <= wrong+1000 {
+		t.Fatalf("GPU YouTube Options scroll offset mismatch: moved=%d matched=%d/%d wrong=%d (optMax=%d)",
+			moved, matched, total, wrong, optMax)
 	}
 }

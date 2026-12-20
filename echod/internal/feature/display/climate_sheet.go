@@ -235,7 +235,9 @@ func (r *renderer) climateSheet(v *climateView, th dashboard.Theme) {
 	c := v.now
 	pal := r.palette(th)
 	fc := r.faces()
-	draw.Draw(r.dst, r.dst.Rect, image.NewUniform(color.RGBA{0, 0, 0, 150}), image.Point{}, draw.Over)
+	if !r.skipClimateScrim {
+		draw.Draw(r.dst, r.dst.Rect, image.NewUniform(color.RGBA{0, 0, 0, 150}), image.Point{}, draw.Over)
+	}
 
 	pad, gap := r.s(18), r.s(10)
 	titleH, subH, rowH, chipH, btnH := r.s(34), r.s(28), r.s(64), r.s(44), r.s(46)

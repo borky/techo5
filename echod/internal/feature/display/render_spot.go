@@ -94,6 +94,7 @@ type roundScene struct {
 	dashMode   config.DashboardMode
 	dash       dashboard.View
 	drawn      dashboard.Drawn
+	dashPath   string
 	dashScroll int
 	dashAdjust dashAdjusting
 

@@ -28,10 +28,26 @@ const (
 	nv12SWMaxQueue = 8
 )
 
+// align64Width rounds w up to a multiple of 64 bytes (clamped to [64, nv12SWMaxW]) so both
+// linear NV12 planes (Y: w*1 Bpp, UV: (w/2)*2 = w Bpp) have 64-byte-aligned row strides.
+// This avoids tiled-to-linear streaming texture BO under-allocation faults on tile-based GPUs
+// whose linear pitch aligns to 64 bytes while keeping the GPU's exact FitIn display aspect ratio.
+func align64Width(w int) int {
+	a := (w + 63) &^ 63
+	if a < 64 {
+		a = 64
+	}
+	if a > nv12SWMaxW {
+		a = nv12SWMaxW
+	}
+	return a
+}
+
 // nv12SWSize chooses the pinned NV12 frame dimensions for software decode on GPU:
-//   - Keep native upright source size (rounded down to even) when at most 1280x720 AND shrinking
-//     by no more than 2x per axis relative to the fitted screen size (avoids bilinear shimmering).
-//   - Otherwise scale in NV12 to the fitted upright dimensions (still zero RGB conversion or rotation).
+//   - Keep native upright source size (width aligned up to 64 bytes, height even) when at most
+//     1280x720 AND shrinking by no more than 2x per axis relative to the fitted screen size.
+//   - Otherwise scale in NV12 to the fitted upright dimensions (width aligned up to 64 bytes,
+//     still zero RGB conversion or rotation).
 //
 // Pinning the output size in ffmpeg's scale filter keeps frame sizes constant across adaptive
 // mid-stream resolution jumps (HLS/DASH 720p -> 1080p) so fixed-size pipe reads never desync.
@@ -47,9 +63,9 @@ func nv12SWSize(info Info, scr Screen) (bufW, bufH int, ok bool) {
 	srcW := max(even(int(math.Round(dw))), 2)
 	srcH := max(even(int(math.Round(dh))), 2)
 	if srcW <= nv12SWMaxW && srcH <= nv12SWMaxH && srcW <= fit.W*2 && srcH <= fit.H*2 {
-		return srcW, srcH, true
+		return align64Width(srcW), srcH, true
 	}
-	return fit.W, fit.H, true
+	return align64Width(fit.W), fit.H, true
 }
 
 // nv12SWSpec computes the GPU linear-NV12 crop and destination geometry for aspect on scr.

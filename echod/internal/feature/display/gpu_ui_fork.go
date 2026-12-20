@@ -185,6 +185,7 @@ const (
 	fxOwnerCamera
 	fxOwnerYTApp
 	fxOwnerBlur
+	fxOwnerFreeze
 )
 
 type gpuDrawerCloseState struct {
@@ -201,6 +202,10 @@ type gpuDrawerCloseState struct {
 	thumbX1   float32
 	thumbCol  color.RGBA
 	top       int
+	useFreeze bool
+	freezeKey string
+	freezeSeq uint64
+	underKey  string
 }
 
 type gpuRowListState struct {
@@ -283,6 +288,9 @@ type gpuUIState struct {
 	drawerBGGen         uint64
 	drawerBGUnderGen    uint64
 	drawerBGTop         int
+	drawerUsedFreeze    bool
+	drawerFreezeSeq     uint64
+	drawerFreezeUK      string
 	drawerLastTabAt     time.Time
 	drawerLastTab       int
 	drawerList          gpuRowListState
@@ -316,19 +324,22 @@ type gpuUIState struct {
 	forecastBaseOK    bool
 	forecastCanvasSeq uint64
 
-	turn     gpuTurnState
-	dash     gpuDashState
-	clock    gpuClockState
-	picker   gpuPickerState
-	library  gpuLibraryState
-	volume   gpuVolumeState
-	media    gpuMediaState
-	controls gpuControlsState
-	cam      gpuCameraState
-	ytapp    gpuYTAppState
-	blur     gpuBlurState
-	overlay  gpuOverlayState
-	prof     gpuProfState
+	turn        gpuTurnState
+	dash        gpuDashState
+	clock       gpuClockState
+	picker      gpuPickerState
+	library     gpuLibraryState
+	volume      gpuVolumeState
+	media       gpuMediaState
+	controls    gpuControlsState
+	cam         gpuCameraState
+	ytapp       gpuYTAppState
+	blur        gpuBlurState
+	freeze      gpuFreezeState
+	lastLive    gpuLastLiveFrame
+	lastLiveSeq uint64
+	overlay     gpuOverlayState
+	prof        gpuProfState
 }
 
 func (g *gpuUIState) markCanvasFresh(gen, seq uint64, slideOK bool) {
@@ -414,6 +425,7 @@ func (g *gpuUIState) claimSlot(slot uint32, owner fxTexOwner) {
 				g.drawerBGGen = 0
 			}
 		case fxOwnerDash:
+			g.clearLastLive("dash")
 			switch slot {
 			case fxSlotPage:
 				g.dash.bgGen = 0
@@ -451,16 +463,24 @@ func (g *gpuUIState) claimSlot(slot uint32, owner fxTexOwner) {
 		case fxOwnerControls:
 			if slot == fxTexChrome {
 				g.controls.gen = 0
+			} else if slot == fxSlotDrawer {
+				g.controls.climateGen = 0
 			}
 		case fxOwnerTurnVis:
 			g.turn.visGen = 0
 		case fxOwnerCamera:
 			g.cam.gen = 0
 		case fxOwnerYTApp:
+			if slot == fxSlotPage || slot == fxSlotStrip {
+				g.clearLastLive("ytapp")
+			}
 			g.invalidateYTAppSlot(slot)
 		case fxOwnerBlur:
 			g.blur.gen = 0
 			g.blur.key = ""
+		case fxOwnerFreeze:
+			g.freeze.gen = 0
+			g.freeze.key = ""
 		}
 	}
 	g.texOwner[slot] = owner
@@ -477,7 +497,13 @@ func (g *gpuUIState) releaseOwned(dev interface{ ReleaseFXTexture(uint32) }, slo
 }
 
 func (g *gpuUIState) resetDrawer(dev interface{ ReleaseFXTexture(uint32) }) {
-	g.resetBlur(dev)
+	if g.drawerUsedFreeze {
+		g.drawerUsedFreeze = false
+		g.drawerFreezeSeq = 0
+		g.drawerFreezeUK = ""
+		g.resetBlur(dev)
+		g.resetFreeze(dev)
+	}
 	g.drawerCanvasSeq = 0
 	g.drawerCanvasGen = 0
 	g.drawerSlideStart = time.Time{}
@@ -535,6 +561,9 @@ func (g *gpuUIState) resetForGen(dev any, gen uint64) {
 	g.sheetList.ring.invalidate()
 	g.drawerList.ring.invalidate()
 	g.drawerPanelGen, g.drawerBGGen, g.drawerCanvasGen, g.drawerCanvasSeq = 0, 0, 0, 0
+	g.drawerUsedFreeze = false
+	g.drawerFreezeSeq = 0
+	g.drawerFreezeUK = ""
 	g.weatherItemsOK, g.weatherBaseOK, g.forecastBaseOK = false, false, false
 	g.turn.reset()
 	g.turn.rbBaseOK = false
@@ -549,11 +578,14 @@ func (g *gpuUIState) resetForGen(dev any, gen uint64) {
 	g.invalidateYTAppSlot(fxSlotPage)
 	g.invalidateYTAppSlot(fxSlotStrip)
 	g.invalidateYTAppSlot(fxSlotDrawer)
+	g.invalidateYTAppSlot(fxSlotDrawerRow)
 	g.blur = gpuBlurState{}
+	g.freeze = gpuFreezeState{}
+	g.lastLive = gpuLastLiveFrame{}
 	g.drawerClose.active = false
 	g.volume.gen = 0
 	g.media.slideGen, g.media.saverGen, g.media.saverBaseOK, g.media.radarGen = 0, 0, false, 0
-	g.controls.gen = 0
+	g.controls.gen, g.controls.climateGen = 0, 0
 	g.cam.gen = 0
 	g.texOwner = [gpu.FXMaxTextures]fxTexOwner{}
 	g.clearCanvasFresh()
@@ -1200,42 +1232,39 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 	modeBHeader := s.headerShown()
 	modeBWanted := gpuOverlayActive(s) || modeBHeader
 	ukey := underKey(s, r.dst.Rect)
-	var useCanvasBG bool
+	var useCanvasBG, useFreezeBG bool
+	var freezeKey string
 	var slideDist, slideDur, slideRem, slideElapsed float32
 	var baseMode float32 = fxBaseModeT2
+	var baseProg uint32 = fxProgLayerBase
 	var baseReads uint32
 	dim0, dim1, dimDur := float32(1), float32(1), float32(0)
 	bgTop := 224
 
-	if modeBWanted {
-		d.gpuUI.drawerCanvasSeq = 0
-		d.gpuUI.drawerSlideStart = time.Time{}
-	} else if openingDrawer {
-		if d.gpuUI.shouldSlideDrawer(s, gen, d.dev.CanvasSeq(), true) {
-			d.gpuUI.drawerCanvasGen = gen
-			d.gpuUI.drawerCanvasSeq = d.dev.CanvasSeq()
-			d.gpuUI.drawerCanvasUK = ukey
-			d.gpuUI.drawerCanvasAt = now
-			d.gpuUI.drawerCanvasMin = s.now.Truncate(time.Minute)
-			d.gpuUI.drawerSlideStart = now
-			d.gpuUI.drawerSlideFull = float64(r.w - panel.Min.X)
-			d.gpuUI.clearCanvasFresh()
-			useCanvasBG = true
-			slideDist = float32(r.w - panel.Min.X)
-			slideDur = float32(fxDrawerSlideMs) / 1000.0
-			slideRem = slideDur
-			dim0, dim1, dimDur = 1, float32(1-underDim), slideDur
-		} else {
-			d.gpuUI.drawerCanvasSeq = 0
-			d.gpuUI.drawerSlideStart = time.Time{}
-		}
-	}
-	if !useCanvasBG {
-		if !modeBWanted && d.gpuUI.drawerCanvasGen == gen && d.gpuUI.drawerCanvasSeq != 0 &&
-			d.dev.CanvasSeq() == d.gpuUI.drawerCanvasSeq && d.gpuUI.drawerCanvasUK == ukey &&
-			!now.Before(d.gpuUI.drawerCanvasAt) && now.Sub(d.gpuUI.drawerCanvasAt) < 5*time.Second &&
-			s.now.Truncate(time.Minute) == d.gpuUI.drawerCanvasMin {
-			useCanvasBG = true
+	// On v2 helpers (Caps().ItemsToTex), opening the Drawer over a live GPU Dashboard flattens
+	// t0+t1 directly into t3 (<0.5 ms, 0 CPU redraw). Opening and closing slides animate over sharp
+	// t3 so the un-dim meets the live page seamlessly; once settled at peak dim, the backdrop uses
+	// the cached 1/4-res Kawase blur in t8.
+	var freezeSeq uint64
+	var freezeUK string
+	if liveSrc := drawerLiveSource(s); liveSrc != "" {
+		if snapKey, ok := d.snapshotLivePageToT3(gen, liveSrc); ok {
+			useFreezeBG = true
+			d.gpuUI.drawerUsedFreeze = true
+			freezeKey = snapKey
+			freezeSeq = d.gpuUI.freeze.liveSeq
+			// Capture the base page identity + dashPath once at freeze time so theme/view changes
+			// while Drawer is open skip the close slide instead of un-dimming a stale snapshot.
+			if d.gpuUI.drawerFreezeSeq != freezeSeq || d.gpuUI.drawerFreezeUK == "" {
+				d.gpuUI.drawerFreezeSeq = freezeSeq
+				d.gpuUI.drawerFreezeUK = ukey + "|p:" + s.dashPath
+			}
+			freezeUK = d.gpuUI.drawerFreezeUK
+			bgTop = d.gpuUI.freeze.top
+			if openingDrawer && s.drawerScroll == 0 && !s.press.on {
+				d.gpuUI.drawerSlideStart = now
+				d.gpuUI.drawerSlideFull = float64(r.w - panel.Min.X)
+			}
 			dim0, dim1 = float32(1-underDim), float32(1-underDim)
 			if !d.gpuUI.drawerSlideStart.IsZero() {
 				fullDur := float64(fxDrawerSlideMs) / 1000.0
@@ -1250,48 +1279,101 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 					d.gpuUI.drawerSlideStart = time.Time{}
 				}
 			}
-		} else {
-			d.gpuUI.drawerCanvasSeq = 0
-			d.gpuUI.drawerSlideStart = time.Time{}
-			underWindow := underFor
-			interacting := s.press.on ||
-				(!d.gpuUI.drawerList.anim.at.IsZero() && now.Sub(d.gpuUI.drawerList.anim.at) < 1500*time.Millisecond) ||
-				(!d.gpuUI.drawerLastTabAt.IsZero() && now.Sub(d.gpuUI.drawerLastTabAt) < 1500*time.Millisecond)
-			if interacting {
-				underWindow = 5 * time.Second
+			// Keep sharp t3 during the opening dim glide; switch to blurred t8 at peak dim once settled.
+			if slideDist == 0 && d.gpuUI.prepareKawaseBlur(d.dev, "drw3|"+snapKey, 4.0, 1<<fxSlotFrozen, r.w, r.h, 1.0) {
+				baseProg = fxProgBlurBase
+				baseReads = 1 << fxSlotBlurB
+			} else {
+				baseMode = fxBaseModeT3
+				baseReads = 1 << fxSlotFrozen
 			}
-			if r.under.gen == 0 || r.under.key != ukey || len(r.under.pix) != len(r.dst.Pix) ||
-				now.Before(r.under.at) || now.Sub(r.under.at) >= underWindow {
-				return 0, false
-			}
-			if d.gpuUI.drawerBGGen != gen || d.gpuUI.drawerBGUnderGen != r.under.gen ||
-				d.gpuUI.texOwner[fxSlotPageExtra] != fxOwnerDrawerBG {
-				var btop int
-				err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPageExtra, fxOwnerDrawerBG, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
-					copy(dst.Pix, r.under.pix)
-					btop = brightestRGBAFast(dst)
-					return 0, 0, true
-				})
-				if err != nil {
-					slog.Warn("gpu ui: drawer backdrop surface paint failed", "err", err)
-					return 0, false
-				}
-				d.gpuUI.drawerBGGen = gen
-				d.gpuUI.drawerBGUnderGen = r.under.gen
-				d.gpuUI.drawerBGTop = btop
-			}
-			bgTop = d.gpuUI.drawerBGTop
-			baseMode = fxBaseModeT2
-			baseReads = 1 << fxSlotPageExtra
 		}
 	}
-	if useCanvasBG {
-		baseMode = fxBaseModeCanvas
-		baseReads = 0
+
+	if !useFreezeBG {
+		if modeBWanted {
+			d.gpuUI.drawerCanvasSeq = 0
+			d.gpuUI.drawerSlideStart = time.Time{}
+		} else if openingDrawer {
+			if d.gpuUI.shouldSlideDrawer(s, gen, d.dev.CanvasSeq(), true) {
+				d.gpuUI.drawerCanvasGen = gen
+				d.gpuUI.drawerCanvasSeq = d.dev.CanvasSeq()
+				d.gpuUI.drawerCanvasUK = ukey
+				d.gpuUI.drawerCanvasAt = now
+				d.gpuUI.drawerCanvasMin = s.now.Truncate(time.Minute)
+				d.gpuUI.drawerSlideStart = now
+				d.gpuUI.drawerSlideFull = float64(r.w - panel.Min.X)
+				d.gpuUI.clearCanvasFresh()
+				useCanvasBG = true
+				slideDist = float32(r.w - panel.Min.X)
+				slideDur = float32(fxDrawerSlideMs) / 1000.0
+				slideRem = slideDur
+				dim0, dim1, dimDur = 1, float32(1-underDim), slideDur
+			} else {
+				d.gpuUI.drawerCanvasSeq = 0
+				d.gpuUI.drawerSlideStart = time.Time{}
+			}
+		}
+		if !useCanvasBG {
+			if !modeBWanted && d.gpuUI.drawerCanvasGen == gen && d.gpuUI.drawerCanvasSeq != 0 &&
+				d.dev.CanvasSeq() == d.gpuUI.drawerCanvasSeq && d.gpuUI.drawerCanvasUK == ukey &&
+				!now.Before(d.gpuUI.drawerCanvasAt) && now.Sub(d.gpuUI.drawerCanvasAt) < 5*time.Second &&
+				s.now.Truncate(time.Minute) == d.gpuUI.drawerCanvasMin {
+				useCanvasBG = true
+				dim0, dim1 = float32(1-underDim), float32(1-underDim)
+				if !d.gpuUI.drawerSlideStart.IsZero() {
+					fullDur := float64(fxDrawerSlideMs) / 1000.0
+					elapsed := now.Sub(d.gpuUI.drawerSlideStart).Seconds()
+					if elapsed >= 0 && elapsed < fullDur-0.012 {
+						slideElapsed = float32(elapsed)
+						slideDist = float32(d.gpuUI.drawerSlideFull)
+						slideDur = float32(fullDur)
+						slideRem = float32(fullDur - elapsed)
+						dim0, dim1, dimDur = 1, float32(1-underDim), slideDur
+					} else {
+						d.gpuUI.drawerSlideStart = time.Time{}
+					}
+				}
+			} else {
+				d.gpuUI.drawerCanvasSeq = 0
+				d.gpuUI.drawerSlideStart = time.Time{}
+				underWindow := underFor
+				interacting := s.press.on ||
+					(!d.gpuUI.drawerList.anim.at.IsZero() && now.Sub(d.gpuUI.drawerList.anim.at) < 1500*time.Millisecond) ||
+					(!d.gpuUI.drawerLastTabAt.IsZero() && now.Sub(d.gpuUI.drawerLastTabAt) < 1500*time.Millisecond)
+				if interacting {
+					underWindow = 5 * time.Second
+				}
+				if r.under.gen == 0 || r.under.key != ukey || len(r.under.pix) != len(r.dst.Pix) ||
+					now.Before(r.under.at) || now.Sub(r.under.at) >= underWindow {
+					return 0, false
+				}
+				if d.gpuUI.drawerBGGen != gen || d.gpuUI.drawerBGUnderGen != r.under.gen ||
+					d.gpuUI.texOwner[fxSlotPageExtra] != fxOwnerDrawerBG {
+					var btop int
+					err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPageExtra, fxOwnerDrawerBG, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+						copy(dst.Pix, r.under.pix)
+						btop = brightestRGBAFast(dst)
+						return 0, 0, true
+					})
+					if err != nil {
+						slog.Warn("gpu ui: drawer backdrop surface paint failed", "err", err)
+						return 0, false
+					}
+					d.gpuUI.drawerBGGen = gen
+					d.gpuUI.drawerBGUnderGen = r.under.gen
+					d.gpuUI.drawerBGTop = btop
+				}
+				bgTop = d.gpuUI.drawerBGTop
+				baseMode = fxBaseModeT2
+				baseReads = 1 << fxSlotPageExtra
+			}
+		}
+		if useCanvasBG {
+			baseMode = fxBaseModeCanvas
+			baseReads = 0
+		}
 	}
-	// Keep the drawer backdrop sharp to match CPU refreshes of r.under (no sharp/blurred flicker).
-	// The v2 1/4-res 2-pass Kawase modal blur pipeline (gpu_blur_fork.go) stays ready for static modals.
-	const baseProg uint32 = fxProgLayerBase
 
 	// Build or incrementally update premultiplied drawer panel chrome in dedicated slot t4.
 	sk := skin()
@@ -1499,6 +1581,10 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 		thumbX1:   float32(list.Max.X - r.s(10) + int(r.sk()*4)),
 		thumbCol:  lerp(dim, cream, 0.2),
 		top:       max(bgTop, d.gpuUI.drawerPanelTop, dl.ring.top),
+		useFreeze: useFreezeBG,
+		freezeKey: freezeKey,
+		freezeSeq: freezeSeq,
+		underKey:  freezeUK,
 	}
 	next := 500 * time.Millisecond
 	if nextCap > 0 && nextCap < next {
@@ -1516,9 +1602,16 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 	return next, true
 }
 
+func drawerLiveSource(s scene) string {
+	if s.showDash && s.drawn.Version > 0 && !s.dashSheetUp() && !s.dashKbd.up && s.dashAdjust.entity == "" {
+		return "dash"
+	}
+	return ""
+}
+
 func (d *Display) canStartDrawerClose(s scene, now time.Time) bool {
-	if d.dev == nil || d.r == nil || s.showDrawer || s.showSheet || s.showDash || s.press.on ||
-		!gpuSlideBackdropOK(s) || gpuOverlayActive(s) || s.headerShown() ||
+	if d.dev == nil || d.r == nil || s.showDrawer || s.showSheet || s.press.on ||
+		gpuTakeoverBlocked(s) || gpuOverlayActive(s) || s.headerShown() ||
 		cueLit(s.cue) || d.r.rainbow.Busy() {
 		return false
 	}
@@ -1529,6 +1622,19 @@ func (d *Display) canStartDrawerClose(s scene, now time.Time) bool {
 		return false
 	}
 	ukey := underKey(s, d.r.dst.Rect)
+	if g.drawerClose.useFreeze {
+		liveSrc := drawerLiveSource(s)
+		if liveSrc == "" || (ukey+"|p:"+s.dashPath) != g.drawerClose.underKey ||
+			g.freeze.gen != g.progGen || g.freeze.source != liveSrc ||
+			g.freeze.liveSeq != g.drawerClose.freezeSeq || g.freeze.key != g.drawerClose.freezeKey ||
+			g.texOwner[fxSlotFrozen] != fxOwnerFreeze {
+			return false
+		}
+		return true
+	}
+	if s.showDash || !gpuSlideBackdropOK(s) {
+		return false
+	}
 	return g.drawerCanvasGen == g.progGen && g.drawerCanvasSeq != 0 &&
 		d.dev.CanvasSeq() == g.drawerCanvasSeq && g.drawerCanvasUK == ukey &&
 		!now.Before(g.drawerCanvasAt) && now.Sub(g.drawerCanvasAt) < 5*time.Second &&
@@ -1536,7 +1642,7 @@ func (d *Display) canStartDrawerClose(s scene, now time.Time) bool {
 }
 
 // tryGPUDrawerClose animates a 100 ms 60 fps slide-out of the cached drawer panel (t4/t5) back
-// off-screen right while smoothly un-dimming the preserved base page in canvas_tex.
+// off-screen right while smoothly un-dimming the preserved sharp base page in canvas_tex or t3.
 func (d *Display) tryGPUDrawerClose(s scene, now time.Time) (time.Duration, bool) {
 	if !d.canStartDrawerClose(s, now) {
 		return 0, false
@@ -1571,9 +1677,21 @@ func (d *Display) tryGPUDrawerClose(s scene, now time.Time) (time.Duration, bool
 		sdfQuads = append(sdfQuads, sdfThumbItem(dc.thumbX0+shiftX, dc.thumbX1+shiftX, dc.thumbCol, fxSDFFlagSlide))
 	}
 
+	// Un-dim against sharp t3 (switching from blurred t8 at the dimmed start of the close slide)
+	// so the final un-dimmed frame meets the live sharp dashboard seamlessly.
+	baseProg := fxProgLayerBase
+	baseMode := fxBaseModeCanvas
+	var baseReads uint32
+	if dc.useFreeze {
+		baseMode = fxBaseModeT3
+		baseReads = 1 << fxSlotFrozen
+	}
+
 	rem := fullDur - elapsed
 	_, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseMode:     fxBaseModeCanvas,
+		baseProg:     baseProg,
+		baseMode:     baseMode,
+		baseReads:    baseReads,
 		dim0:         float32(1 - underDim),
 		dim1:         1,
 		dimDur:       float32(fullDur),

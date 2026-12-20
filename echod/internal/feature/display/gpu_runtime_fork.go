@@ -745,13 +745,15 @@ type gpuLayerFrame struct {
 	// Optional Set 2 analytic SDF shapes (thumb, press tint, dashboard handle).
 	sdfQuads [][12]float32
 
-	everyMs     uint32
-	untilMs     uint32
-	baseTop     int
-	portalPill  image.Rectangle
-	clearAlerts bool
-	forceHeader bool
-	ytappActive bool
+	everyMs             uint32
+	untilMs             uint32
+	baseTop             int
+	portalPill          image.Rectangle
+	clearAlerts         bool
+	forceHeader         bool
+	ytappActive         bool
+	snapshotSource      string // optional ("dash" or "ytapp") to retain settled frame for v2 t3 flatten
+	snapshotDropSDFTail int    // trailing SDF quads (e.g. tile press tint) excluded from snapshot
 }
 
 func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (time.Duration, bool) {
@@ -760,6 +762,34 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 	if gpuOverlayActive(s) || f.forceHeader {
 		if d.gpuUI.ensureOverlayProgram(d.dev) == 0 {
 			return 0, false
+		}
+	}
+	// Capture the clean live snapshot BEFORE critical-notification pulse replaces f.sdfQuads,
+	// excluding transient press-tint quads and any t4/t5 overlay quads (e.g. YouTube keyboard)
+	// that an overlay modal will overwrite.
+	var snap gpuLayerFrame
+	if f.snapshotSource != "" {
+		snap = f
+		snap.fromScroll = float64(f.toScroll)
+		snap.scrollDur = 0
+		snap.slideDistX = 0
+		snap.slideDur = 0
+		snap.slideElapsed = 0
+		snap.dim0 = 1
+		snap.dim1 = 1
+		snap.dimDur = 0
+		snap.set0Quads = append([][12]float32(nil), f.set0Quads...)
+		const overlaySlots = (1 << fxSlotDrawer) | (1 << fxSlotDrawerRow)
+		if (f.set1Reads & overlaySlots) != 0 {
+			snap.set1Prog, snap.set1Reads, snap.set1Quads = 0, 0, nil
+		} else {
+			snap.set1Quads = append([][12]float32(nil), f.set1Quads...)
+		}
+		keepSDF := len(f.sdfQuads) - f.snapshotDropSDFTail
+		if keepSDF > 0 {
+			snap.sdfQuads = append([][12]float32(nil), f.sdfQuads[:keepSDF]...)
+		} else {
+			snap.sdfQuads = nil
 		}
 	}
 	// When a critical notification is pulsing, paint the pulsing red screen wash as a full-screen
@@ -815,5 +845,16 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 	if baseProg == 0 {
 		baseProg = fxProgLayerBase
 	}
-	return d.presentFXModeB(s, gen, baseProg, baseParams, f.baseReads, everyMs, untilMs, f.baseTop, f.portalPill, f.clearAlerts, f.forceHeader, f.ytappActive)
+	nextCap, ok := d.presentFXModeB(s, gen, baseProg, baseParams, f.baseReads, everyMs, untilMs, f.baseTop, f.portalPill, f.clearAlerts, f.forceHeader, f.ytappActive)
+	if ok && f.snapshotSource != "" {
+		d.gpuUI.lastLiveSeq++
+		d.gpuUI.lastLive = gpuLastLiveFrame{
+			valid:  true,
+			seq:    d.gpuUI.lastLiveSeq,
+			gen:    gen,
+			source: f.snapshotSource,
+			frame:  snap,
+		}
+	}
+	return nextCap, ok
 }

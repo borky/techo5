@@ -143,6 +143,8 @@ func gpuProfSceneTag(s scene) (page string, flags string) {
 		page = "deck"
 	case s.showAlert:
 		page = "alert"
+	case s.ytapp != nil:
+		page = "ytapp"
 	case s.eq != nil:
 		page = "eq_" + s.eq.style
 	case s.showDash:

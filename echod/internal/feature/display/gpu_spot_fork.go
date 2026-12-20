@@ -6,25 +6,31 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	"math"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 )
 
-// Fork-only P2.12 Echo Spot (480x480 round display) GPU UI accelerator:
+// Fork-only P2.12 + P3 Echo Spot (480x480 round display) GPU UI accelerator:
 //   - Slot 0 (fxSpotProgCue, FXPresent): 60 fps circular Cue Rim (listening breath, thinking
 //     90-deg sweeping arc, replying steady, night clock soft red rim) over cached canvas_tex.
 //   - Slot 1 (fxSpotProgTurn, FXPresent): 60 fps round Turn visualizers (Bars, Orb, Wave with
-//     Spot's 0.22 horizontal ends fade) over direct-paint hole-punched t0 (ground + rim + circular
-//     words) and 128-byte 32x1 t1 bands texture.
+//     Spot's 0.22 horizontal ends fade) + live listening/thinking circular rim over hole-punched
+//     t0 (ground + static rim + circular words) and 128-byte 32x1 t1 bands texture.
+//   - Slot 2 (fxSpotProgScroll, FXPresent): 60 fps smooth scrolling for Spot Settings cards and
+//     Spot Drawn Dashboard over hole-punched t0 (static chrome / background + rim) and hole-punched
+//     t1 (scrollable content strip with edge fades, scrollbar thumb, and optional rim mask).
 //
 // Zero vendor assumptions: runs on any GLES 2.0 helper (including clamped Mesa llvmpipe).
 
 const (
-	fxSpotProgCue  uint32 = 0
-	fxSpotProgTurn uint32 = 1
+	fxSpotProgCue    uint32 = 0
+	fxSpotProgTurn   uint32 = 1
+	fxSpotProgScroll uint32 = 2
 
 	fxSpotTexPage  uint32 = 0
 	fxSpotTexBands uint32 = 1
@@ -261,22 +267,145 @@ vec3 fx(vec2 c) {
 }
 `
 
+// fxSpotScrollShader scrolls a premultiplied content strip (t1) vertically inside a viewport box
+// over cached round chrome/backdrop (t0) with 140 ms cubic easing, top/bottom edge fades, optional
+// circular rim masking (so baked rim pixels in t0 stay on top), and a round-face circular arc
+// scrollbar matching CPU scrollHintsOver.
+//
+//	p[0] = (fromScroll, toScroll, durSec, maxScroll)
+//	p[1] = (listX0, listY0, listX1, listY1)
+//	p[2] = (stripW, stripH, fadePx, thumbArcRad) -- thumbArcRad > 0 draws the round arc scrollbar
+//	p[3] = (arcRadius, halfStroke, 0, rimClipR)  -- rimClipR > 0 masks strip strictly to r < rimClipR
+//	p[4] = (thumbR, thumbG, thumbB, 0)
+//	p[5] = (trackR, trackG, trackB, 0)
+const fxSpotScrollShader = `
+vec3 fx(vec2 c) {
+	vec3 col = texture2D(t0, c / csize).rgb;
+	float dur = p[0].z;
+	float t = dur > 0.001 ? clamp(since / dur, 0.0, 1.0) : 1.0;
+	float u = 1.0 - t;
+	float scroll = mix(p[0].x, p[0].y, 1.0 - u * u * u);
+	vec4 list = p[1];
+	bool inList = c.x >= list.x && c.x < list.z && c.y >= list.y && c.y < list.w;
+	if (inList && !(p[3].w > 0.5 && length(c - csize * 0.5) >= p[3].w)) {
+		float sy = (c.y - list.y) + scroll;
+		float sh = max(p[2].y, 1.0);
+		if (sy >= 0.0 && sy < sh) {
+			vec2 suv = vec2((c.x - list.x) / max(p[2].x, 1.0), sy / sh);
+			vec4 fg = texture2D(t1, suv);
+			float fadePx = p[2].z;
+			float vis = 1.0;
+			if (fadePx > 0.5) {
+				if (scroll > 0.5) {
+					vis *= clamp((c.y - list.y) / fadePx, 0.0, 1.0);
+				}
+				if (scroll < p[0].w - 0.5) {
+					vis *= clamp((list.w - c.y) / fadePx, 0.0, 1.0);
+				}
+			}
+			fg *= vis;
+			col = clamp(fg.rgb + col * (1.0 - fg.a), 0.0, 1.0);
+		}
+	}
+	if (p[0].w > 0.5 && p[2].w > 0.001) {
+		vec2 d = c - csize * 0.5;
+		float rr = length(d);
+		float arcR = p[3].x;
+		float halfW = p[3].y;
+		float dr = abs(rr - arcR);
+		if (dr < halfW + 1.0 && d.x > 0.0) {
+			float ang = atan(d.y, d.x);
+			float a0 = -0.78539816;
+			float a1 = 0.78539816;
+			float span = 1.57079633;
+			float covR = clamp(halfW + 0.5 - dr, 0.0, 1.0);
+			if (ang >= a0 - 0.015 && ang <= a1 + 0.015) {
+				float covA = clamp(min(ang - a0, a1 - ang) * arcR + 0.5, 0.0, 1.0);
+				col = mix(col, p[5].rgb, covR * covA);
+			}
+			float th = p[2].w;
+			float at = a0 + (span - th) * clamp(scroll / p[0].w, 0.0, 1.0);
+			if (ang >= at - 0.015 && ang <= at + th + 0.015) {
+				float covT = clamp(min(ang - at, (at + th) - ang) * arcR + 0.5, 0.0, 1.0);
+				col = mix(col, p[4].rgb, covR * covT);
+			}
+		}
+	}
+	return col;
+}
+`
+
+type spotTexOwner uint8
+
+const (
+	spotOwnerNone spotTexOwner = iota
+	spotOwnerTurn
+	spotOwnerSheet
+	spotOwnerDash
+)
+
 type gpuSpotState struct {
 	progGen  uint64
 	disabled uint64
 	cueOK    bool
 	turnOK   bool
+	scrollOK bool
+
+	owner spotTexOwner
 
 	cueBaseOK  bool
 	cueBaseKey string
 	cueSeq     uint64
 	cueTop     int
 
-	turnGen   uint64
-	turnKey   string
-	turnTop   int
-	bandsImg  *image.RGBA
-	turnOwned bool
+	turnGen  uint64
+	turnKey  string
+	turnTop  int
+	bandsImg *image.RGBA
+
+	sheetGen      uint64
+	sheetBgKey    string
+	sheetStripKey string
+	sheetStripH   int
+	sheetMax      int
+	sheetTop      int
+	sheetChromeZ  []zone
+	sheetRowZ     []zone
+	sheetScroll   int
+	sheetFrom     float64
+	sheetAnimAt   time.Time
+	sheetAnimDur  float64
+	sheetAnimKey  string
+
+	dashGen        uint64
+	dashBgKey      string
+	dashStripKey   string
+	dashStripH     int
+	dashContent    int
+	dashMax        int
+	dashTop        int
+	dashTiles      []dashTile
+	dashRefusedGen uint64
+	dashRefusedKey string
+	dashScroll     int
+	dashFrom       float64
+	dashAnimAt     time.Time
+	dashAnimDur    float64
+	dashAnimKey    string
+}
+
+func (g *gpuSpotState) claimOwner(owner spotTexOwner) {
+	if g.owner != owner && g.owner != spotOwnerNone {
+		switch g.owner {
+		case spotOwnerTurn:
+			g.turnGen, g.turnKey = 0, ""
+		case spotOwnerSheet:
+			g.sheetGen, g.sheetBgKey, g.sheetStripKey = 0, "", ""
+		case spotOwnerDash:
+			g.dashGen, g.dashBgKey, g.dashStripKey = 0, "", ""
+		}
+	}
+	g.owner = owner
 }
 
 func (g *gpuSpotState) ensurePrograms(dev interface {
@@ -296,7 +425,11 @@ func (g *gpuSpotState) ensurePrograms(dev interface {
 			return 0
 		}
 	}
-	g.progGen, g.cueOK, g.turnOK, g.cueBaseOK, g.turnGen, g.turnOwned = 0, false, false, false, 0, false
+	g.progGen, g.cueOK, g.turnOK, g.scrollOK, g.cueBaseOK = 0, false, false, false, false
+	g.owner = spotOwnerNone
+	g.turnGen, g.turnKey = 0, ""
+	g.sheetGen, g.sheetBgKey, g.sheetStripKey = 0, "", ""
+	g.dashGen, g.dashBgKey, g.dashStripKey, g.dashRefusedGen, g.dashRefusedKey = 0, "", "", 0, ""
 	if err := dev.SetFXProgram(fxSpotProgCue, gpu.FXPresent, fxSpotCueShader); err != nil {
 		slog.Warn("gpu spot: cue shader failed; using CPU", "err", err)
 	} else {
@@ -307,7 +440,12 @@ func (g *gpuSpotState) ensurePrograms(dev interface {
 	} else {
 		g.turnOK = true
 	}
-	if !g.cueOK && !g.turnOK {
+	if err := dev.SetFXProgram(fxSpotProgScroll, gpu.FXPresent, fxSpotScrollShader); err != nil {
+		slog.Warn("gpu spot: scroll shader failed; using CPU", "err", err)
+	} else {
+		g.scrollOK = true
+	}
+	if !g.cueOK && !g.turnOK && !g.scrollOK {
 		g.disabled = gen
 		return 0
 	}
@@ -315,11 +453,14 @@ func (g *gpuSpotState) ensurePrograms(dev interface {
 	return gen
 }
 
-func (g *gpuSpotState) resetTurn(dev interface{ ReleaseFXTexture(uint32) }) {
-	if !g.turnOwned && g.turnGen == 0 {
+func (g *gpuSpotState) resetTextures(dev interface{ ReleaseFXTexture(uint32) }) {
+	if g.owner == spotOwnerNone && g.turnGen == 0 && g.sheetGen == 0 && g.dashGen == 0 {
 		return
 	}
-	g.turnGen, g.turnKey, g.turnOwned = 0, "", false
+	g.owner = spotOwnerNone
+	g.turnGen, g.turnKey = 0, ""
+	g.sheetGen, g.sheetBgKey, g.sheetStripKey, g.sheetChromeZ, g.sheetRowZ = 0, "", "", nil, nil
+	g.dashGen, g.dashBgKey, g.dashStripKey, g.dashTiles = 0, "", "", nil
 	if dev != nil {
 		dev.ReleaseFXTexture(fxSpotTexPage)
 		dev.ReleaseFXTexture(fxSpotTexBands)
@@ -351,7 +492,41 @@ func gpuSpotTurnBlocked(s roundScene) bool {
 		s.addonPage != nil
 }
 
-// tryGPUSpot drives Echo Spot's 60 fps circular Cue rim and Bars/Orb/Wave turn visualizers on GPU.
+func gpuSpotSheetBlocked(s roundScene) bool {
+	return !s.sheetOpen || s.sheetGrid || s.sheet.st.picker != "" || s.press.on ||
+		s.phase != "idle" || s.cue != "" || s.muted || s.cameraLive || s.listening ||
+		s.addonListening || s.showVideo || s.nightClockFace() || s.call.Phase != phone.Idle ||
+		s.ringing.any() || s.pin.open || s.setupAsking || s.portal != nil || s.showVideoAsk ||
+		s.firstRunUp || s.announceRecording || (s.showNotification && !s.showCamera) ||
+		s.showReminder || s.showAnnouncement || (s.showAlert && !s.showCamera) ||
+		s.btPairing || s.notifyPulse > 0 || s.photoHide != nil
+}
+
+func gpuSpotDashBlocked(s roundScene) bool {
+	return !s.showDash || s.dashMode != config.DashboardDrawn || s.dashAdjust.entity != "" ||
+		s.sheetOpen || s.menuOpen || s.press.on || s.phase != "idle" || s.cue != "" ||
+		s.muted || s.cameraLive || s.listening || s.addonListening || s.showCamera ||
+		s.showVideo || s.showVolume || s.eq != nil || s.addonPage != nil || s.nightClockFace() ||
+		s.call.Phase != phone.Idle || s.ringing.any() || s.pin.open || s.setupAsking ||
+		s.portal != nil || s.showVideoAsk || s.firstRunUp || s.announceRecording ||
+		s.showNotification || s.showReminder || s.showAnnouncement || s.showAlert ||
+		s.btPairing || s.notifyPulse > 0 || s.photoHide != nil
+}
+
+// spotKeepTexOnPress reports whether press.on is the ONLY reason the scrollable Spot Settings or
+// Dashboard GPU path skipped this frame — keeping t0/t1 hot eliminates a full repaint hitch when
+// a press turns into a drag.
+func spotKeepTexOnPress(s roundScene) bool {
+	if !s.press.on {
+		return false
+	}
+	s2 := s
+	s2.press.on = false
+	return !gpuSpotSheetBlocked(s2) || !gpuSpotDashBlocked(s2)
+}
+
+// tryGPUSpot drives Echo Spot's 60 fps circular Cue rim, Bars/Orb/Wave turn visualizers, and
+// smooth scrolling for Settings cards and Drawn Dashboard on the GPU.
 func (d *Display) tryGPUSpot(s roundScene, now time.Time) (time.Duration, bool) {
 	if d.dev == nil || d.r == nil || len(d.shots) > 0 {
 		d.gpuSpot.cueBaseOK = false
@@ -363,8 +538,36 @@ func (d *Display) tryGPUSpot(s roundScene, now time.Time) (time.Duration, bool) 
 	if next, ok := d.tryGPUSpotTurnVis(s, now); ok {
 		return next, true
 	}
-	d.gpuSpot.resetTurn(d.dev)
+	if next, ok := d.tryGPUSpotSheetScroll(s, now); ok {
+		return next, true
+	}
+	if next, ok := d.tryGPUSpotDashScroll(s, now); ok {
+		return next, true
+	}
+	if !spotKeepTexOnPress(s) {
+		d.gpuSpot.resetTextures(d.dev)
+	}
 	return 0, false
+}
+
+func (d *Display) clearSpotTransientTaps() {
+	r := d.r
+	r.callDrawn, r.artDrawn = false, false
+	r.clearAlertTaps()
+	r.clearCameraSoundTap()
+	r.publishCameraTaps()
+	r.setCaptionsAt(image.Rectangle{})
+	r.addonForget(&r.addon, true, true)
+	r.addonForgetFace(&r.addon, true)
+	r.seekBars.begin()
+	r.seekBars.publish()
+	r.zmu.Lock()
+	r.videoZones = nil
+	r.secrets = r.secrets[:0]
+	r.zmu.Unlock()
+	d.mu.Lock()
+	d.callShown = false
+	d.mu.Unlock()
 }
 
 func (d *Display) tryGPUSpotCue(s roundScene, now time.Time) (time.Duration, bool) {
@@ -376,7 +579,7 @@ func (d *Display) tryGPUSpotCue(s roundScene, now time.Time) (time.Duration, boo
 	if gen == 0 || !d.gpuSpot.cueOK {
 		return 0, false
 	}
-	d.gpuSpot.resetTurn(d.dev)
+	d.gpuSpot.resetTextures(d.dev)
 
 	key := fmt.Sprintf("scue|%d|%s|%s|%s|%.3f|%v|%v|%v|%p|%p|%s|%s|%s|%v|%v",
 		s.now.Unix(), s.cue, s.heard, s.reply, s.said, s.nightClockFace(),
@@ -481,7 +684,8 @@ func (d *Display) tryGPUSpotTurnVis(s roundScene, now time.Time) (time.Duration,
 		styleTag, s.phase, s.heard, s.reply, s.failed, s.said, s.eq.night, s.linkDown, s.noIdleRing,
 		r.faceKey(), screenLang(), r.textSize, timerSig)
 
-	if d.gpuSpot.turnGen != gen || d.gpuSpot.turnKey != bgKey || !d.gpuSpot.turnOwned {
+	if d.gpuSpot.turnGen != gen || d.gpuSpot.turnKey != bgKey || d.gpuSpot.owner != spotOwnerTurn {
+		d.gpuSpot.claimOwner(spotOwnerTurn)
 		_, err := d.dev.PaintFXSurface(fxSpotTexPage, side, side, image.Rect(0, 0, side, side), false, true, func(dst *image.RGBA) (int, int, bool) {
 			origDst := r.dst
 			r.dst = dst
@@ -526,7 +730,6 @@ func (d *Display) tryGPUSpotTurnVis(s roundScene, now time.Time) (time.Duration,
 		}
 		d.gpuSpot.turnGen = gen
 		d.gpuSpot.turnKey = bgKey
-		d.gpuSpot.turnOwned = true
 	}
 
 	if d.gpuSpot.bandsImg == nil {
@@ -636,25 +839,412 @@ func (d *Display) tryGPUSpotTurnVis(s roundScene, now time.Time) (time.Duration,
 	}
 	// Mirror roundRenderer.draw(s) tap-state cleanup so stale clock/camera/caption hit targets
 	// cannot intercept taps during a GPU turn frame.
-	r.callDrawn, r.artDrawn = false, false
-	r.clearAlertTaps()
-	r.clearCameraSoundTap()
-	r.publishCameraTaps()
-	r.setCaptionsAt(image.Rectangle{})
-	r.addonForget(&r.addon, true, true)
-	r.addonForgetFace(&r.addon, true)
-	r.seekBars.begin()
-	r.seekBars.publish()
-	r.zmu.Lock()
-	r.videoZones = nil
-	r.secrets = r.secrets[:0]
-	r.zmu.Unlock()
-	d.mu.Lock()
-	d.callShown = false
-	d.mu.Unlock()
+	d.clearSpotTransientTaps()
 	d.gpuSpot.cueBaseOK = false
 	if s.phase == "lingering" && s.eq.quiet {
 		return time.Until(now.Truncate(idleFrame).Add(idleFrame)), true
 	}
 	return nextWait, true
+}
+
+func spotScrollStep(animKey *string, from *float64, to *int, at *time.Time, dur *float64, key string, scroll int, dragging bool, now time.Time) (fromVal float64, durSec float32, everyMs, untilMs uint32) {
+	if *animKey != key {
+		*animKey = key
+		*from = float64(scroll)
+		*to = scroll
+		*at = time.Time{}
+		*dur = 0
+		return float64(scroll), 0, 0, 0
+	}
+	if dragging {
+		*from = float64(scroll)
+		*to = scroll
+		*at = time.Time{}
+		*dur = 0
+		return float64(scroll), 0, 0, 0
+	}
+	if scroll != *to {
+		cur := float64(*to)
+		if !at.IsZero() && *dur > 0 {
+			el := now.Sub(*at).Seconds()
+			if el >= 0 && el < *dur {
+				u := 1 - el / *dur
+				cur = *from + (float64(*to)-*from)*(1-u*u*u)
+			}
+		}
+		*from = cur
+		*to = scroll
+		*at = now
+		*dur = 0.140
+		return cur, 0.140, 16, 240
+	}
+	if !at.IsZero() && *dur > 0 {
+		el := now.Sub(*at).Seconds()
+		if el >= 0 && el < *dur-0.010 {
+			rem := *dur - el
+			u := 1 - el / *dur
+			cur := *from + (float64(*to)-*from)*(1-u*u*u)
+			return cur, float32(rem), 16, uint32(rem*1000) + 100
+		}
+		*at = time.Time{}
+		*dur = 0
+	}
+	return float64(scroll), 0, 0, 0
+}
+
+func spotMaxTex(dev any) int {
+	mx := 2048
+	if capper, ok := dev.(interface{ GPUCaps() gpu.Caps }); ok {
+		if m := int(capper.GPUCaps().MaxTexSize); m > 0 {
+			mx = m
+		}
+	}
+	return mx
+}
+
+// tryGPUSpotSheetScroll accelerates Echo Spot's scrollable Settings category card on GPU at 60 fps
+// (1:1 fingertip tracking while dragging, 140 ms cubic glide on step changes).
+func (d *Display) tryGPUSpotSheetScroll(s roundScene, now time.Time) (time.Duration, bool) {
+	if gpuSpotSheetBlocked(s) || d.r.packOverViewFor(s) != nil {
+		return 0, false
+	}
+	gen := d.gpuSpot.ensurePrograms(d.dev)
+	if gen == 0 || !d.gpuSpot.scrollOK {
+		return 0, false
+	}
+	r := d.r
+	r.useFont()
+	v := categoryCard(s.sheet)
+	if len(v.rows) == 0 {
+		return 0, false
+	}
+	card := image.Rect(spotCardLeft, 0, spotCardRight, side)
+	list := image.Rect(spotCardLeft, spotListTop, spotCardRight, spotListBottom)
+	totalH := r.rowsHeight(card, v.rows)
+	if totalH <= 0 || totalH > spotMaxTex(d.dev) {
+		return 0, false
+	}
+	maxScroll := max(totalH-list.Dy(), 0)
+	scroll := min(max(v.scroll, 0), maxScroll)
+
+	styleKey := fmt.Sprintf("ssheet|%v|%v|%v|%v|%v|%v|%v|%s|%d",
+		walnut, amber, cream, dim, ember, dark(), r.faceKey(), screenLang(), r.textSize)
+	bgKey := fmt.Sprintf("%s|%s|%s", styleKey, v.title, v.blurb)
+	for _, a := range v.actions {
+		bgKey += fmt.Sprintf("|%s:%s:%d", a.id, a.label, a.style)
+	}
+	stripKey := bgKey + fmt.Sprintf("|%d", totalH)
+	for _, rw := range v.rows {
+		mName, mIcon := "", ""
+		if rw.mark != nil {
+			mName, mIcon = rw.mark.name, rw.mark.icon
+		}
+		stripKey += fmt.Sprintf("|%s:%s:%s:%t:%d:%s:%t:%s:%d:%d:%t:%t:%s:%s",
+			rw.id, rw.label, rw.sub, rw.bold, rw.kind, rw.value, rw.on, rw.button,
+			rw.days, rw.role, rw.rowTap, rw.locked, mName, mIcon)
+	}
+
+	g := &d.gpuSpot
+	g.claimOwner(spotOwnerSheet)
+	if g.sheetGen != gen || g.sheetBgKey != bgKey {
+		var cz []zone
+		_, err := d.dev.PaintFXSurface(fxSpotTexPage, side, side, image.Rect(0, 0, side, side), false, true, func(dst *image.RGBA) (int, int, bool) {
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press.on = false
+			r.pending = r.pending[:0]
+			r.vgradient(r.dst.Rect, shift(walnut, 8), shift(walnut, -2))
+			fc := r.faces()
+			r.centeredText(fc.header, r.fit(fc.header, v.title, 340), 66, cream)
+			r.centeredText(fc.sub, r.fit(fc.sub, v.blurb, 330), 90, dim)
+			r.rule(90, 390, 104, 0.8)
+			r.cardButtons(v.actions)
+			cz = append(cz, r.pending...)
+			r.dst = origDst
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu spot: sheet chrome paint failed", "err", err)
+			return 0, false
+		}
+		g.sheetChromeZ = cz
+		g.sheetBgKey = bgKey
+	}
+
+	stripW := card.Dx()
+	if g.sheetGen != gen || g.sheetStripKey != stripKey || g.sheetStripH != totalH {
+		var rz []zone
+		stripCard := image.Rect(spotCardLeft, 0, spotCardRight, totalH)
+		_, err := d.dev.PaintFXSurface(fxSpotTexBands, stripW, totalH, stripCard, false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			origDst, origW, origH := r.paint.dst, r.paint.w, r.paint.h
+			origPress := r.press
+			r.paint.dst, r.paint.w, r.paint.h = dst, stripW, totalH
+			r.press.on = false
+			r.pending = r.pending[:0]
+			top := 0
+			for i, row := range v.rows {
+				h := r.rowHeight(stripCard, row)
+				r.settingRow(stripCard, top, row)
+				if i < len(v.rows)-1 && row.kind != ctlHeading && v.rows[i+1].kind != ctlHeading {
+					r.rule(stripCard.Min.X+r.rowIn(), stripCard.Max.X-r.rowIn(), top+h, 0.6)
+				}
+				top += h
+			}
+			rz = append(rz, r.pending...)
+			r.paint.dst, r.paint.w, r.paint.h = origDst, origW, origH
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu spot: sheet strip paint failed", "err", err)
+			return 0, false
+		}
+		g.sheetRowZ = rz
+		g.sheetStripKey = stripKey
+		g.sheetStripH = totalH
+		g.sheetMax = maxScroll
+		g.sheetTop = 255
+		g.sheetGen = gen
+	}
+
+	// Publish exact tap zones shifted to scroll and clipped to list (matching rowList).
+	zones := make([]zone, 0, len(g.sheetChromeZ)+len(g.sheetRowZ))
+	zones = append(zones, g.sheetChromeZ...)
+	dy := list.Min.Y - scroll
+	for _, z := range g.sheetRowZ {
+		z.r = z.r.Add(image.Pt(0, dy)).Intersect(list)
+		if !z.r.Empty() {
+			zones = append(zones, z)
+		}
+	}
+	r.zmu.Lock()
+	r.zones = zones
+	r.cardMax, r.pickMax = maxScroll, 0
+	r.zmu.Unlock()
+
+	d.mu.Lock()
+	dragging := d.dragging
+	d.mu.Unlock()
+	fromS, durSec, everyMs, untilMs := spotScrollStep(
+		&g.sheetAnimKey, &g.sheetFrom, &g.sheetScroll, &g.sheetAnimAt, &g.sheetAnimDur,
+		bgKey, scroll, dragging, now,
+	)
+
+	// Match CPU scrollHintsOver round-face arc scrollbar (r=228, stroke=3, span=pi/2, min=0.18 rad).
+	var thumbArc float32
+	if maxScroll > 0 {
+		total := float64(list.Dy() + maxScroll)
+		thumbArc = float32(max((math.Pi/2)*float64(list.Dy())/total, 0.18))
+	}
+	thumbCol := lerp(dim, cream, 0.3)
+	trackCol := lerp(walnut, dim, 0.25)
+	params := [][4]float32{
+		{float32(fromS), float32(scroll), durSec, float32(maxScroll)},
+		{float32(list.Min.X), float32(list.Min.Y), float32(list.Max.X), float32(list.Max.Y)},
+		{float32(stripW), float32(totalH), float32(r.s(26)), thumbArc},
+		{float32(side)/2 - 12, 1.5, 0, 0},
+		{float32(thumbCol.R) / 255, float32(thumbCol.G) / 255, float32(thumbCol.B) / 255, 0},
+		{float32(trackCol.R) / 255, float32(trackCol.G) / 255, float32(trackCol.B) / 255, 0},
+	}
+	if d.dev.LiftBusy() {
+		everyMs, untilMs = 0, 0
+	}
+	unskinned(d.dev, false)
+	reads := uint32((1 << fxSpotTexPage) | (1 << fxSpotTexBands))
+	if !d.dev.PresentFX(true, fxSpotProgScroll, params, reads, everyMs, untilMs, g.sheetTop) {
+		return 0, false
+	}
+	d.clearSpotTransientTaps()
+	g.cueBaseOK = false
+	if d.dev.LiftBusy() {
+		return 33 * time.Millisecond, true
+	}
+	return 500 * time.Millisecond, true
+}
+
+// tryGPUSpotDashScroll accelerates Echo Spot's single-column Drawn Dashboard on GPU at 60 fps
+// (1:1 fingertip tracking while dragging) with circular rim masking so r.rim(s) stays on top.
+func (d *Display) tryGPUSpotDashScroll(s roundScene, now time.Time) (time.Duration, bool) {
+	if gpuSpotDashBlocked(s) || d.r.packOverViewFor(s) != nil {
+		return 0, false
+	}
+	v := s.drawn
+	if len(v.Sections) == 0 {
+		return 0, false
+	}
+	if _, ok := lonePicture(v); ok {
+		return 0, false
+	}
+	if p := skinPack(); p != nil && p.Card.Blur > 0 {
+		return 0, false
+	}
+	gen := d.gpuSpot.ensurePrograms(d.dev)
+	if gen == 0 || !d.gpuSpot.scrollOK {
+		return 0, false
+	}
+
+	r := d.r
+	r.useFont()
+	pal := r.palette(v.Theme)
+	area := spotDashArea
+	r.bigTiles = false
+	r.nameBelow = false
+	padSide, gap := r.s(dashSide), r.s(dashGap)
+	width := area.Dx() - 2*padSide
+	cols := max(1, (width+gap)/(r.s(sectionMinW)+gap))
+	colW := (width - gap*(cols-1)) / cols
+
+	var timerSig string
+	if len(s.timers) > 0 && s.timers[0].Total > 0 {
+		timerSig = fmt.Sprintf("%d/%d", int64(s.timers[0].Left/time.Second), int64(s.timers[0].Total/time.Second))
+	}
+	themeKey := fmt.Sprintf("%v|%v|%v|%v|%v|%v", v.Theme, walnut, amber, cream, dim, dark())
+	bgKey := fmt.Sprintf("sdashbg|%s|%v|%s|%s|%v", themeKey, s.noIdleRing, s.failed, timerSig, s.style.style())
+	stripKey := fmt.Sprintf("sdash|%s|%d|%d|%s|%v|%s|%d",
+		s.dashPath, v.Version, len(v.Sections), themeKey, r.faceKey(), screenLang(), r.textSize)
+
+	g := &d.gpuSpot
+	if g.dashRefusedGen == gen && g.dashRefusedKey == stripKey {
+		return 0, false
+	}
+
+	stripW := area.Dx()
+	needStrip := g.owner != spotOwnerDash || g.dashGen != gen || g.dashStripKey != stripKey
+	var measuredTiles []dashTile
+	var measuredTotalH, measuredContent, measuredMax int
+	if needStrip {
+		// Measure BEFORE painting t0 so oversized dashboards cache their refusal without thrashing t0.
+		r.dashVisMode = 1
+		heights := make([]int, cols)
+		for _, sec := range v.Sections {
+			c := 0
+			for j := range heights {
+				if heights[j] < heights[c] {
+					c = j
+				}
+			}
+			x := area.Min.X + padSide + c*(colW+gap)
+			y := heights[c] + gap
+			h := r.section(sec, x, area.Min.Y+y, colW, pal, dashAdjusting{}, &measuredTiles)
+			heights[c] = y + h
+		}
+		r.dashVisMode = 0
+		most := 0
+		for _, h := range heights {
+			most = max(most, h)
+		}
+		measuredTotalH = area.Min.Y + most + gap
+		if measuredTotalH <= 0 || measuredTotalH > spotMaxTex(d.dev) {
+			g.dashRefusedGen = gen
+			g.dashRefusedKey = stripKey
+			return 0, false
+		}
+		g.dashRefusedGen, g.dashRefusedKey = 0, ""
+		measuredContent = most + gap + (side - area.Dy())
+		measuredMax = max(measuredContent-side, 0)
+	}
+
+	g.claimOwner(spotOwnerDash)
+	if g.dashGen != gen || g.dashBgKey != bgKey {
+		_, err := d.dev.PaintFXSurface(fxSpotTexPage, side, side, image.Rect(0, 0, side, side), false, true, func(dst *image.RGBA) (int, int, bool) {
+			origDst := r.dst
+			r.dst = dst
+			r.dashBackground(pal)
+			r.rim(s)
+			r.dst = origDst
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu spot: dash bg paint failed", "err", err)
+			return 0, false
+		}
+		g.dashBgKey = bgKey
+	}
+
+	if needStrip {
+		stripRect := image.Rect(area.Min.X, 0, area.Max.X, measuredTotalH)
+		_, err := d.dev.PaintFXSurface(fxSpotTexBands, stripW, measuredTotalH, stripRect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			// Override ONLY r.paint.dst (keep r.paint.w/h at 480x480) so cards clamping to r.h
+			// (graphHeight, picture-elements) match the measure pass height & tap zones identically.
+			origDst := r.paint.dst
+			r.paint.dst = dst
+			r.dashVisMode = 3
+			h2 := make([]int, cols)
+			for _, sec := range v.Sections {
+				c := 0
+				for j := range h2 {
+					if h2[j] < h2[c] {
+						c = j
+					}
+				}
+				x := area.Min.X + padSide + c*(colW+gap)
+				y := h2[c] + gap
+				var scratch []dashTile
+				h := r.section(sec, x, area.Min.Y+y, colW, pal, dashAdjusting{}, &scratch)
+				h2[c] = y + h
+			}
+			r.dashVisMode = 0
+			r.paint.dst = origDst
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu spot: dash strip paint failed", "err", err)
+			return 0, false
+		}
+		g.dashTiles = measuredTiles
+		g.dashStripH = measuredTotalH
+		g.dashContent = measuredContent
+		g.dashMax = measuredMax
+		g.dashStripKey = stripKey
+		g.dashTop = 255
+		g.dashGen = gen
+	}
+
+	scroll := min(max(s.dashScroll, 0), g.dashMax)
+	shifted := make([]dashTile, len(g.dashTiles))
+	for i, t := range g.dashTiles {
+		t.r = t.r.Sub(image.Pt(0, scroll))
+		shifted[i] = t
+	}
+	r.setDash(shifted, g.dashContent)
+
+	d.mu.Lock()
+	dragging := d.dashMoved
+	d.mu.Unlock()
+	fromS, durSec, everyMs, untilMs := spotScrollStep(
+		&g.dashAnimKey, &g.dashFrom, &g.dashScroll, &g.dashAnimAt, &g.dashAnimDur,
+		stripKey, scroll, dragging, now,
+	)
+
+	// Only mask tiles at rimIn when r.rim(s) actually draws a visible ring on t0.
+	var rimClip float32
+	if !s.noIdleRing || s.failed != "" || (len(s.timers) > 0 && s.timers[0].Total > 0) {
+		rimClip = float32(rimIn)
+	}
+	params := [][4]float32{
+		{float32(fromS), float32(scroll), durSec, float32(g.dashMax)},
+		{float32(area.Min.X), 0, float32(area.Max.X), float32(side)},
+		{float32(stripW), float32(g.dashStripH), 0, 0},
+		{0, 0, 0, rimClip},
+		{0, 0, 0, 0},
+		{0, 0, 0, 0},
+	}
+	if d.dev.LiftBusy() {
+		everyMs, untilMs = 0, 0
+	}
+	unskinned(d.dev, false)
+	reads := uint32((1 << fxSpotTexPage) | (1 << fxSpotTexBands))
+	if !d.dev.PresentFX(true, fxSpotProgScroll, params, reads, everyMs, untilMs, g.dashTop) {
+		return 0, false
+	}
+	d.clearSpotTransientTaps()
+	g.cueBaseOK = false
+	if d.dev.LiftBusy() {
+		return 33 * time.Millisecond, true
+	}
+	return time.Second, true
 }

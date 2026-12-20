@@ -94,6 +94,13 @@ type gpuControlsState struct {
 	seekBaseKey string
 	seekBarRect image.Rectangle
 	seekTop     int
+
+	// GPU Thermostat sheet (s.dashClimate) cached card in hole-punched t4 over frosted t8/t3.
+	climateGen   uint64
+	climateKey   string
+	climateZones []mediaZone
+	climateCard  image.Rectangle
+	climateTop   int
 }
 
 func (d *Display) seekMoving() bool {
@@ -105,13 +112,22 @@ func (d *Display) seekMoving() bool {
 
 func (g *gpuUIState) resetControls(dev interface{ ReleaseFXTexture(uint32) }) {
 	c := &g.controls
-	if c.gen == 0 && c.key == "" && c.seekBaseKey == "" && g.texOwner[fxTexChrome] != fxOwnerControls {
+	hadClimate := c.climateGen != 0 || c.climateKey != "" || g.texOwner[fxSlotDrawer] == fxOwnerControls
+	if c.gen == 0 && c.key == "" && c.seekBaseKey == "" && !hadClimate && g.texOwner[fxTexChrome] != fxOwnerControls {
 		return
 	}
 	c.gen, c.key, c.colorZones, c.fanZones = 0, "", nil, nil
 	c.seekBaseKey = ""
+	c.climateGen, c.climateKey, c.climateZones, c.climateCard = 0, "", nil, image.Rectangle{}
 	if dev != nil {
 		g.releaseOwned(dev, fxTexChrome, fxOwnerControls)
+		if hadClimate {
+			g.releaseOwned(dev, fxSlotDrawer, fxOwnerControls)
+			if g.freeze.source == "dash" {
+				g.resetBlur(dev)
+				g.resetFreeze(dev)
+			}
+		}
 	}
 }
 
@@ -151,12 +167,20 @@ func (r *renderer) pressOnFanSpeed(s scene, cached []mediaZone) bool {
 	return false
 }
 
-// tryGPUControls accelerates interactive Light Color sheet dragging, Fan speed bar dragging, and
-// Now Playing live seekbar scrubbing on the GPU at 60 fps.
+// tryGPUControls accelerates interactive Light Color sheet dragging, Fan speed bar dragging,
+// Thermostat sheet controls (with frosted v2 Kawase Dashboard backdrop), and Now Playing live
+// seekbar scrubbing on the GPU at 60 fps.
 func (d *Display) tryGPUControls(s scene, now time.Time) (time.Duration, bool) {
-	if s.showDrawer || s.showSheet || gpuBaseBlocked(s) ||
+	if s.showDrawer || s.showSheet || gpuTakeoverBlocked(s) || s.ytapp != nil ||
 		s.showCamera || s.showAlert || s.showCalendar || s.showDeck || s.showCast || s.showRadar ||
 		s.showWeather || s.eq != nil || s.addonPage != nil || s.custom.name != "" {
+		d.gpuUI.resetControls(d.dev)
+		return 0, false
+	}
+	if s.showDash && s.dashMode == config.DashboardDrawn && s.dashClimate != nil {
+		return d.tryGPUClimateSheet(s)
+	}
+	if gpuOverlayActive(s) {
 		d.gpuUI.resetControls(d.dev)
 		return 0, false
 	}
@@ -452,4 +476,119 @@ func (d *Display) tryGPUSeekbarDrag(s scene) (time.Duration, bool) {
 		return fxLiftPace, true
 	}
 	return activeFrame, true
+}
+
+// tryGPUClimateSheet renders the Thermostat sheet card in hole-punched t4 over a frozen/frosted
+// v2 Kawase snapshot of the live GPU Dashboard (t3 -> t7 -> t8), eliminating full Dashboard CPU
+// redraws on rapid +/- temperature taps and supporting Mode B overlays.
+func (d *Display) tryGPUClimateSheet(s scene) (time.Duration, bool) {
+	v := s.dashClimate
+	if v == nil || d.dev == nil || d.r == nil {
+		return 0, false
+	}
+	gen := d.gpuUI.ensureLayerRuntime(d.dev)
+	if gen == 0 {
+		return 0, false
+	}
+	r := d.r
+	r.useFont()
+
+	snapKey, ok := d.snapshotLivePageToT3(gen, "dash")
+	if !ok {
+		return 0, false
+	}
+
+	baseProg := fxProgLayerBase
+	baseMode := fxBaseModeT3
+	baseReads := uint32(1 << fxSlotFrozen)
+	if d.gpuUI.prepareKawaseBlur(d.dev, "clim|"+snapKey, 4.0, 1<<fxSlotFrozen, r.w, r.h, 1.0) {
+		baseProg = fxProgBlurBase
+		baseReads = 1 << fxSlotBlurB
+	}
+
+	c := v.now
+	pal := r.palette(s.drawn.Theme)
+	sk := skin()
+	pack := skinPackOf(sk)
+	pressSig := ""
+	if s.press.on {
+		pressSig = fmt.Sprintf("P:%d,%d", s.press.at.X, s.press.at.Y)
+	}
+	var presetSig string
+	for _, p := range c.Presets {
+		presetSig += "|" + p + "=" + c.PresetWord(p)
+	}
+	if po := c.PresetOn(); po != "" {
+		presetSig += "|on:" + po + "=" + c.PresetWord(po)
+	}
+	climateKey := fmt.Sprintf("clim|%s|%s|%s|%v|%.2f|%v|%.2f|%v|%.2f|%.2f|%q|%s|%s|%d|%v|%v|%v|%s|%p|%s|%dx%d|%v|%s|%d",
+		c.Entity, c.Name, c.State, c.HasCurrent, c.Current, c.HasTarget, c.Target,
+		c.HasRange, c.Low, c.High, c.Modes, presetSig, c.Preset, v.presetPage,
+		s.drawn.Theme, pal, dark(), sk, pack, pressSig, r.w, r.h, r.faceKey(), screenLang(), r.textSize)
+
+	cs := &d.gpuUI.controls
+	if cs.climateGen != gen || cs.climateKey != climateKey || d.gpuUI.texOwner[fxSlotDrawer] != fxOwnerControls {
+		var ctop int
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotDrawer, fxOwnerControls, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press = s.press
+			r.skipClimateScrim = true
+			r.climateSheet(v, s.drawn.Theme)
+			r.skipClimateScrim = false
+			r.zmu.Lock()
+			cs.climateZones = append(cs.climateZones[:0], r.climateZones...)
+			cs.climateCard = r.climateCard
+			r.zmu.Unlock()
+			ctop = brightestRGBAFast(dst)
+			r.dst = origDst
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: climate sheet surface paint failed", "err", err)
+			return 0, false
+		}
+		cs.climateGen = gen
+		cs.climateKey = climateKey
+		cs.climateTop = ctop
+	}
+	r.setClimate(cs.climateZones, cs.climateCard)
+
+	cardQuads := [][12]float32{{
+		0, 0, float32(r.w), float32(r.h),
+		0, 0, float32(r.w), float32(r.h),
+		0, 1, 0, 0,
+	}}
+	// Match climateSheet's alpha=150 scrim: remaining brightness = 1 - 150/255 ≈ 0.412.
+	const scrimDim float32 = 1.0 - 150.0/255.0
+	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+		baseProg:    baseProg,
+		baseMode:    baseMode,
+		baseReads:   baseReads,
+		dim0:        scrimDim,
+		dim1:        scrimDim,
+		set0Prog:    fxProgQuadT4,
+		set0Reads:   1 << fxSlotDrawer,
+		set0TexW:    r.w,
+		set0TexH:    r.h,
+		set0Quads:   cardQuads,
+		baseTop:     max(d.gpuUI.freeze.top, cs.climateTop),
+		portalPill:  image.Rectangle{},
+		clearAlerts: true,
+		forceHeader: s.headerShown(),
+	})
+	if !ok {
+		return 0, false
+	}
+	next := 500 * time.Millisecond
+	if nextCap > 0 && nextCap < next {
+		next = nextCap
+	}
+	if d.dev.LiftBusy() {
+		next = min(next, fxLiftPace)
+	}
+	return next, true
 }

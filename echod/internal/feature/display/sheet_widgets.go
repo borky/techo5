@@ -57,6 +57,8 @@ type paint struct {
 	skipCameraFrame bool
 	// skipCriticalScreen skips CPU fillCanvas(pulseColor) when Mode B draws the red pulse in Set 2.
 	skipCriticalScreen bool
+	// skipClimateScrim skips CPU full-screen scrim when GPU composites climateSheet over frosted t8.
+	skipClimateScrim bool
 
 	// rowCard is the card the rows are planned for, when a round panel's rows may take more than one
 	// line (row_wrap.go); empty on the Show, whose rows keep one line each.

@@ -319,3 +319,50 @@ func TestATapAnswersOnlyTheDrawnQuestion(t *testing.T) {
 		t.Error("answerable after it went")
 	}
 }
+
+// Regression test: continuous back-to-back due video frames must not starve poke (touch/controls)
+// or the recheck deadline inside videoPainter.paint.
+func TestVideoPainterWakesOnPokeAndDeadlineUnderContinuousFrames(t *testing.T) {
+	savedNext, savedDone := videoNextFrame, videoDoneFrame
+	t.Cleanup(func() {
+		videoNextFrame = savedNext
+		videoDoneFrame = savedDone
+	})
+
+	// 1. Poke wakes paint immediately even when every videoNextFrame returns a due frame.
+	poke := make(chan struct{}, 1)
+	frames := 0
+	videoNextFrame = func() (*video.Frame, time.Duration, bool) {
+		frames++
+		if frames == 3 {
+			poke <- struct{}{}
+		}
+		if frames > 50 {
+			return nil, 0, false
+		}
+		return &video.Frame{N: frames}, 0, true
+	}
+	videoDoneFrame = func(*video.Frame) {}
+
+	p := &videoPainter{dark: true}
+	p.paint(t.Context(), nil, poke, 10*time.Second, image.Rectangle{})
+	if frames != 3 {
+		t.Fatalf("paint processed %d continuous frames after poke at frame 3 (poke starved)", frames)
+	}
+
+	// 2. Deadline returns promptly under continuous frames once at least one frame ran.
+	frames = 0
+	videoNextFrame = func() (*video.Frame, time.Duration, bool) {
+		frames++
+		if frames > 200 {
+			return nil, 0, false
+		}
+		time.Sleep(3 * time.Millisecond)
+		return &video.Frame{N: frames}, 0, true
+	}
+	p.dark = true
+	p.paint(t.Context(), nil, make(chan struct{}, 1), 15*time.Millisecond, image.Rectangle{})
+	if frames >= 50 {
+		t.Fatalf("paint processed %d continuous frames past 15 ms deadline (deadline starved)", frames)
+	}
+}

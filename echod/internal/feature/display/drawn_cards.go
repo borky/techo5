@@ -301,7 +301,12 @@ func (r *paint) block(b dashboard.Block, x, y, w int, pal dashPal, adj dashAdjus
 			}
 		}
 		for i, t := range b.Tiles {
-			if box := boxes[i]; r.visible(box.Min.Y, box.Max.Y) {
+			box := boxes[i]
+			if r.dashVisMode == 1 {
+				r.zone(tiles, box, t)
+				continue
+			}
+			if r.visible(box.Min.Y, box.Max.Y) {
 				r.tileSized(box, t, pal, adj, small[line[i]])
 				r.zone(tiles, box, t)
 			}
@@ -321,6 +326,10 @@ func (r *paint) block(b dashboard.Block, x, y, w int, pal dashPal, adj dashAdjus
 		rows := (len(b.Pictures) + per - 1) / per
 		for i, p := range b.Pictures {
 			box := image.Rect(x+(i%per)*(pw+gap), y+(i/per)*(ph+gap), x+(i%per)*(pw+gap)+pw, y+(i/per)*(ph+gap)+ph)
+			if r.dashVisMode == 1 {
+				r.zone(tiles, box, dashboard.Tile{Tap: p.Tap})
+				continue
+			}
 			if r.visible(box.Min.Y, box.Max.Y) {
 				r.pictureCard(box, p, pal)
 				r.zone(tiles, box, dashboard.Tile{Tap: p.Tap})
@@ -333,6 +342,17 @@ func (r *paint) block(b dashboard.Block, x, y, w int, pal dashPal, adj dashAdjus
 		h := pad*2 + len(b.Rows)*r.s(rowH)
 		if b.Title != "" {
 			h += r.s(cardTitleH)
+		}
+		if r.dashVisMode == 1 {
+			ry := y + pad
+			if b.Title != "" {
+				ry += r.s(cardTitleH)
+			}
+			for _, t := range b.Rows {
+				r.zone(tiles, image.Rect(x, ry, x+w, ry+r.s(rowH)), t)
+				ry += r.s(rowH)
+			}
+			return h
 		}
 		if !r.visible(y, y+h) {
 			return h
@@ -369,6 +389,9 @@ func (r *paint) block(b dashboard.Block, x, y, w int, pal dashPal, adj dashAdjus
 		h := pad*2 + len(lines)*r.s(textLineH)
 		if b.Title != "" {
 			h += r.s(cardTitleH)
+		}
+		if r.dashVisMode == 1 {
+			return h
 		}
 		if !r.visible(y, y+h) {
 			return h
@@ -407,6 +430,10 @@ func (r *paint) block(b dashboard.Block, x, y, w int, pal dashPal, adj dashAdjus
 			h = w * shape.Dy() / shape.Dx()
 		}
 		h = min(h, r.h-2*r.s(dashSide))
+		if r.dashVisMode == 1 {
+			r.wholePictureZones(image.Rect(x, y, x+w, y+h), *b.Picture, tiles)
+			return h
+		}
 		if r.visible(y, y+h) {
 			box := image.Rect(x, y, x+w, y+h)
 			r.card(box, pal.rad, pal.card)
@@ -420,6 +447,10 @@ func (r *paint) block(b dashboard.Block, x, y, w int, pal dashPal, adj dashAdjus
 			h = w * img.Bounds().Dy() / img.Bounds().Dx()
 		}
 		h = min(h, r.s(320))
+		if r.dashVisMode == 1 {
+			r.zone(tiles, image.Rect(x, y, x+w, y+h), dashboard.Tile{Tap: b.Picture.Tap})
+			return h
+		}
 		if r.visible(y, y+h) {
 			box := image.Rect(x, y, x+w, y+h)
 			r.pictureCard(box, *b.Picture, pal)

@@ -143,6 +143,7 @@ func (d *Display) dashSceneSpot(s *roundScene) {
 		if path := f.ActivePath(); path != d.dashScrollFor {
 			d.dashScroll, d.dashScrollFor = 0, path
 		}
+		s.dashPath = d.dashScrollFor
 		if _, content := d.r.dash(); content > 0 {
 			d.dashScroll = min(d.dashScroll, max(content-d.r.h, 0))
 		}

@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/screen"
@@ -49,6 +51,40 @@ func TestGPUSpotPrivacyAndSafetyGuards(t *testing.T) {
 	} {
 		if !gpuSpotTurnBlocked(mod(baseTurn)) {
 			t.Errorf("Spot turn not blocked by %s", name)
+		}
+	}
+
+	baseSheet := roundScene{now: time.Now(), phase: "idle", sheetOpen: true}
+	if gpuSpotSheetBlocked(baseSheet) {
+		t.Fatal("clean Spot settings card should not be blocked")
+	}
+	for name, mod := range map[string]func(roundScene) roundScene{
+		"cameraLive":  func(s roundScene) roundScene { s.cameraLive = true; return s },
+		"listening":   func(s roundScene) roundScene { s.listening = true; return s },
+		"muted":       func(s roundScene) roundScene { s.muted = true; return s },
+		"call":        func(s roundScene) roundScene { s.call.Phase = phone.Talking; return s },
+		"notifyPulse": func(s roundScene) roundScene { s.notifyPulse = 0.7; return s },
+		"sheetGrid":   func(s roundScene) roundScene { s.sheetGrid = true; return s },
+	} {
+		if !gpuSpotSheetBlocked(mod(baseSheet)) {
+			t.Errorf("Spot sheet scroll not blocked by %s", name)
+		}
+	}
+
+	baseDash := roundScene{now: time.Now(), phase: "idle", showDash: true, dashMode: config.DashboardDrawn}
+	if gpuSpotDashBlocked(baseDash) {
+		t.Fatal("clean Spot drawn dashboard should not be blocked")
+	}
+	for name, mod := range map[string]func(roundScene) roundScene{
+		"cameraLive": func(s roundScene) roundScene { s.cameraLive = true; return s },
+		"listening":  func(s roundScene) roundScene { s.listening = true; return s },
+		"muted":      func(s roundScene) roundScene { s.muted = true; return s },
+		"call":       func(s roundScene) roundScene { s.call.Phase = phone.Talking; return s },
+		"volume":     func(s roundScene) roundScene { s.showVolume = true; return s },
+		"menuOpen":   func(s roundScene) roundScene { s.menuOpen = true; return s },
+	} {
+		if !gpuSpotDashBlocked(mod(baseDash)) {
+			t.Errorf("Spot dash scroll not blocked by %s", name)
 		}
 	}
 }
@@ -195,5 +231,212 @@ func TestLLVMPipeCompileAndPresentSpotShaders(t *testing.T) {
 	}
 	if _, ok := d.tryGPUSpot(roundScene{now: t1, phase: "replying", reply: "Sunny", eq: waveEq}, t1); !ok {
 		t.Fatal("tryGPUSpot(turn wave replying) returned false")
+	}
+
+	// 3. Exercise real d.tryGPUSpot Settings card scroll (Slot 2 fxSpotProgScroll) with
+	//    framebuffer pixel shift verification and tap-state cleanup.
+	d.callShown = true
+	sheetS0 := roundScene{now: t1, phase: "idle", sheetOpen: true, sheet: sheetView{st: settings{cat: catDisplay, cardScroll: 0}}}
+	if _, ok := d.tryGPUSpot(sheetS0, t1); !ok {
+		t.Fatal("tryGPUSpot(sheet scroll=0) returned false")
+	}
+	if d.callShown {
+		t.Fatal("tryGPUSpot(sheet) left callShown=true")
+	}
+	cardMax, _ := d.r.scrollLimits()
+	if cardMax <= 0 {
+		t.Fatalf("Spot Settings catDisplay cardMax = %d, want > 0", cardMax)
+	}
+	fbSheet0 := readSpotFB(sdev)
+	// S6 regression: press.on alone must keep t0/t1 hot (no repaint hitch at drag start), whereas
+	// adding a privacy blocker (muted) must immediately release textures.
+	sheetPress := sheetS0
+	sheetPress.press = pressView{on: true, at: image.Pt(240, 240)}
+	if _, ok := d.tryGPUSpot(sheetPress, t1.Add(10*time.Millisecond)); ok {
+		t.Fatal("tryGPUSpot(sheet press.on) unexpectedly returned true")
+	}
+	if d.gpuSpot.owner != spotOwnerSheet || d.gpuSpot.sheetGen == 0 {
+		t.Fatalf("S6 regression: press.on released Spot sheet textures (owner=%v gen=%d)", d.gpuSpot.owner, d.gpuSpot.sheetGen)
+	}
+
+	d.dragging = true
+	sheetDelta := min(80, cardMax)
+	sheetS1 := sheetS0
+	sheetS1.sheet.st.cardScroll = sheetDelta
+	if _, ok := d.tryGPUSpot(sheetS1, t1.Add(30*time.Millisecond)); !ok {
+		t.Fatal("tryGPUSpot(sheet scroll=80) returned false")
+	}
+	d.dragging = false
+	fbSheet1 := readSpotFB(sdev)
+	// Verify exact scroll offset inside the non-faded center band (allowing <=4 RGB tolerance for
+	// the fixed vertical background gradient in t0, while verifying wrong offset matches far worse)
+	// AND circular arc scrollbar movement along the right rim (r=228, x≈452..468) matching CPU (S7).
+	absDiff := func(a, b int) int {
+		if a < b {
+			return b - a
+		}
+		return a - b
+	}
+	sheetMoved, sheetMatched, sheetWrong, sheetTotal := 0, 0, 0, 0
+	for y := spotListTop + 32; y < spotListBottom-sheetDelta-32; y++ {
+		for x := spotCardLeft + 24; x < spotCardRight-24; x++ {
+			sheetTotal++
+			off0 := (y*pw + x) * 4
+			off0Shift := ((y+sheetDelta)*pw + x) * 4
+			off0Wrong := ((y+sheetDelta/2)*pw + x) * 4
+			if absDiff(int(fbSheet0[off0]), int(fbSheet1[off0])) > 4 ||
+				absDiff(int(fbSheet0[off0+1]), int(fbSheet1[off0+1])) > 4 ||
+				absDiff(int(fbSheet0[off0+2]), int(fbSheet1[off0+2])) > 4 {
+				sheetMoved++
+			}
+			if absDiff(int(fbSheet0[off0Shift]), int(fbSheet1[off0])) <= 4 &&
+				absDiff(int(fbSheet0[off0Shift+1]), int(fbSheet1[off0+1])) <= 4 &&
+				absDiff(int(fbSheet0[off0Shift+2]), int(fbSheet1[off0+2])) <= 4 {
+				sheetMatched++
+			}
+			if absDiff(int(fbSheet0[off0Wrong]), int(fbSheet1[off0])) <= 4 &&
+				absDiff(int(fbSheet0[off0Wrong+1]), int(fbSheet1[off0+1])) <= 4 &&
+				absDiff(int(fbSheet0[off0Wrong+2]), int(fbSheet1[off0+2])) <= 4 {
+				sheetWrong++
+			}
+		}
+	}
+	if sheetMoved < 400 || sheetTotal == 0 || sheetMatched*100/sheetTotal < 95 || sheetMatched <= sheetWrong+1000 {
+		t.Fatalf("Spot GPU Settings scroll offset mismatch: moved=%d matched=%d/%d wrong=%d (delta=%d)",
+			sheetMoved, sheetMatched, sheetTotal, sheetWrong, sheetDelta)
+	}
+	// Check the entire right-side quarter-circle arc annulus (r≈228, ang ∈ [-pi/4, +pi/4]) for
+	// circular scrollbar thumb movement (at r=228, the ends of the arc sit at x≈401..447).
+	arcDiff := 0
+	for y := 70; y < 410; y++ {
+		for x := 395; x < 474; x++ {
+			dx, dy := float64(x)-float64(pw)/2, float64(y)-float64(ph)/2
+			rr := dx*dx + dy*dy
+			if rr >= 225*225 && rr <= 231*231 {
+				off := (y*pw + x) * 4
+				if fbSheet0[off] != fbSheet1[off] || fbSheet0[off+1] != fbSheet1[off+1] || fbSheet0[off+2] != fbSheet1[off+2] {
+					arcDiff++
+				}
+			}
+		}
+	}
+	if arcDiff < 30 {
+		t.Fatalf("S7 regression: Spot circular arc scrollbar did not move along right bezel (arcDiff=%d)", arcDiff)
+	}
+
+	// 4. Exercise real d.tryGPUSpot Drawn Dashboard scroll (Slot 2 fxSpotProgScroll) with a tall
+	//    graph card above interactive tiles (M3 regression: painted positions match tap zones!),
+	//    circular rim preservation, and exact scroll pixel-offset verification.
+	tap := &dashboard.Action{Service: "homeassistant.toggle"}
+	spotDrawn := dashboard.Drawn{
+		Version: 2,
+		Sections: []dashboard.Section{
+			{Blocks: []dashboard.Block{
+				{Heading: "Home"},
+				{Graph: &dashboard.Graph{Name: "Power", Icon: "flash", Value: "25 W", High: 8, Points: []float64{10, 25, 18, 30, 22}}},
+				{Tiles: []dashboard.Tile{
+					{Entity: "light.a", Name: "Lamp A", Icon: "lamp", Value: "On", On: true, Tap: tap},
+					{Entity: "light.b", Name: "Lamp B", Icon: "lamp", Value: "Off", Tap: tap},
+					{Entity: "switch.c", Name: "Fan C", Icon: "fan", Value: "On", On: true, Tap: tap},
+					{Entity: "climate.d", Name: "Temp D", Icon: "thermometer", Value: "22°"},
+					{Entity: "light.e", Name: "Desk E", Icon: "desk-lamp", Value: "On", On: true, Tap: tap},
+					{Entity: "light.f", Name: "Hall F", Icon: "lightbulb", Value: "Off", Tap: tap},
+				}},
+			}},
+		},
+	}
+	dashS0 := roundScene{now: t1, phase: "idle", showDash: true, dashMode: config.DashboardDrawn, dashPath: "spot/home", drawn: spotDrawn, dashScroll: 0}
+	if _, ok := d.tryGPUSpot(dashS0, t1); !ok {
+		t.Fatal("tryGPUSpot(dash scroll=0) returned false")
+	}
+	tiles, content := d.r.dash()
+	if len(tiles) < 6 || content <= side {
+		t.Fatalf("Spot GPU Dashboard published tiles=%d content=%d, want >=6 and >%d", len(tiles), content, side)
+	}
+	// M3 check: scroll so the tiles below the tall clamped Graph are on screen, then compare GPU
+	// tile zones directly against CPU dashFace tile zones (must match identically).
+	checkScroll := min(320, max(content-side, 0))
+	dashCheck := dashS0
+	dashCheck.dashScroll = checkScroll
+	d.dashMoved = true
+	if _, ok := d.tryGPUSpot(dashCheck, t1.Add(15*time.Millisecond)); !ok {
+		t.Fatal("tryGPUSpot(dash scroll=checkScroll) returned false")
+	}
+	d.dashMoved = false
+	gpuTilesAtCheck, _ := d.r.dash()
+	rCPU := newRoundRenderer(image.NewRGBA(image.Rect(0, 0, side, side)))
+	rCPU.useFont()
+	rCPU.dashFace(dashCheck)
+	cpuTiles, _ := rCPU.dash()
+	if len(cpuTiles) == 0 {
+		t.Fatal("CPU Spot Dashboard recorded zero visible tiles at checkScroll")
+	}
+	for _, ct := range cpuTiles {
+		found := false
+		for _, gt := range gpuTilesAtCheck {
+			if gt.entity == ct.entity && gt.r == ct.r {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("M3 regression: CPU Spot tile %+v not matched in GPU tiles %+v", ct, gpuTilesAtCheck)
+		}
+	}
+	// Also confirm painted tile pixels in fb0 match CPU dashFace inside cpuTiles[0].r (proving
+	// strip paint did not override r.paint.h and shift cards below their measured zones).
+	fbDashCheck := readSpotFB(sdev)
+	box := cpuTiles[0].r.Intersect(image.Rect(spotDashArea.Min.X+8, 70, spotDashArea.Max.X-8, 410))
+	m3Match, m3Total := 0, 0
+	for y := box.Min.Y + 4; y < box.Max.Y-4; y++ {
+		for x := box.Min.X + 4; x < box.Max.X-4; x++ {
+			m3Total++
+			off := (y*pw + x) * 4
+			c := rCPU.dst.RGBAAt(x, y)
+			if absDiff(int(fbDashCheck[off+2]), int(c.R)) <= 2 &&
+				absDiff(int(fbDashCheck[off+1]), int(c.G)) <= 2 &&
+				absDiff(int(fbDashCheck[off]), int(c.B)) <= 2 {
+				m3Match++
+			}
+		}
+	}
+	if m3Total < 100 || m3Match*100/m3Total < 95 {
+		t.Fatalf("M3 regression: Spot GPU painted pixels inside tile[0] %v diverged from CPU (%d/%d match)",
+			box, m3Match, m3Total)
+	}
+	// Reset back to scroll=0 before exact pixel-shift check.
+	d.dashMoved = true
+	if _, ok := d.tryGPUSpot(dashS0, t1.Add(20*time.Millisecond)); !ok {
+		t.Fatal("tryGPUSpot(dash scroll=0 reset) returned false")
+	}
+	d.dashMoved = false
+
+	fbDash0 := readSpotFB(sdev)
+	d.dashMoved = true
+	const dashDelta = 70
+	dashS1 := dashS0
+	dashS1.dashScroll = dashDelta
+	if _, ok := d.tryGPUSpot(dashS1, t1.Add(30*time.Millisecond)); !ok {
+		t.Fatal("tryGPUSpot(dash scroll=70) returned false")
+	}
+	d.dashMoved = false
+	fbDash1 := readSpotFB(sdev)
+	dashMoved, dashMatched, dashTotal := 0, 0, 0
+	for y := 100; y < 380-dashDelta; y++ {
+		for x := spotDashArea.Min.X + 24; x < spotDashArea.Max.X-24; x++ {
+			dashTotal++
+			off0 := (y*pw + x) * 4
+			off0Shift := ((y+dashDelta)*pw + x) * 4
+			if fbDash0[off0] != fbDash1[off0] || fbDash0[off0+1] != fbDash1[off0+1] || fbDash0[off0+2] != fbDash1[off0+2] {
+				dashMoved++
+			}
+			if fbDash0[off0Shift] == fbDash1[off0] && fbDash0[off0Shift+1] == fbDash1[off0+1] && fbDash0[off0Shift+2] == fbDash1[off0+2] {
+				dashMatched++
+			}
+		}
+	}
+	if dashMoved < 400 || dashTotal == 0 || dashMatched*100/dashTotal < 90 {
+		t.Fatalf("Spot GPU Dashboard scroll offset mismatch: moved=%d matched=%d/%d (delta=%d)",
+			dashMoved, dashMatched, dashTotal, dashDelta)
 	}
 }

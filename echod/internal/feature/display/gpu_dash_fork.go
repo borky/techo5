@@ -49,6 +49,7 @@ type gpuDashState struct {
 func (g *gpuUIState) resetDash(dev interface{ ReleaseFXTexture(uint32) }) {
 	d := &g.dash
 	d.slideStart = time.Time{}
+	g.clearLastLive("dash")
 	if d.bgGen == 0 && d.ring.gen == 0 && d.layoutGen == 0 &&
 		g.texOwner[fxSlotPage] != fxOwnerDash && g.texOwner[fxSlotStrip] != fxOwnerDash {
 		return
@@ -65,15 +66,19 @@ func (g *gpuUIState) resetDash(dev interface{ ReleaseFXTexture(uint32) }) {
 }
 
 func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (time.Duration, bool) {
-	if !s.showDash || s.dashMode != config.DashboardDrawn || s.dashSheetUp() || s.dashKbd.up {
+	if !s.showDash || s.dashMode != config.DashboardDrawn || s.dashKbd.up ||
+		(s.dashSheetUp() && s.dashClimate == nil) {
 		d.gpuUI.resetDash(d.dev)
 		return 0, false
 	}
-	if s.showDrawer || s.dashAdjust.entity != "" || gpuTakeoverBlocked(s) || s.ytapp != nil ||
+	if s.dashClimate != nil || s.showDrawer || s.dashAdjust.entity != "" || gpuTakeoverBlocked(s) || s.ytapp != nil ||
 		s.showCamera || s.showAlert || s.showCalendar || s.addonPage != nil ||
 		s.custom.name != "" || s.showCast || s.showDeck || s.showRadar || s.showWeather || s.eq != nil {
 		return 0, false
 	}
+	// Clear any prior dashboard snapshot before eligibility checks so navigating from a tall GPU
+	// dashboard to a short/lone-picture/loading CPU dashboard never leaves the old view in lastLive.
+	d.gpuUI.clearLastLive("dash")
 	v := s.drawn
 	if len(v.Sections) == 0 {
 		return 0, false
@@ -117,8 +122,8 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	sk := skin()
 	pack := skinPackOf(sk)
 	fk := r.faceKey()
-	stripStr := fmt.Sprintf("dash|%d|%d|%v|%s|%s|%v|%v|%v|%v|%v|%v|%dx%d|%v|%s|%s|%p",
-		v.Version, len(v.Sections), v.Theme, s.dashTiles, s.dashLayout,
+	stripStr := fmt.Sprintf("dash|%s|%d|%d|%v|%s|%s|%v|%v|%v|%v|%v|%v|%dx%d|%v|%s|%s|%p",
+		s.dashPath, v.Version, len(v.Sections), v.Theme, s.dashTiles, s.dashLayout,
 		walnut, amber, cream, dim, ember, dark(), r.w, r.h, fk, screenLang(), sk, pack)
 
 	ds := &d.gpuUI.dash
@@ -269,21 +274,9 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		untilMs = uint32(slideRem*1000) + fxScrollSlackMs
 	}
 
-	// Build Set 2 SDF shapes: GPU tile press tint + left-edge dashboard handle (2 SDF quads!).
+	// Build Set 2 SDF shapes: left-edge dashboard handle (2 SDF quads!) + optional trailing tile
+	// press highlight tint (excluded from live snapshots via snapshotDropSDFTail).
 	var sdfQuads [][12]float32
-	var pressWake time.Duration
-	if s.press.on {
-		for _, t := range shifted {
-			if s.press.at.In(t.r) && t.page == 0 {
-				if s.press.down && !s.press.since.IsZero() && now.Sub(s.press.since) < fxRowPressDelay {
-					pressWake = fxRowPressDelay - now.Sub(s.press.since) + 5*time.Millisecond
-				} else {
-					sdfQuads = append(sdfQuads, sdfRectItem(t.r, pal.text, float32(pressTint), float32(pal.rad), 0))
-				}
-				break
-			}
-		}
-	}
 	if !s.dashHide {
 		hx, hy, half := r.s(dashHandleIn), r.h/2, r.s(dashHandleLong)/2
 		bar := image.Rect(hx, hy-half, hx+r.s(dashHandleWide), hy+half)
@@ -298,33 +291,50 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 			sdfRectItem(bar, ink, 1, float32(bar.Dx())*0.5, fxSDFFlagSlide),
 		)
 	}
+	var pressWake time.Duration
+	pressTail := 0
+	if s.press.on {
+		for _, t := range shifted {
+			if s.press.at.In(t.r) && t.page == 0 {
+				if s.press.down && !s.press.since.IsZero() && now.Sub(s.press.since) < fxRowPressDelay {
+					pressWake = fxRowPressDelay - now.Sub(s.press.since) + 5*time.Millisecond
+				} else {
+					sdfQuads = append(sdfQuads, sdfRectItem(t.r, pal.text, float32(pressTint), float32(pal.rad), 0))
+					pressTail = 1
+				}
+				break
+			}
+		}
+	}
 
 	quads := ds.ring.tileQuads(area, fromScroll, float64(scroll), fxQuadFlagScroll|fxQuadFlagSlide)
 	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseMode:     fxBaseModeT0,
-		baseReads:    1 << fxSlotPage,
-		dim0:         1,
-		dim1:         1,
-		slideDistX:   slideDistX,
-		slideDur:     slideDur,
-		slideElapsed: slideElapsed,
-		list:         area,
-		fromScroll:   fromScroll,
-		toScroll:     scroll,
-		scrollDur:    scrollDur,
-		maxScroll:    maxScroll,
-		set0Prog:     fxProgQuadT1,
-		set0Reads:    1 << fxSlotStrip,
-		set0TexW:     ds.ring.texW,
-		set0TexH:     ds.ring.texH,
-		set0Quads:    quads,
-		sdfQuads:     sdfQuads,
-		everyMs:      everyMs,
-		untilMs:      untilMs,
-		baseTop:      max(ds.bgTop, ds.ring.top),
-		portalPill:   image.Rectangle{},
-		clearAlerts:  true,
-		forceHeader:  s.headerShown(),
+		baseMode:            fxBaseModeT0,
+		baseReads:           1 << fxSlotPage,
+		dim0:                1,
+		dim1:                1,
+		slideDistX:          slideDistX,
+		slideDur:            slideDur,
+		slideElapsed:        slideElapsed,
+		list:                area,
+		fromScroll:          fromScroll,
+		toScroll:            scroll,
+		scrollDur:           scrollDur,
+		maxScroll:           maxScroll,
+		set0Prog:            fxProgQuadT1,
+		set0Reads:           1 << fxSlotStrip,
+		set0TexW:            ds.ring.texW,
+		set0TexH:            ds.ring.texH,
+		set0Quads:           quads,
+		sdfQuads:            sdfQuads,
+		everyMs:             everyMs,
+		untilMs:             untilMs,
+		baseTop:             max(ds.bgTop, ds.ring.top),
+		portalPill:          image.Rectangle{},
+		clearAlerts:         true,
+		forceHeader:         s.headerShown(),
+		snapshotSource:      "dash",
+		snapshotDropSDFTail: pressTail,
 	})
 	if !ok {
 		return 0, false

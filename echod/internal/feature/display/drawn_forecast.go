@@ -49,6 +49,12 @@ func (r *paint) forecastCard(f dashboard.Forecast, x, y, w int, pal dashPal, til
 			h += pad
 		}
 	}
+	if r.dashVisMode == 1 {
+		if now {
+			r.zone(tiles, image.Rect(x, y, x+w, y+r.s(forecastNowH)), dashboard.Tile{Tap: f.Tap})
+		}
+		return h
+	}
 	if !r.visible(y, y+h) {
 		return h
 	}

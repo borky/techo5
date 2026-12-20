@@ -292,11 +292,16 @@ func (p *videoPainter) present(dev *screen.Device, fr *video.Frame, over image.R
 	return nil
 }
 
+var (
+	videoNextFrame = func() (*video.Frame, time.Duration, bool) { return video.Get().Next() }
+	videoDoneFrame = func(fr *video.Frame) { video.Get().Done(fr) }
+)
+
 // drop gives back the frame kept for the panel once the video page is gone.
 func (p *videoPainter) drop() {
 	p.overReady = false
 	if p.last != nil {
-		video.Get().Done(p.last)
+		videoDoneFrame(p.last)
 		p.last = nil
 	}
 }
@@ -311,23 +316,36 @@ func (p *videoPainter) paint(ctx context.Context, dev *screen.Device, poke <-cha
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	for {
-		fr, due, ok := video.Get().Next()
+		// Always check cancellation, touch/state wakes (poke), and wait deadline BEFORE popping
+		// another frame: when each present takes ~17-33 ms at 30 fps, the next frame is already
+		// due on return and an unchecked continue starves taps (controls), volume, and ticks.
+		select {
+		case <-ctx.Done():
+			return
+		case <-poke:
+			return
+		default:
+		}
+		if (!redraw || p.dark) && !time.Now().Before(deadline) {
+			return
+		}
+		fr, due, ok := videoNextFrame()
 		if !ok {
 			return
 		}
 		switch {
 		case fr != nil && p.dark:
-			video.Get().Done(fr)
+			videoDoneFrame(fr)
 			continue
 		case fr != nil:
 			if err := p.present(dev, fr, over); err != nil {
 				// The panel is as it was, and so is the frame kept for it: the one that failed goes back
 				// at once (a hardware buffer, not held for a redraw that would only fail on it again).
 				slog.Warn("presenting a video frame failed", "err", err)
-				video.Get().Done(fr)
+				videoDoneFrame(fr)
 				continue
 			}
-			video.Get().Done(p.last)
+			videoDoneFrame(p.last)
 			p.last, p.lastID, redraw = fr, p.id, false
 			continue
 		case redraw && !p.dark && p.keep && (p.last == nil || p.lastID != p.id):

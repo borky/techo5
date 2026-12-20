@@ -26,17 +26,20 @@ func TestNV12SWSizingRule(t *testing.T) {
 		wantOK bool
 	}{
 		{"show8_720p_native", Info{Width: 1280, Height: 720}, show8, 1280, 720, true},
-		{"show8_480p_native", Info{Width: 854, Height: 480}, show8, 854, 480, true},
+		{"show8_480p_aligned64", Info{Width: 854, Height: 480}, show8, 896, 480, true},
+		{"show8_360p_native", Info{Width: 640, Height: 360}, show8, 640, 360, true},
 		{"show8_1080p_scaled", Info{Width: 1920, Height: 1080}, show8, 1280, 720, true},
-		{"show5_480p_native", Info{Width: 854, Height: 480}, show5, 854, 480, true},
+		{"show5_480p_aligned64", Info{Width: 854, Height: 480}, show5, 896, 480, true},
 		// 1280/854 = 1.50 <= 2x and 720/480 = 1.50 <= 2x -> native 720p on Show 5.
 		{"show5_720p_native", Info{Width: 1280, Height: 720}, show5, 1280, 720, true},
-		// 1080p > 1280x720 -> scaled in NV12 to fitted 852x480 on Show 5 (even(round(1920*480/1080))).
-		{"show5_1080p_scaled", Info{Width: 1920, Height: 1080}, show5, 852, 480, true},
-		// Spot 480x480: 1280/480 = 2.67 > 2x -> scaled to fitted 480x270.
-		{"spot_720p_scaled", Info{Width: 1280, Height: 720}, spot, 480, 270, true},
+		// 1080p > 1280x720 -> scaled in NV12 to fitted 852x480 rounded up to 896x480 (64-byte stride).
+		{"show5_1080p_scaled", Info{Width: 1920, Height: 1080}, show5, 896, 480, true},
+		// Spot 480x480: 1280/480 = 2.67 > 2x -> scaled to fitted 480x270 rounded up to 512x270.
+		{"spot_720p_scaled", Info{Width: 1280, Height: 720}, spot, 512, 270, true},
 		// Portrait phone video (1080x1920 rotated 90 -> upright 1920x1080 -> scaled to 1280x720).
 		{"show8_rotated_phone", Info{Width: 1080, Height: 1920, Rotation: 90}, show8, 1280, 720, true},
+		// Portrait upright video (720x1280 on Show 8 -> fit 450x800 -> aligned 512x800).
+		{"show8_portrait_aligned64", Info{Width: 720, Height: 1280}, show8, 512, 800, true},
 		// Invalid zero dimensions rejected.
 		{"invalid_zero", Info{Width: 0, Height: 720}, show8, 0, 0, false},
 	}
@@ -45,8 +48,8 @@ func TestNV12SWSizingRule(t *testing.T) {
 		if ok != tc.wantOK || w != tc.wantW || h != tc.wantH {
 			t.Errorf("%s: nv12SWSize = (%d, %d, %v), want (%d, %d, %v)", tc.name, w, h, ok, tc.wantW, tc.wantH, tc.wantOK)
 		}
-		if ok && (w%2 != 0 || h%2 != 0) {
-			t.Errorf("%s: non-even NV12 size %dx%d", tc.name, w, h)
+		if ok && (w%64 != 0 || h%2 != 0) {
+			t.Errorf("%s: NV12 size %dx%d not 64-byte width-aligned / even height", tc.name, w, h)
 		}
 	}
 }

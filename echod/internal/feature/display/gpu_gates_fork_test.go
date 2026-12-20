@@ -13,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/alarm"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
@@ -322,9 +325,9 @@ func TestLLVMPipeP2SunriseKawaseBlurSettingsAndCrashRecovery(t *testing.T) {
 	if !d.dev.PresentFX(true, fxProgBlurBase, [][4]float32{{0, 1, 1, 0}, {0, 0, 0, 0}}, 1<<fxSlotBlurB, 0, 0, 220) {
 		t.Fatal("PresentFX(fxProgBlurBase) failed on clamped 8-unit v2 llvmpipe helper")
 	}
-	d.gpuUI.resetDrawer(d.dev)
+	d.gpuUI.resetBlur(d.dev)
 	if d.gpuUI.texOwner[fxSlotBlurA] != fxOwnerNone || d.gpuUI.texOwner[fxSlotBlurB] != fxOwnerNone {
-		t.Fatalf("resetDrawer did not release blur slots: (%v, %v)", d.gpuUI.texOwner[fxSlotBlurA], d.gpuUI.texOwner[fxSlotBlurB])
+		t.Fatalf("resetBlur did not release blur slots: (%v, %v)", d.gpuUI.texOwner[fxSlotBlurA], d.gpuUI.texOwner[fxSlotBlurB])
 	}
 
 	// (c) Direct tryGPUSettingsScroll category switch A -> B -> A (exercises partial chrome on
@@ -357,7 +360,212 @@ func TestLLVMPipeP2SunriseKawaseBlurSettingsAndCrashRecovery(t *testing.T) {
 		t.Fatalf("Mode B critical notification did not paint red pulse at corner (12,12): got %v", corner)
 	}
 
-	// (d) Section 4 Gate #4: Mid-flight GPU helper crash recovery + GPU re-entry!
+	// (d) P3 v2 Live Dashboard -> t3 flatten + Frosted Kawase Drawer open (0 CPU r.under) +
+	//     60 fps Drawer close slide-out + GPU Thermostat Sheet over Frosted Dashboard + Radar
+	//     hole-punched partial top-band update.
+	var livingTiles []dashboard.Tile
+	tap := &dashboard.Action{Service: "homeassistant.toggle"}
+	for i := 0; i < 24; i++ {
+		livingTiles = append(livingTiles, dashboard.Tile{
+			Entity: "light.lamp",
+			Name:   "Lamp",
+			Icon:   "lamp",
+			Value:  "On · 80%",
+			On:     i%2 == 0,
+			Tap:    tap,
+		})
+	}
+	drawn := dashboard.Drawn{
+		Version: 1,
+		Sections: []dashboard.Section{
+			{Blocks: []dashboard.Block{{Heading: "Living Room"}, {Tiles: livingTiles}}},
+			{Blocks: []dashboard.Block{{Heading: "Kitchen"}, {Tiles: livingTiles[:12]}}},
+		},
+	}
+	dashScene := scene{now: now, phase: "idle", showDash: true, dashMode: config.DashboardDrawn, dashPath: "home/main", drawn: drawn}
+	// Present with a pressed tile + pulsing critical notification to verify S1 (neither the
+	// press tint nor the full-screen red pulse leaks into lastLive.frame.sdfQuads).
+	dashPress := dashScene
+	dashPress.showNotification = true
+	dashPress.notification = notify.Notification{ID: "crit-dash", Title: "Alert", Message: "Test", Critical: true}
+	dashPress.notifyPulse = 0.8
+	dashPress.press = pressView{on: true, at: image.Pt(120, 120)}
+	if _, ok := d.tryGPUUI(dashPress, now); !ok || d.gpuUI.prof.lastPath != "dash" {
+		t.Fatalf("GPU Dashboard (press+pulse) failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if got := len(d.gpuUI.lastLive.frame.sdfQuads); got != 2 {
+		t.Fatalf("lastLive captured %d sdfQuads during press+pulse, want only 2 (dashboard handle)", got)
+	}
+	if _, ok := d.tryGPUUI(dashScene, now); !ok || d.gpuUI.prof.lastPath != "dash" {
+		t.Fatalf("GPU Dashboard failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if dt, _ := r.dash(); len(dt) == 0 {
+		t.Fatal("GPU Dashboard published zero tile tap zones (dashVisMode=1 zone capture broken)")
+	}
+	if !d.gpuUI.lastLive.valid || d.gpuUI.lastLive.source != "dash" {
+		t.Fatalf("lastLive after Dashboard = %+v, want valid dash snapshot", d.gpuUI.lastLive)
+	}
+
+	// Open Drawer over live GPU Dashboard with NO CPU r.under capture: opening slide animates
+	// over sharp t3, then once settled at peak dim switches to 1/4-res Kawase blur in t8.
+	r.under.gen, r.under.pix = 0, nil
+	drwOverDash := dashScene
+	drwOverDash.showDrawer = true
+	drwOverDash.drawerTab = drawerRadio
+	drwOverDash.radio = home.Radio{Configured: true, Stations: []string{"Jazz FM", "News Radio"}}
+	if _, ok := d.tryGPUUI(drwOverDash, now); !ok || d.gpuUI.prof.lastPath != "drawer" {
+		t.Fatalf("v2 Drawer open over live GPU Dashboard failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if d.gpuUI.texOwner[fxSlotFrozen] != fxOwnerFreeze {
+		t.Fatalf("expected t3=Freeze during Drawer slide-in, got %v", d.gpuUI.texOwner[fxSlotFrozen])
+	}
+	// Settled frame past fxDrawerSlideMs builds & binds Kawase blur t8 at peak dim.
+	settledAt := now.Add(160 * time.Millisecond)
+	drwOverDash.now = settledAt
+	if _, ok := d.tryGPUUI(drwOverDash, settledAt); !ok || d.gpuUI.prof.lastPath != "drawer" {
+		t.Fatalf("v2 frosted settled Drawer over Dashboard failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if d.gpuUI.texOwner[fxSlotFrozen] != fxOwnerFreeze || d.gpuUI.texOwner[fxSlotBlurB] != fxOwnerBlur {
+		t.Fatalf("expected t3=Freeze & t8=Blur when Drawer settles over Dashboard, got t3=%v t8=%v",
+			d.gpuUI.texOwner[fxSlotFrozen], d.gpuUI.texOwner[fxSlotBlurB])
+	}
+	// Closing Drawer triggers 60 fps slide-out un-dimming over sharp t3!
+	if _, ok := d.tryGPUUI(dashScene, settledAt.Add(30*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "drawer_close" {
+		t.Fatalf("Drawer close slide-out over Dashboard failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	// After close finishes, resetDrawer releases t3/t7/t8 and Dashboard resumes cleanly.
+	afterClose := settledAt.Add(200 * time.Millisecond)
+	if _, ok := d.tryGPUUI(dashScene, afterClose); !ok || d.gpuUI.prof.lastPath != "dash" {
+		t.Fatalf("Dashboard resume after Drawer close failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if d.gpuUI.texOwner[fxSlotFrozen] != fxOwnerNone || d.gpuUI.texOwner[fxSlotBlurB] != fxOwnerNone {
+		t.Fatalf("resetDrawer did not release freeze/blur after Drawer close: t3=%v t8=%v",
+			d.gpuUI.texOwner[fxSlotFrozen], d.gpuUI.texOwner[fxSlotBlurB])
+	}
+
+	// M2 regression: navigating from tall GPU Dashboard A to short CPU Dashboard B must clear
+	// lastLive so opening Drawer over B cannot flatten stale view A into t3!
+	shortDash := dashScene
+	shortDash.dashPath = "home/short"
+	shortDash.drawn = dashboard.Drawn{
+		Version:  1,
+		Sections: []dashboard.Section{{Blocks: []dashboard.Block{{Tiles: livingTiles[:1]}}}},
+	}
+	if _, ok := d.tryGPUUI(shortDash, afterClose); ok {
+		t.Fatal("expected short 1-tile dashboard to fall back to CPU")
+	}
+	if d.gpuUI.lastLive.valid {
+		t.Fatalf("short dashboard left stale lastLive valid (%+v)", d.gpuUI.lastLive)
+	}
+	drwOverShort := shortDash
+	drwOverShort.showDrawer = true
+	drwOverShort.drawerTab = drawerRadio
+	drwOverShort.radio = drwOverDash.radio
+	if _, ok := d.tryGPUUI(drwOverShort, afterClose); ok {
+		t.Fatal("Drawer over short dashboard with no r.under unexpectedly reused stale t3 snapshot")
+	}
+	// Re-enter tall Dashboard A so Thermostat test has a fresh live snapshot.
+	if _, ok := d.tryGPUUI(dashScene, afterClose); !ok || d.gpuUI.prof.lastPath != "dash" {
+		t.Fatalf("re-enter tall GPU Dashboard failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+
+	// GPU Thermostat Sheet (dashClimate) over frosted Kawase Dashboard + Mode B streaming dot.
+	climScene := dashScene
+	climScene.now = afterClose
+	climScene.streaming = true
+	climScene.dashClimate = &climateView{
+		now: dashboard.ClimateNow{
+			Entity:     "climate.lounge",
+			Name:       "Lounge",
+			State:      "heat",
+			HasCurrent: true,
+			Current:    20.5,
+			HasTarget:  true,
+			Target:     21.5,
+			Modes:      []string{"off", "heat", "auto"},
+			Presets:    []string{"eco", "comfort"},
+			Preset:     "comfort",
+		},
+	}
+	if _, ok := d.tryGPUUI(climScene, afterClose); !ok || d.gpuUI.prof.lastPath != "controls" {
+		t.Fatalf("GPU Thermostat sheet over frosted Dashboard failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if d.gpuUI.texOwner[fxSlotBlurB] != fxOwnerBlur || d.gpuUI.texOwner[fxSlotDrawer] != fxOwnerControls {
+		t.Fatalf("Thermostat slot owners: blurB=%v t4=%v, want Blur & Controls",
+			d.gpuUI.texOwner[fxSlotBlurB], d.gpuUI.texOwner[fxSlotDrawer])
+	}
+	if _, in := r.climateAt(dw/2, dh/2); !in {
+		t.Fatal("GPU Thermostat sheet did not publish climateAt hit zones")
+	}
+	fbClim1 := readCanvasFB(sdev)
+	// Stepping temperature target updates card pixels while keeping t8 frosted backdrop cached.
+	climStep := climScene
+	climStep.dashClimate = &climateView{now: climScene.dashClimate.now}
+	climStep.dashClimate.now.Target = 23.0
+	if _, ok := d.tryGPUUI(climStep, afterClose.Add(50*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "controls" {
+		t.Fatalf("GPU Thermostat sheet step failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	fbClim2 := readCanvasFB(sdev)
+	climDiff := 0
+	for y := 60; y < dh-60; y++ {
+		for x := 160; x < dw-160; x++ {
+			if fbClim1.RGBAAt(x, y) != fbClim2.RGBAAt(x, y) {
+				climDiff++
+			}
+		}
+	}
+	if climDiff < 15 {
+		t.Fatalf("GPU Thermostat target step did not update framebuffer card pixels (diff=%d)", climDiff)
+	}
+
+	// Hole-punched Radar full overlay paint + PaintFXSurfaceRows 60 px top-band partial update,
+	// verifying pixels below the 60 px top band (home pin & bottom credit) survive intact in fb0!
+	rf0 := image.NewRGBA(image.Rect(0, 0, 320, 200))
+	fillCanvas(rf0, color.RGBA{20, 40, 80, 255})
+	rf1 := image.NewRGBA(image.Rect(0, 0, 320, 200))
+	fillCanvas(rf1, color.RGBA{20, 40, 80, 255})
+	radScene := scene{
+		now:       now,
+		phase:     "idle",
+		showRadar: true,
+		radar: home.RadarView{
+			Home:   image.Pt(dw/2, dh/2),
+			Credit: "RainViewer",
+			Frames: []home.RadarFrame{
+				{Image: rf0, At: now.Add(-10 * time.Minute)},
+				{Image: rf1, At: now},
+			},
+		},
+	}
+	if _, ok := d.tryGPUUI(radScene, now); !ok || d.gpuUI.prof.lastPath != "radar" {
+		t.Fatalf("GPU Radar initial frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	fbRad0 := readCanvasFB(sdev)
+	radStep := radScene
+	radStep.now = now.Add(radarStep)
+	if _, ok := d.tryGPUUI(radStep, radStep.now); !ok || d.gpuUI.prof.lastPath != "radar" {
+		t.Fatalf("GPU Radar partial top-band step failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	fbRad1 := readCanvasFB(sdev)
+	// Bottom band (y=dh-48..dh-4) holds the RainViewer credit & controls baked into t2 during
+	// the initial full paint; partial top-band upload must keep those GPU pixels 100% intact.
+	radOverlayPx, radChanged := 0, 0
+	for y := dh - 48; y < dh-4; y++ {
+		for x := 0; x < dw; x++ {
+			p0, p1 := fbRad0.RGBAAt(x, y), fbRad1.RGBAAt(x, y)
+			if p0 != p1 {
+				radChanged++
+			}
+			if p1.R > 60 || p1.G > 80 || p1.B > 120 {
+				radOverlayPx++
+			}
+		}
+	}
+	if radChanged > 0 || radOverlayPx < 20 {
+		t.Fatalf("Radar partial top-band update disturbed lower overlay: changed=%d overlayPx=%d", radChanged, radOverlayPx)
+	}
+
+	// (e) Section 4 Gate #4: Mid-flight GPU helper crash recovery + GPU re-entry!
 	//     Kill the live helper mid-session, verify tryGPUUI cleanly falls back to CPU, CPU Present
 	//     drops UsingGPU, and once the retry window elapses GPU recovers and tryGPUUI runs again.
 	if !sdev.UsingGPU() {
@@ -388,5 +596,85 @@ func TestLLVMPipeP2SunriseKawaseBlurSettingsAndCrashRecovery(t *testing.T) {
 	}
 	if _, ok := d.tryGPUUI(sCatA, now); !ok || d.gpuUI.prof.lastPath != "settings" {
 		t.Fatalf("tryGPUUI failed to recover after GPU re-entry: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+}
+
+// TestDrawnDashboardMeasureZonesMatchCPU verifies that dashVisMode=1 (used by Show and Spot GPU
+// Drawn Dashboard measure passes) records the EXACT same tap zones as CPU dashVisMode=0 across
+// every block type (Tiles, Pictures, Rows, Forecast, Picture, Picture+Elements, Text, Graph, Gauge).
+func TestDrawnDashboardMeasureZonesMatchCPU(t *testing.T) {
+	tapA := &dashboard.Action{Service: "light.toggle"}
+	tapB := &dashboard.Action{Service: "switch.toggle"}
+	picImg := image.NewRGBA(image.Rect(0, 0, 320, 180))
+	fillCanvas(picImg, color.RGBA{50, 90, 130, 255})
+
+	sec := dashboard.Section{
+		Blocks: []dashboard.Block{
+			{Heading: "All Blocks"},
+			{Tiles: []dashboard.Tile{
+				{Entity: "light.one", Name: "One", Icon: "lamp", On: true, Tap: tapA},
+				{Entity: "climate.hall", Name: "Hall", Icon: "thermometer", Value: "21°"},
+				{Entity: "sensor.temp", Name: "Temp", Icon: "thermometer", Value: "20°"}, // non-interactive
+			}},
+			{Pictures: []dashboard.Picture{
+				{Image: picImg, Name: "Cam 1", Tap: tapA},
+				{Image: picImg, Name: "Cam 2", Tap: tapB},
+			}},
+			{Title: "Entities", Rows: []dashboard.Tile{
+				{Entity: "switch.fan", Name: "Fan", Icon: "fan", Tap: tapB},
+				{Entity: "media_player.tv", Name: "TV", Icon: "television"},
+			}},
+			{Forecast: &dashboard.Forecast{
+				Current:   true,
+				Name:      "Weather",
+				Icon:      "weather-sunny",
+				Condition: "Sunny",
+				Temp:      "20°",
+				Tap:       tapA,
+			}},
+			{Title: "Note", Text: []string{"Non-interactive markdown text"}},
+			{Graph: &dashboard.Graph{Name: "Power", Icon: "flash", Value: "3 W", High: 3, Points: []float64{1, 2, 3}}},
+			{Gauge: &dashboard.Gauge{Name: "CPU", Value: "42%", Frac: 0.42}},
+			{Picture: &dashboard.Picture{
+				Image: picImg,
+				Name:  "Floorplan",
+				Elements: []dashboard.Element{
+					{X: 0.25, Y: 0.5, ShiftX: -0.5, ShiftY: -0.5, Icon: "lamp", Tap: tapA},
+					{X: 0.75, Y: 0.5, ShiftX: -0.5, ShiftY: -0.5, Label: "21°", Tap: tapB},
+				},
+			}},
+			{Picture: &dashboard.Picture{Image: picImg, Name: "Plain Pic", Tap: tapB}},
+		},
+	}
+
+	// Render into a tall canvas at dashVisMode=3 (draw all blocks inside dst.Rect while clamping
+	// graph/picture-elements heights to r.h=480) so every block draws and records its exact zones.
+	cpuCanvas := image.NewRGBA(image.Rect(0, 0, 960, 4000))
+	rCPU := newRenderer(cpuCanvas)
+	rCPU.w, rCPU.h = 960, 480
+	rCPU.useFont()
+	rCPU.dashVisMode = 3
+	pal := rCPU.palette(dashboard.Theme{})
+	var cpuTiles []dashTile
+	cpuH := rCPU.section(sec, 20, 20, 440, pal, dashAdjusting{}, &cpuTiles)
+	rCPU.dashVisMode = 0
+
+	rMeas := newRenderer(image.NewRGBA(image.Rect(0, 0, 960, 480)))
+	rMeas.useFont()
+	rMeas.dashVisMode = 1
+	var measTiles []dashTile
+	measH := rMeas.section(sec, 20, 20, 440, pal, dashAdjusting{}, &measTiles)
+	rMeas.dashVisMode = 0
+
+	if measH != cpuH {
+		t.Fatalf("section height mismatch: dashVisMode=1 got %d, CPU got %d", measH, cpuH)
+	}
+	if len(measTiles) != len(cpuTiles) || len(measTiles) < 9 {
+		t.Fatalf("zone count mismatch: dashVisMode=1 got %d, CPU got %d (want >=9)", len(measTiles), len(cpuTiles))
+	}
+	for i := range cpuTiles {
+		if measTiles[i].r != cpuTiles[i].r || measTiles[i].entity != cpuTiles[i].entity || measTiles[i].name != cpuTiles[i].name {
+			t.Errorf("zone[%d] mismatch:\n  meas: %+v\n   cpu: %+v", i, measTiles[i], cpuTiles[i])
+		}
 	}
 }
