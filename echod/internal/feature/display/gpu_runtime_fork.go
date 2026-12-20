@@ -709,6 +709,7 @@ func sdfThumbItem(x0, x1 float32, c color.RGBA, flags uint32) [12]float32 {
 // gpuLayerFrame describes one complete GPU Layer Runtime frame (base backdrop + up to 3 page/SDF
 // item sets; Set 3 is reserved for Mode B overlays).
 type gpuLayerFrame struct {
+	baseProg     uint32 // 0 defaults to fxProgLayerBase; e.g. fxProgBlurBase for v2 Kawase blur
 	baseMode     float32
 	baseReads    uint32
 	dim0, dim1   float32
@@ -761,6 +762,14 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 			return 0, false
 		}
 	}
+	// When a critical notification is pulsing, paint the pulsing red screen wash as a full-screen
+	// Set 2 SDF quad (strictly below Set 3's static critical notification card + buttons) so the
+	// card stays cached in canvas_tex with 0% CPU pixel fill and zero canvas re-uploads.
+	if s.showNotification && s.notifyPulse > 0 {
+		pc := pulseColor(s.notifyPulse)
+		f.sdfQuads = [][12]float32{sdfRectItem(d.r.dst.Rect, pc, 1, 0, 0)}
+		f.baseTop = max(f.baseTop, int(pc.R), int(pc.G), int(pc.B))
+	}
 	if len(f.set0Quads) > 0 {
 		p := [][4]float32{
 			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
@@ -802,5 +811,9 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 	if d.dev.LiftBusy() {
 		everyMs, untilMs = 0, 0
 	}
-	return d.presentFXModeB(s, gen, fxProgLayerBase, baseParams, f.baseReads, everyMs, untilMs, f.baseTop, f.portalPill, f.clearAlerts, f.forceHeader, f.ytappActive)
+	baseProg := f.baseProg
+	if baseProg == 0 {
+		baseProg = fxProgLayerBase
+	}
+	return d.presentFXModeB(s, gen, baseProg, baseParams, f.baseReads, everyMs, untilMs, f.baseTop, f.portalPill, f.clearAlerts, f.forceHeader, f.ytappActive)
 }

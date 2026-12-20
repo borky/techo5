@@ -619,14 +619,14 @@ func TestGPUYTAppSlotsZonesAndBlockers(t *testing.T) {
 		{"cue", func(s scene) scene { s.cue = "replying"; return s }},
 		{"volSlider", func(s scene) scene { s.volSlider.open = true; return s }},
 		{"appsPop", func(s scene) scene { s.appsPop = true; return s }},
-		{"notifyPulse", func(s scene) scene { s.showNotification = true; s.notifyPulse = 0.5; return s }},
 	}
 	for _, b := range blockers {
 		if !gpuYTAppBlocked(b.set(clean)) {
 			t.Errorf("%s must block the GPU YouTube path", b.name)
 		}
 	}
-	// Transient Mode B overlays must stay on the GPU YouTube path and activate Mode B compositing.
+	// Transient Mode B overlays (including pulsing critical notifications) stay on GPU YouTube and
+	// activate Mode B compositing.
 	modeBOverlays := []struct {
 		name string
 		set  func(scene) scene
@@ -634,6 +634,7 @@ func TestGPUYTAppSlotsZonesAndBlockers(t *testing.T) {
 		{"showVolume", func(s scene) scene { s.showVolume = true; return s }},
 		{"popup", func(s scene) scene { s.popup = &hass.Event{}; return s }},
 		{"showNotification", func(s scene) scene { s.showNotification = true; return s }},
+		{"notifyPulse", func(s scene) scene { s.showNotification = true; s.notifyPulse = 0.5; return s }},
 		{"streaming", func(s scene) scene { s.streaming = true; return s }},
 	}
 	for _, ov := range modeBOverlays {

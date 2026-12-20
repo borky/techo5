@@ -117,15 +117,17 @@ func gpuTakeoverBlocked(s scene) bool {
 	return s.showVideo || s.redClockFace() || s.callPageUp() || s.ring.any() || s.pin.open ||
 		s.setupAsking || s.showVideoAsk || s.portal != nil || s.bt.Pairing || s.qrscan != nil ||
 		s.camtest != nil || s.volSlider.open || s.cue != "" || rainbowHere(s) ||
-		s.appsPop || s.showWifi || s.photoHide != nil || s.notifyPulse > 0
+		s.appsPop || s.showWifi || s.photoHide != nil
 }
 
 // gpuOverlayActive reports transient overlays that composite cleanly onto the Mode B transparent
 // overlay canvas over any GPU scrolling page (preserving exact render.go z-order and tap targets).
+// Pulsing critical notifications keep their static card + buttons + red border in Mode B Set 3
+// while Set 2 paints the 60 fps red screen pulse underneath.
 func gpuOverlayActive(s scene) bool {
 	return s.streaming || s.listening || s.updateActive || s.showVolume || s.callOverPage() ||
 		s.announceRecording || s.showAnnouncement || s.showReminder ||
-		(s.showNotification && s.notifyPulse == 0) || s.popup != nil
+		s.showNotification || s.popup != nil
 }
 
 // clearOverlayBands zeroes only the row spans touched by bands on img, avoiding a full 4 MB canvas
@@ -300,20 +302,25 @@ func scanOverlayBands(img *image.RGBA, zeroRow *[]byte) (bands []image.Rectangle
 //	volumeBar -> recording/announcement strip -> reminder/notify/popup card -> header ->
 //	callBarDraw -> updateOverlay -> streamingDot.
 func (r *renderer) drawModeBOverlays(s scene, includeHeader bool) {
-	if s.showVolume {
-		r.volumeBar(s)
-	}
-	switch {
-	case s.announceRecording:
-		r.recordingStrip(s)
-	case s.showAnnouncement:
-		r.announcementStrip(s)
+	critPulse := s.showNotification && s.notifyPulse > 0
+	if !critPulse {
+		if s.showVolume {
+			r.volumeBar(s)
+		}
+		switch {
+		case s.announceRecording:
+			r.recordingStrip(s)
+		case s.showAnnouncement:
+			r.announcementStrip(s)
+		}
 	}
 	r.cardsUnder = cardsUnder(s)
 	if s.showReminder && !criticalOnTop(s.showNotification, s.notification) {
 		r.reminderCard(s)
 	} else if s.showNotification {
+		r.skipCriticalScreen = true
 		r.notifyCard(s)
+		r.skipCriticalScreen = false
 	} else if s.popup != nil {
 		r.popupCard(s, *s.popup)
 	}
@@ -440,6 +447,8 @@ func (d *Display) presentFXModeB(
 
 	var nextCap time.Duration
 	switch {
+	case s.showNotification && s.notifyPulse > 0:
+		nextCap = pulseFrame
 	case s.updateActive:
 		nextCap = 250 * time.Millisecond
 	case s.showVolume || s.callOverPage() || s.announceRecording || s.showAnnouncement ||

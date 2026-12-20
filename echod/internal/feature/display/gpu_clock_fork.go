@@ -5,6 +5,7 @@ package display
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"image/draw"
 	"log/slog"
 	"math"
@@ -22,16 +23,55 @@ import (
 
 // fxGlowShader uniforms:
 //
-//	p[0] = (groundR, groundG, groundB, 0)
-//	p[1] = (col0R, col0G, col0B, 0)
-//	p[2] = (col1R, col1G, col1B, 0)
-//	p[3] = (col2R, col2G, col2B, 0)
-//	p[4] = (px0, py0, px1, py1) -- initial radians for blobs 0 and 1 at since=0
-//	p[5] = (px2, py2, px3, py3) -- initial radians for blobs 2 and 3 at since=0
+//	Mode 0 (p[0].w < 0.5, Glow clock):
+//	  p[0] = (groundR, groundG, groundB, 0)
+//	  p[1..3] = blob colors 0..2
+//	  p[4..5] = initial radians for blobs 0..3 at since=0
+//	Mode 1 (p[0].w >= 0.5, Sunrise sky + rising glowing sun + optional face):
+//	  p[0] = (topR, topG, topB, 1)
+//	  p[1] = (botR, botG, botB, progress)
+//	  p[2] = (sunR, sunG, sunB, faceOn)
+//	  p[3] = (cx, cy, rad, 0)
 const fxGlowShader = `
 vec3 fx(vec2 c) {
-	float t = since;
 	vec2 uv = c / csize;
+	if (p[0].w >= 0.5) {
+		vec3 bg = mix(p[0].rgb, p[1].rgb, uv.y);
+		vec2 sunC = p[3].xy;
+		float rad = max(p[3].z, 1.0);
+		vec3 sunCol = p[2].rgb;
+		float d = length(c - sunC);
+		// Soft radial glow matching render_sunrise.go's 6 stacked concentric rings (~0.70 at sun
+		// edge down to ~0.24 near 1.75*rad, with a 4 px smooth outer feather).
+		float outer = rad * 1.75;
+		if (d < outer) {
+			float u = clamp((d - rad) / max(rad * 0.75, 1.0), 0.0, 1.0);
+			float haloA = mix(0.70, 0.24, u * u) * clamp((outer - d) / 4.0, 0.0, 1.0);
+			bg = mix(bg, sunCol, haloA);
+			float discA = clamp(0.5 - (d - rad), 0.0, 1.0);
+			if (discA > 0.0) {
+				vec3 sc = sunCol;
+				if (p[2].w >= 0.5) {
+					vec3 ink = sunCol * vec3(0.35, 0.25, 0.20);
+					float eyeR = max(rad / 9.0, 3.0);
+					float eyeD = min(
+						length(c - (sunC + vec2(-rad / 3.0, -rad / 4.0))),
+						length(c - (sunC + vec2( rad / 3.0, -rad / 4.0)))
+					) - eyeR;
+					float sx = clamp((c.x - sunC.x) / (rad * 0.52), -1.0, 1.0);
+					vec2 smilePt = sunC + vec2(sx * rad * 0.52, rad * (0.18 + 0.30 * (1.0 - sx * sx)));
+					float smileD = length(c - smilePt) - max(rad / 14.0, 2.0);
+					float fA = clamp(0.5 - min(eyeD, smileD), 0.0, 1.0);
+					sc = mix(sc, ink, fA);
+				}
+				bg = mix(bg, sc, discA);
+			}
+		}
+		vec4 fg = texture2D(t2, uv);
+		return clamp(fg.rgb + bg * (1.0 - fg.a), 0.0, 1.0);
+	}
+
+	float t = since;
 	float asp = csize.x / max(csize.y, 1.0);
 
 	// 4 Lissajous blobs matching glow.go's periods, phases, sizes and color indices.
@@ -157,11 +197,12 @@ type flipCardSlot struct {
 }
 
 type gpuClockState struct {
-	glowGen    uint64
-	glowKey    string
-	glowImg    *image.RGBA
-	glowPortal image.Rectangle
-	glowTop    int
+	glowGen      uint64
+	glowKey      string
+	glowPortal   image.Rectangle
+	glowTop      int
+	sunSkipRect  image.Rectangle
+	sunSkipOffer skipOffer
 
 	flipGen    uint64
 	flipAt     time.Time
@@ -170,12 +211,13 @@ type gpuClockState struct {
 }
 
 func (d *Display) releaseGlow(dev interface{ ReleaseFXTexture(uint32) }) {
-	if d.gpuUI.clock.glowImg == nil && d.gpuUI.texOwner[fxTexOverlay] != fxOwnerGlow {
+	if d.gpuUI.clock.glowGen == 0 && d.gpuUI.texOwner[fxTexOverlay] != fxOwnerGlow {
 		return
 	}
-	d.gpuUI.clock.glowImg = nil
 	d.gpuUI.clock.glowKey = ""
 	d.gpuUI.clock.glowGen = 0
+	d.gpuUI.clock.sunSkipRect = image.Rectangle{}
+	d.gpuUI.clock.sunSkipOffer = skipOffer{}
 	d.gpuUI.releaseOwned(dev, fxTexOverlay, fxOwnerGlow)
 }
 
@@ -216,11 +258,15 @@ func glowBlobPhases(tSec float64) (p4, p5 [4]float32) {
 // ~0% CPU, caching the premultiplied clock foreground in t2 across the whole minute (when no timer
 // or call is active).
 func (d *Display) tryGPUGlowClock(s scene, now time.Time) (time.Duration, bool) {
+	if s.sunrise > 0 {
+		// Hand off to tryGPUSunrise right after without tearing down its shared fxOwnerGlow cache.
+		return 0, false
+	}
 	if d.dev == nil || d.r == nil || len(d.shots) > 0 || s.press.on || s.slideshow != nil ||
 		s.style.style() != styleGlow || s.phase != "idle" || s.nowPlaying || s.strip ||
 		s.showDash || s.showSheet || s.showDrawer || s.showWeather || s.showCalendar ||
 		s.showDeck || s.showCamera || s.showAlert || s.showCast || s.showRadar || s.eq != nil ||
-		s.addonPage != nil || s.addonFace != nil || s.custom.name != "" || s.sunrise > 0 ||
+		s.addonPage != nil || s.addonFace != nil || s.custom.name != "" ||
 		s.slideshowScreensaver != nil || gpuBaseBlocked(s) {
 		d.releaseGlow(d.dev)
 		return 0, false
@@ -252,24 +298,25 @@ func (d *Display) tryGPUGlowClock(s scene, now time.Time) (time.Duration, bool) 
 	}
 	fgKey = fmt.Sprintf("glow|%s|%v|%v|%v|%v|%v|%dx%d", fgKey, walnut, amber, cream, dim, ember, r.w, r.h)
 
-	if d.gpuUI.clock.glowGen != gen || d.gpuUI.clock.glowKey != fgKey || d.gpuUI.clock.glowImg == nil ||
+	if d.gpuUI.clock.glowGen != gen || d.gpuUI.clock.glowKey != fgKey ||
 		d.gpuUI.texOwner[fxTexOverlay] != fxOwnerGlow {
-		if d.gpuUI.clock.glowImg == nil || d.gpuUI.clock.glowImg.Rect != r.dst.Rect {
-			d.gpuUI.clock.glowImg = image.NewRGBA(r.dst.Rect)
-		}
-		origDst := r.dst
-		r.dst = d.gpuUI.clock.glowImg
-		r.transparentGround = true
-		r.draw(s)
-		r.transparentGround = false
-		d.gpuUI.clock.glowPortal = r.portalPillAt()
-		r.dst = origDst
-
-		if err := d.dev.SetFXTexture(fxTexOverlay, d.gpuUI.clock.glowImg, false, 0, 0); err != nil {
+		var fgTop int
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerGlow, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			origDst := r.dst
+			r.dst = dst
+			r.transparentGround = true
+			r.draw(s)
+			r.transparentGround = false
+			d.gpuUI.clock.glowPortal = r.portalPillAt()
+			fgTop = brightestRGBAFast(dst)
+			r.dst = origDst
+			return 0, 0, true
+		})
+		if err != nil {
 			slog.Warn("gpu ui: glow foreground upload failed", "err", err)
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexOverlay, fxOwnerGlow)
 		d.gpuUI.clock.glowGen = gen
 		d.gpuUI.clock.glowKey = fgKey
 		c2 := lerp(dim, amber, 0.3)
@@ -282,7 +329,7 @@ func (d *Display) tryGPUGlowClock(s scene, now time.Time) (time.Duration, bool) 
 		} {
 			bgMax = max(bgMax, int(c.R), int(c.G), int(c.B))
 		}
-		d.gpuUI.clock.glowTop = max(brightestRGBAFast(d.gpuUI.clock.glowImg), bgMax)
+		d.gpuUI.clock.glowTop = max(fgTop, bgMax)
 	}
 
 	c2 := lerp(dim, amber, 0.3)
@@ -322,6 +369,131 @@ func (d *Display) tryGPUGlowClock(s scene, now time.Time) (time.Duration, bool) 
 		return fxLiftPace, true
 	}
 	return nextWait, true
+}
+
+// tryGPUSunrise renders the sunrise sky gradient, rising sun + soft halo, and optional sun face
+// analytically on the GPU (fxGlowShader mode 1, 0 extra shader slots) under a cached hole-punched
+// foreground (clock, date, optional skip button, header) in t2, with Mode B overlay compositing.
+func (d *Display) tryGPUSunrise(s scene, now time.Time) (time.Duration, bool) {
+	if d.dev == nil || d.r == nil || len(d.shots) > 0 || s.sunrise <= 0 || s.phase != "idle" ||
+		s.press.on || s.showDash || s.showSheet || s.showDrawer || s.appsPop || s.ytapp != nil ||
+		s.showWeather || s.showCalendar || s.showDeck || s.showCamera || s.showAlert ||
+		s.showCast || s.showRadar || s.eq != nil || s.addonPage != nil || s.addonFace != nil ||
+		s.custom.name != "" || d.r.rainbowCovering(s) || gpuTakeoverBlocked(s) ||
+		(s.showNotification && s.notifyPulse > 0) {
+		if s.sunrise > 0 || (len(d.gpuUI.clock.glowKey) >= 4 && d.gpuUI.clock.glowKey[:4] == "sun|") {
+			d.releaseGlow(d.dev)
+		}
+		return 0, false
+	}
+	gen := d.gpuUI.ensureGlowProgram(d.dev)
+	if gen == 0 {
+		return 0, false
+	}
+
+	r := d.r
+	r.useFont()
+	p := min(max(s.sunrise, 0), 1)
+	base := r.h/2 - r.s(56)
+	ink := sunriseInk(p, float64(base-capHeight(r.clock)/2)/float64(r.h-1))
+	offer := sunriseSkip(s.now)
+	showSkip := offer != nil && !skipOccluded(s) && !r.rainbowCovering(s)
+	var skipSig string
+	if showSkip {
+		skipSig = fmt.Sprintf("%s|%s|%d|%.2f", offer.token.ID, offer.label, offer.token.At.Unix(), math.Round(p*20)/20)
+	}
+	playWord := playingWord(s)
+	fgKey := fmt.Sprintf("sun|%d|%v|%s|%v|%s|%v|%v|%v|%dx%d|%v|%s|%d|%s|%s|%s|%s|%v|%s|%v|%v",
+		s.now.Truncate(time.Minute).Unix(), ink, skipSig, s.muted, s.linkDown,
+		s.addonListening, s.unlitMute, s.micOffSaid(), r.w, r.h, r.faceKey(), screenLang(), r.textSize,
+		s.missed, s.slideshowTrouble, playWord, s.bt.Connected, s.nowPlaying, s.libraryWord, s.modernMusic, s.spoken)
+
+	if d.gpuUI.clock.glowGen != gen || d.gpuUI.clock.glowKey != fgKey ||
+		d.gpuUI.texOwner[fxTexOverlay] != fxOwnerGlow {
+		var fgTop int
+		var skipRect image.Rectangle
+		var skipOff skipOffer
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerGlow, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press.on = false
+			r.skipDrawn, r.skipDrawnOffer = image.Rectangle{}, skipOffer{}
+			r.sunriseClock(s, p)
+			if showSkip {
+				r.sunriseSkipButton(*offer, p)
+			}
+			r.footer(s)
+			skipRect, skipOff = r.skipDrawn, r.skipDrawnOffer
+			r.setPortalPill(image.Rectangle{})
+			r.header(s)
+			d.gpuUI.clock.glowPortal = r.portalPillAt()
+			fgTop = brightestRGBAFast(dst)
+			r.dst = origDst
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: sunrise foreground upload failed", "err", err)
+			return 0, false
+		}
+		d.gpuUI.clock.glowGen = gen
+		d.gpuUI.clock.glowKey = fgKey
+		d.gpuUI.clock.glowTop = fgTop
+		d.gpuUI.clock.sunSkipRect = skipRect
+		d.gpuUI.clock.sunSkipOffer = skipOff
+	}
+
+	topCol := sunriseSkyAt(p, 0)
+	botCol := sunriseSkyAt(p, 1)
+	sunCol := lerpRGB(color.RGBA{219, 74, 28, 255}, color.RGBA{255, 246, 205, 255}, p)
+	rad := float32(float64(r.h) * (0.15 + 0.07*p))
+	cy := float32(float64(r.h)*1.12 - float64(r.h)*0.40*p)
+	cx := float32(r.w) * 0.5
+	var faceOn float32
+	if s.sunriseFace {
+		faceOn = 1
+	}
+	params := [][4]float32{
+		{float32(topCol.R) / 255, float32(topCol.G) / 255, float32(topCol.B) / 255, 1},
+		{float32(botCol.R) / 255, float32(botCol.G) / 255, float32(botCol.B) / 255, float32(p)},
+		{float32(sunCol.R) / 255, float32(sunCol.G) / 255, float32(sunCol.B) / 255, faceOn},
+		{cx, cy, rad, 0},
+	}
+	bgTop := max(int(topCol.R), int(topCol.G), int(topCol.B), int(botCol.R), int(botCol.G), int(botCol.B), int(sunCol.R), int(sunCol.G), int(sunCol.B))
+	baseTop := max(d.gpuUI.clock.glowTop, bgTop)
+
+	nextCap, ok := d.presentFXModeB(s, gen, fxProgGlow, params, 1<<fxTexOverlay, 0, 0, baseTop, d.gpuUI.clock.glowPortal, true, false, false)
+	if !ok {
+		return 0, false
+	}
+	// Clear clock tap targets that renderer.draw resets every frame so quick taps on sunrise
+	// cannot hit stale weather, date, timer, or next-event zones from the clock face.
+	r.setWeatherAt(image.Rectangle{})
+	r.setTempAt(image.Rectangle{})
+	r.setDateAt(image.Rectangle{})
+	r.setTimersAt(image.Rectangle{})
+	r.setNextAt(image.Rectangle{})
+	r.setNextCard(image.Rectangle{}, time.Time{})
+	if showSkip {
+		r.skipDrawn, r.skipDrawnOffer = d.gpuUI.clock.sunSkipRect, d.gpuUI.clock.sunSkipOffer
+		r.publishSkip(s)
+	} else {
+		r.skipDrawn, r.skipDrawnOffer = image.Rectangle{}, skipOffer{}
+		r.publishSkip(scene{})
+	}
+	next := time.Until(now.Truncate(time.Minute).Add(time.Minute))
+	if next > 5*time.Second {
+		next = 5 * time.Second
+	}
+	if nextCap > 0 && nextCap < next {
+		next = nextCap
+	}
+	if d.dev.LiftBusy() {
+		next = min(next, fxLiftPace)
+	}
+	return next, true
 }
 
 // gpuFlipBlocked checks whether any overlay, drawer, sheet, cue or page is covering the Flip clock

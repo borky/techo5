@@ -45,7 +45,6 @@ vec3 fx(vec2 c) {
 type gpuCameraState struct {
 	gen    uint64
 	ovKey  string
-	ovImg  *image.RGBA
 	ovTop  int
 	portal image.Rectangle
 	talkAt image.Rectangle
@@ -54,12 +53,12 @@ type gpuCameraState struct {
 
 func (g *gpuUIState) resetCamera(dev interface{ ReleaseFXTexture(uint32) }) {
 	c := &g.cam
-	if c.ovImg == nil &&
+	if c.gen == 0 && c.ovKey == "" &&
 		g.texOwner[fxTexChrome] != fxOwnerCamera &&
 		g.texOwner[fxTexOverlay] != fxOwnerCamera {
 		return
 	}
-	c.gen, c.ovKey, c.ovImg = 0, "", nil
+	c.gen, c.ovKey = 0, ""
 	if dev != nil {
 		g.releaseOwned(dev, fxTexChrome, fxOwnerCamera)
 		g.releaseOwned(dev, fxTexOverlay, fxOwnerCamera)
@@ -110,33 +109,30 @@ func (d *Display) tryGPUCamera(s scene, now time.Time) (time.Duration, bool) {
 		r.w, r.h, r.faceKey(), screenLang())
 
 	cs := &d.gpuUI.cam
-	if cs.gen != gen || cs.ovKey != ovKey || cs.ovImg == nil || cs.ovImg.Rect != r.dst.Rect ||
-		d.gpuUI.texOwner[fxTexOverlay] != fxOwnerCamera {
-		if cs.ovImg == nil || cs.ovImg.Rect != r.dst.Rect {
-			cs.ovImg = image.NewRGBA(r.dst.Rect)
-		}
-		clear(cs.ovImg.Pix)
-		origDst := r.dst
-		origPress := r.press
-		r.dst = cs.ovImg
-		r.press.on = false
-		r.skipCameraFrame = true
-		r.drawnSound, r.drawnTalk, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
-		r.setPortalPill(image.Rectangle{})
-		r.cameraView(s, v)
-		r.header(s)
-		r.publishCameraTaps()
-		r.skipCameraFrame = false
-		cs.portal = r.portalPillAt()
-		cs.ovTop = brightestRGBAFast(cs.ovImg)
-		r.dst = origDst
-		r.press = origPress
-
-		if err := d.dev.SetFXTexture(fxTexOverlay, cs.ovImg, false, 0, 0); err != nil {
+	if cs.gen != gen || cs.ovKey != ovKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerCamera {
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerCamera, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press.on = false
+			r.skipCameraFrame = true
+			r.drawnSound, r.drawnTalk, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
+			r.setPortalPill(image.Rectangle{})
+			r.cameraView(s, v)
+			r.header(s)
+			r.publishCameraTaps()
+			r.skipCameraFrame = false
+			cs.portal = r.portalPillAt()
+			cs.ovTop = brightestRGBAFast(dst)
+			r.dst = origDst
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
 			slog.Warn("gpu ui: camera overlay upload failed", "err", err)
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexOverlay, fxOwnerCamera)
 		cs.ovKey = ovKey
 	} else if s.talkOffered && !s.announceRecording && !s.showAnnouncement &&
 		!s.showReminder && !s.showNotification && s.popup == nil {
@@ -155,15 +151,18 @@ func (d *Display) tryGPUCamera(s scene, now time.Time) (time.Duration, bool) {
 		x := (r.w - b.Dx()) / 2
 		y := (r.h - b.Dy()) / 2
 		fr = image.Rect(x, y, x+b.Dx(), y+b.Dy())
+		d.gpuUI.claimSlot(fxTexChrome, fxOwnerCamera)
 		upErr = d.dev.SetFXTexture(fxTexChrome, v.Frame, false, 0, 0)
 	})
 	if upErr != nil || fr.Empty() {
 		if upErr != nil {
+			if d.gpuUI.texOwner[fxTexChrome] == fxOwnerCamera {
+				d.gpuUI.texOwner[fxTexChrome] = fxOwnerNone
+			}
 			slog.Warn("gpu ui: camera frame upload failed", "err", upErr)
 		}
 		return 0, false
 	}
-	d.gpuUI.claimSlot(fxTexChrome, fxOwnerCamera)
 	cs.gen = gen
 
 	ovTopY := float32(r.s(118))

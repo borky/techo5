@@ -55,6 +55,8 @@ type paint struct {
 	skipRainbowGlow bool
 	// skipCameraFrame skips copying v.Frame onto r.dst when building the GPU camera overlay texture.
 	skipCameraFrame bool
+	// skipCriticalScreen skips CPU fillCanvas(pulseColor) when Mode B draws the red pulse in Set 2.
+	skipCriticalScreen bool
 
 	// rowCard is the card the rows are planned for, when a round panel's rows may take more than one
 	// line (row_wrap.go); empty on the Show, whose rows keep one line each.

@@ -132,11 +132,6 @@ func TestModeBOverlayClassificationAndCanvasKind(t *testing.T) {
 		{"cue", func(s *scene) { s.cue = "listening" }},
 		{"appsPop", func(s *scene) { s.appsPop = true }},
 		{"photoHide", func(s *scene) { s.photoHide = &photoHideView{} }},
-		{"notifyPulse", func(s *scene) {
-			s.showNotification = true
-			s.notification = notify.Notification{Critical: true}
-			s.notifyPulse = 0.7
-		}},
 	}
 	for _, tc := range takeoverCases {
 		s := base
@@ -144,6 +139,14 @@ func TestModeBOverlayClassificationAndCanvasKind(t *testing.T) {
 		if !gpuTakeoverBlocked(s) {
 			t.Errorf("gpuTakeoverBlocked(%s) = false, want true", tc.name)
 		}
+	}
+	// Pulsing critical notifications now run via Mode B (Set 2 screen pulse + Set 3 cached card).
+	sCrit := base
+	sCrit.showNotification = true
+	sCrit.notification = notify.Notification{Critical: true}
+	sCrit.notifyPulse = 0.7
+	if gpuTakeoverBlocked(sCrit) || !gpuOverlayActive(sCrit) {
+		t.Errorf("notifyPulse: blocked=%v overlay=%v, want false, true", gpuTakeoverBlocked(sCrit), gpuOverlayActive(sCrit))
 	}
 
 	// shouldSlideDrawer must reject when any Mode B overlay or header pill is active, or when

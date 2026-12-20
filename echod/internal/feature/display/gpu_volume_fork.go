@@ -62,18 +62,18 @@ vec3 fx(vec2 c) {
 `
 
 type gpuVolumeState struct {
-	gen uint64
-	key string
-	img *image.RGBA
-	top int
+	gen  uint64
+	key  string
+	rect image.Rectangle
+	top  int
 }
 
 func (g *gpuUIState) resetVolume(dev interface{ ReleaseFXTexture(uint32) }) {
 	v := &g.volume
-	if v.img == nil && g.texOwner[fxTexOverlay] != fxOwnerVolume {
+	if v.gen == 0 && v.key == "" && g.texOwner[fxTexOverlay] != fxOwnerVolume {
 		return
 	}
-	v.img, v.key, v.gen = nil, "", 0
+	v.rect, v.key, v.gen = image.Rectangle{}, "", 0
 	if dev != nil {
 		g.releaseOwned(dev, fxTexOverlay, fxOwnerVolume)
 	}
@@ -135,49 +135,48 @@ func (d *Display) tryGPUVolume(s scene, now time.Time) (time.Duration, bool) {
 		key = fmt.Sprintf("vsl|%v|%v|%v|%v|%s|%d|%v|%v|%v|%dx%d|%v|%s",
 			s.strip, s.modernMusic, t.muted, t.followed, t.name, pctNum, card, ink, accent, r.w, r.h, r.faceKey(), screenLang())
 
-		if vs.gen != gen || vs.key != key || vs.img == nil || vs.img.Rect != ovRect ||
+		if vs.gen != gen || vs.key != key || vs.rect != ovRect ||
 			d.gpuUI.texOwner[fxTexOverlay] != fxOwnerVolume {
-			if vs.img == nil || vs.img.Rect != ovRect {
-				vs.img = image.NewRGBA(ovRect)
-			}
-			clear(vs.img.Pix)
-			origDst := r.dst
-			origPress := r.press
-			r.dst = vs.img
-			r.press.on = false
+			err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerVolume, ovRect.Dx(), ovRect.Dy(), ovRect, true, true, func(dst *image.RGBA) (int, int, bool) {
+				clear(dst.Pix)
+				origDst := r.dst
+				origPress := r.press
+				r.dst = dst
+				r.press.on = false
 
-			rad := float64(r.s(16))
-			r.card(panel, rad, card)
-			r.roundStroke(panel, r.cardRadius(panel, rad), 2, edge)
-			icon := "volume-high"
-			if t.muted {
-				icon = "volume-off"
-			}
-			head := image.Rect(track.Min.X, panel.Min.Y+r.s(12), track.Min.X+r.s(36), panel.Min.Y+r.s(48))
-			r.mdiIconIn(icon, head, 32, accent)
-			name := tr("volume")
-			if t.followed {
-				name = t.name
-			}
-			pct := fmt.Sprintf("%d%%", pctNum)
-			x := head.Max.X + r.s(12)
-			room := track.Max.X - r.width(r.body, pct) - r.s(24) - x
-			base := head.Min.Y + head.Dy()/2 + r.s(12)
-			r.text(r.body, r.clipTo(r.body, name, room), x, base, ink)
-			r.text(r.body, pct, track.Max.X-r.width(r.body, pct), base, ink)
-			r.roundFill(track, float64(track.Dy())/2, rail, rail)
+				rad := float64(r.s(16))
+				r.card(panel, rad, card)
+				r.roundStroke(panel, r.cardRadius(panel, rad), 2, edge)
+				icon := "volume-high"
+				if t.muted {
+					icon = "volume-off"
+				}
+				head := image.Rect(track.Min.X, panel.Min.Y+r.s(12), track.Min.X+r.s(36), panel.Min.Y+r.s(48))
+				r.mdiIconIn(icon, head, 32, accent)
+				name := tr("volume")
+				if t.followed {
+					name = t.name
+				}
+				pct := fmt.Sprintf("%d%%", pctNum)
+				x := head.Max.X + r.s(12)
+				room := track.Max.X - r.width(r.body, pct) - r.s(24) - x
+				base := head.Min.Y + head.Dy()/2 + r.s(12)
+				r.text(r.body, r.clipTo(r.body, name, room), x, base, ink)
+				r.text(r.body, pct, track.Max.X-r.width(r.body, pct), base, ink)
+				r.roundFill(track, float64(track.Dy())/2, rail, rail)
 
-			vs.top = brightestRGBAFast(vs.img)
-			r.dst = origDst
-			r.press = origPress
-
-			if err := d.dev.SetFXTexture(fxTexOverlay, vs.img, true, 0, 0); err != nil {
+				vs.top = brightestRGBAFast(dst)
+				r.dst = origDst
+				r.press = origPress
+				return 0, 0, true
+			})
+			if err != nil {
 				slog.Warn("gpu ui: volume slider upload failed", "err", err)
 				return 0, false
 			}
-			d.gpuUI.claimSlot(fxTexOverlay, fxOwnerVolume)
 			vs.gen = gen
 			vs.key = key
+			vs.rect = ovRect
 		}
 	} else {
 		topY := r.h - r.s(volumeBarH)
@@ -198,28 +197,27 @@ func (d *Display) tryGPUVolume(s scene, now time.Time) (time.Duration, bool) {
 		key = fmt.Sprintf("vbar|%d|%v|%v|%v|%v|%dx%d|%v|%s",
 			pctNum, walnut, ember, dim, cream, r.w, r.h, r.faceKey(), screenLang())
 
-		if vs.gen != gen || vs.key != key || vs.img == nil || vs.img.Rect != ovRect ||
+		if vs.gen != gen || vs.key != key || vs.rect != ovRect ||
 			d.gpuUI.texOwner[fxTexOverlay] != fxOwnerVolume {
-			if vs.img == nil || vs.img.Rect != ovRect {
-				vs.img = image.NewRGBA(ovRect)
-			}
-			origDst := r.dst
-			r.dst = vs.img
-			draw.Draw(r.dst, ovRect, image.NewUniform(walnut), image.Point{}, draw.Src)
-			r.text(r.small, tr("volume"), r.margin, topY+r.s(38), dim)
-			draw.Draw(r.dst, trackRect, image.NewUniform(ember), image.Point{}, draw.Src)
-			pct := fmt.Sprintf("%d%%", pctNum)
-			r.text(r.small, pct, r.w-r.margin-r.width(r.small, pct), topY+r.s(38), cream)
-			vs.top = brightestRGBAFast(vs.img)
-			r.dst = origDst
-
-			if err := d.dev.SetFXTexture(fxTexOverlay, vs.img, false, 0, 0); err != nil {
+			err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerVolume, ovRect.Dx(), ovRect.Dy(), ovRect, false, true, func(dst *image.RGBA) (int, int, bool) {
+				origDst := r.dst
+				r.dst = dst
+				draw.Draw(r.dst, ovRect, image.NewUniform(walnut), image.Point{}, draw.Src)
+				r.text(r.small, tr("volume"), r.margin, topY+r.s(38), dim)
+				draw.Draw(r.dst, trackRect, image.NewUniform(ember), image.Point{}, draw.Src)
+				pct := fmt.Sprintf("%d%%", pctNum)
+				r.text(r.small, pct, r.w-r.margin-r.width(r.small, pct), topY+r.s(38), cream)
+				vs.top = brightestRGBAFast(dst)
+				r.dst = origDst
+				return 0, 0, true
+			})
+			if err != nil {
 				slog.Warn("gpu ui: volume bar upload failed", "err", err)
 				return 0, false
 			}
-			d.gpuUI.claimSlot(fxTexOverlay, fxOwnerVolume)
 			vs.gen = gen
 			vs.key = key
+			vs.rect = ovRect
 		}
 	}
 

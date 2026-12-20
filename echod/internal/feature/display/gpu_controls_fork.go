@@ -82,7 +82,6 @@ vec3 fx(vec2 c) {
 type gpuControlsState struct {
 	gen         uint64
 	key         string
-	img         *image.RGBA
 	top         int
 	kelvinRect  image.Rectangle
 	hueRect     image.Rectangle
@@ -93,7 +92,6 @@ type gpuControlsState struct {
 	fanZones    []mediaZone
 	fanCard     image.Rectangle
 	seekBaseKey string
-	seekBaseImg *image.RGBA
 	seekBarRect image.Rectangle
 	seekTop     int
 }
@@ -107,11 +105,11 @@ func (d *Display) seekMoving() bool {
 
 func (g *gpuUIState) resetControls(dev interface{ ReleaseFXTexture(uint32) }) {
 	c := &g.controls
-	if c.img == nil && c.seekBaseImg == nil && g.texOwner[fxTexChrome] != fxOwnerControls {
+	if c.gen == 0 && c.key == "" && c.seekBaseKey == "" && g.texOwner[fxTexChrome] != fxOwnerControls {
 		return
 	}
-	c.gen, c.key, c.img, c.colorZones, c.fanZones = 0, "", nil, nil, nil
-	c.seekBaseKey, c.seekBaseImg = "", nil
+	c.gen, c.key, c.colorZones, c.fanZones = 0, "", nil, nil
+	c.seekBaseKey = ""
 	if dev != nil {
 		g.releaseOwned(dev, fxTexChrome, fxOwnerControls)
 	}
@@ -202,51 +200,49 @@ func (d *Display) tryGPUColorSheet(s scene) (time.Duration, bool) {
 		pal.bg, pal.card, pal.text, pal.accent, pal.sub, pal.rad, r.w, r.h, r.faceKey(), screenLang(),
 		s.muted, s.linkDown, s.addonListening, s.unlitMute)
 
-	if cs.gen != gen || cs.key != key || cs.img == nil || cs.img.Rect != r.dst.Rect ||
-		d.gpuUI.texOwner[fxTexChrome] != fxOwnerControls {
-		if cs.img == nil || cs.img.Rect != r.dst.Rect {
-			cs.img = image.NewRGBA(r.dst.Rect)
-		}
+	if cs.gen != gen || cs.key != key || d.gpuUI.texOwner[fxTexChrome] != fxOwnerControls {
 		// Render static color sheet over the real drawn dashboard once without the 2 moving markers.
 		staticColor := *c
 		staticColor.NowK = 0
 		staticColor.HasHue = false
 
-		origDst := r.dst
-		origPress := r.press
-		r.dst = cs.img
-		r.press.on = false
-		r.dashSlideshow = s.slideshow
-		r.dashPage(s.drawn, s.dashScroll, dashAdjusting{}, r.dst.Rect, s.dashTiles, s.dashLayout)
-		r.dashSlideshow = nil
-		r.colorSheet(&staticColor, s.drawn.Theme)
-		r.setPortalPill(image.Rectangle{})
-		r.header(s)
-		cs.portal = r.portalPillAt()
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexChrome, fxOwnerControls, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press.on = false
+			r.dashSlideshow = s.slideshow
+			r.dashPage(s.drawn, s.dashScroll, dashAdjusting{}, r.dst.Rect, s.dashTiles, s.dashLayout)
+			r.dashSlideshow = nil
+			r.colorSheet(&staticColor, s.drawn.Theme)
+			r.setPortalPill(image.Rectangle{})
+			r.header(s)
+			cs.portal = r.portalPillAt()
 
-		r.zmu.Lock()
-		cs.colorZones = append(cs.colorZones[:0], r.colorZones...)
-		cs.colorCard = r.colorCard
-		r.zmu.Unlock()
-		cs.kelvinRect, cs.hueRect = image.Rectangle{}, image.Rectangle{}
-		for _, z := range cs.colorZones {
-			if z.kind == colorPartWhite {
-				cs.kelvinRect = z.r
-			} else if z.kind == colorPartHue {
-				cs.hueRect = z.r
+			r.zmu.Lock()
+			cs.colorZones = append(cs.colorZones[:0], r.colorZones...)
+			cs.colorCard = r.colorCard
+			r.zmu.Unlock()
+			cs.kelvinRect, cs.hueRect = image.Rectangle{}, image.Rectangle{}
+			for _, z := range cs.colorZones {
+				if z.kind == colorPartWhite {
+					cs.kelvinRect = z.r
+				} else if z.kind == colorPartHue {
+					cs.hueRect = z.r
+				}
 			}
-		}
-		cs.top = brightestRGBAFast(cs.img)
-		r.dst = origDst
-		r.press = origPress
-
-		if err := d.dev.SetFXTexture(fxTexChrome, cs.img, false, 0, 0); err != nil {
+			cs.top = brightestRGBAFast(dst)
+			r.dst = origDst
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
 			slog.Warn("gpu ui: color sheet upload failed", "err", err)
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexChrome, fxOwnerControls)
 		cs.gen = gen
 		cs.key = key
+		cs.seekBaseKey = ""
 	}
 
 	r.setColor(cs.colorZones, cs.colorCard)
@@ -301,49 +297,47 @@ func (d *Display) tryGPUFanSheet(s scene) (time.Duration, bool) {
 		pal.bg, pal.card, pal.text, pal.accent, pal.sub, pal.rad, r.w, r.h, r.faceKey(), screenLang(),
 		s.muted, s.linkDown, s.addonListening, s.unlitMute)
 
-	if cs.gen != gen || cs.key != key || cs.img == nil || cs.img.Rect != r.dst.Rect ||
-		d.gpuUI.texOwner[fxTexChrome] != fxOwnerControls {
-		if cs.img == nil || cs.img.Rect != r.dst.Rect {
-			cs.img = image.NewRGBA(r.dst.Rect)
-		}
-		origDst := r.dst
-		origPress := r.press
-		r.dst = cs.img
-		r.press.on = false
-		r.dashSlideshow = s.slideshow
-		r.dashPage(s.drawn, s.dashScroll, dashAdjusting{}, r.dst.Rect, s.dashTiles, s.dashLayout)
-		r.dashSlideshow = nil
-		r.fanSheet(v, s.drawn.Theme)
-		r.setPortalPill(image.Rectangle{})
-		r.header(s)
-		cs.portal = r.portalPillAt()
+	if cs.gen != gen || cs.key != key || d.gpuUI.texOwner[fxTexChrome] != fxOwnerControls {
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexChrome, fxOwnerControls, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press.on = false
+			r.dashSlideshow = s.slideshow
+			r.dashPage(s.drawn, s.dashScroll, dashAdjusting{}, r.dst.Rect, s.dashTiles, s.dashLayout)
+			r.dashSlideshow = nil
+			r.fanSheet(v, s.drawn.Theme)
+			r.setPortalPill(image.Rectangle{})
+			r.header(s)
+			cs.portal = r.portalPillAt()
 
-		r.zmu.Lock()
-		cs.fanZones = append(cs.fanZones[:0], r.fanZones...)
-		cs.fanCard = r.fanCard
-		r.zmu.Unlock()
-		cs.fanTrack = image.Rectangle{}
-		for _, z := range cs.fanZones {
-			if z.kind == fanPartSpeed {
-				cy := (z.r.Min.Y + z.r.Max.Y) / 2
-				cs.fanTrack = image.Rect(z.r.Min.X, cy-r.s(7), z.r.Max.X, cy+r.s(7))
-				// Repaint empty track behind GPU fill so moving down never leaves an old accent bar.
-				track := lerp(pal.card, pal.text, 0.15)
-				r.roundFill(cs.fanTrack, float64(cs.fanTrack.Dy())/2, track, track)
-				break
+			r.zmu.Lock()
+			cs.fanZones = append(cs.fanZones[:0], r.fanZones...)
+			cs.fanCard = r.fanCard
+			r.zmu.Unlock()
+			cs.fanTrack = image.Rectangle{}
+			for _, z := range cs.fanZones {
+				if z.kind == fanPartSpeed {
+					cy := (z.r.Min.Y + z.r.Max.Y) / 2
+					cs.fanTrack = image.Rect(z.r.Min.X, cy-r.s(7), z.r.Max.X, cy+r.s(7))
+					// Repaint empty track behind GPU fill so moving down never leaves an old accent bar.
+					track := lerp(pal.card, pal.text, 0.15)
+					r.roundFill(cs.fanTrack, float64(cs.fanTrack.Dy())/2, track, track)
+					break
+				}
 			}
-		}
-		cs.top = brightestRGBAFast(cs.img)
-		r.dst = origDst
-		r.press = origPress
-
-		if err := d.dev.SetFXTexture(fxTexChrome, cs.img, false, 0, 0); err != nil {
+			cs.top = brightestRGBAFast(dst)
+			r.dst = origDst
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
 			slog.Warn("gpu ui: fan sheet upload failed", "err", err)
 			return 0, false
 		}
-		d.gpuUI.claimSlot(fxTexChrome, fxOwnerControls)
 		cs.gen = gen
 		cs.key = key
+		cs.seekBaseKey = ""
 	}
 
 	r.setFan(cs.fanZones, cs.fanCard)
@@ -391,48 +385,48 @@ func (d *Display) tryGPUSeekbarDrag(s scene) (time.Duration, bool) {
 		r.w, r.h, s.paused, r.faceKey(), screenLang(),
 		s.muted, s.linkDown, s.addonListening, s.unlitMute)
 
-	if cs.gen != gen || cs.seekBaseKey != key || cs.seekBaseImg == nil || cs.seekBaseImg.Rect != r.dst.Rect ||
-		d.gpuUI.texOwner[fxTexChrome] != fxOwnerControls {
-		if cs.seekBaseImg == nil || cs.seekBaseImg.Rect != r.dst.Rect {
-			cs.seekBaseImg = image.NewRGBA(r.dst.Rect)
-		}
-		origDst := r.dst
-		origPress := r.press
-		origSz := sz
-		origSz.view = s.musicSeek
-		r.dst = cs.seekBaseImg
-		r.press.on = false
-		// Draw the real page with the accurate whole-second elapsed label, but set route=seekNone
-		// so seekBar skips drawing the CPU knob, then repaint the rounded track clean underneath.
-		baseScene := s
-		baseScene.musicSeek.route = seekNone
-		baseScene.musicSeek.shown = true
-		baseScene.musicSeek.to = time.Duration(toSec) * time.Second
-		r.draw(baseScene)
-		bar := origSz.bar
-		trackCol := ember
-		if s.modernMusic {
-			trackCol = color.RGBA{32, 42, 54, 255}
-		}
-		r.roundRect(bar, bar.Dy()/2, trackCol)
-		// Restore the live tappable seekbar hit box (r.draw cleared it because route was seekNone).
-		r.seekBars.drew(origSz)
-		r.seekBars.publish()
-		cs.seekBarRect = bar
-		cs.seekTop = brightestRGBAFast(cs.seekBaseImg)
-		r.dst = origDst
-		r.press = origPress
-
-		if cs.seekBarRect.Empty() {
+	if cs.gen != gen || cs.seekBaseKey != key || d.gpuUI.texOwner[fxTexChrome] != fxOwnerControls {
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexChrome, fxOwnerControls, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			origDst := r.dst
+			origPress := r.press
+			origSz := sz
+			origSz.view = s.musicSeek
+			r.dst = dst
+			r.press.on = false
+			// Draw the real page with the accurate whole-second elapsed label, but set route=seekNone
+			// so seekBar skips drawing the CPU knob, then repaint the rounded track clean underneath.
+			baseScene := s
+			baseScene.musicSeek.route = seekNone
+			baseScene.musicSeek.shown = true
+			baseScene.musicSeek.to = time.Duration(toSec) * time.Second
+			r.draw(baseScene)
+			bar := origSz.bar
+			trackCol := ember
+			if s.modernMusic {
+				trackCol = color.RGBA{32, 42, 54, 255}
+			}
+			r.roundRect(bar, bar.Dy()/2, trackCol)
+			// Restore the live tappable seekbar hit box (r.draw cleared it because route was seekNone).
+			r.seekBars.drew(origSz)
+			r.seekBars.publish()
+			cs.seekBarRect = bar
+			cs.seekTop = brightestRGBAFast(dst)
+			r.dst = origDst
+			r.press = origPress
+			if cs.seekBarRect.Empty() {
+				return 0, 0, false
+			}
+			return 0, 0, true
+		})
+		if err != nil || cs.seekBarRect.Empty() {
+			if err != nil {
+				slog.Warn("gpu ui: seekbar base upload failed", "err", err)
+			}
 			return 0, false
 		}
-		if err := d.dev.SetFXTexture(fxTexChrome, cs.seekBaseImg, false, 0, 0); err != nil {
-			slog.Warn("gpu ui: seekbar base upload failed", "err", err)
-			return 0, false
-		}
-		d.gpuUI.claimSlot(fxTexChrome, fxOwnerControls)
 		cs.gen = gen
 		cs.seekBaseKey = key
+		cs.key = ""
 	}
 
 	fillCol := amber

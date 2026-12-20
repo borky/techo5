@@ -220,7 +220,8 @@ type Display struct {
 	pageShown pageID
 	pressSeq  uint64
 	// seekF is a finger on the video's bar to seek on (seekbar.go).
-	seekF seekFinger
+	seekF   seekFinger
+	gpuSpot gpuSpotState
 
 	// The dashboard face (dashboard_spot.go): asked for, when last touched, whether the last frame
 	// drew it, whether the touch screen follows fingers for it, where it is scrolled and on which
@@ -2319,6 +2320,9 @@ func (d *Display) frame() (next time.Duration) {
 	}
 	if !s.showVideo && !s.video.Active() {
 		d.vp.drop() // kept while the video is only covered (the Show's frame loop says why)
+	}
+	if next, ok := d.tryGPUSpot(s, now); ok {
+		return next
 	}
 	drawn := time.Now()
 	d.r.draw(s)

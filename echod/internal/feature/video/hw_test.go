@@ -145,15 +145,19 @@ func pump(t *testing.T, f *Feature) (hw, sw int) {
 	return
 }
 
-func TestHWSeparateAudioUsesSoftware(t *testing.T) {
+func TestHWSeparateAudioReachesGate(t *testing.T) {
 	saved := gpuUp
 	t.Cleanup(func() { gpuUp = saved })
+	called := false
 	gpuUp = func() bool {
-		t.Fatal("separate audio reached the single-input hardware path")
-		return true
+		called = true
+		return false
 	}
 	if _, _, ok := (&session{}).decodeHW(Decoding{Audio: "sound.mp4"}); ok {
-		t.Fatal("hardware accepted separate audio")
+		t.Fatal("hardware accepted decode when GPU is down")
+	}
+	if !called {
+		t.Fatal("separate audio was rejected before checking GPU availability")
 	}
 }
 

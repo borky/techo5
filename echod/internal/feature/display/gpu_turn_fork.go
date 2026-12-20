@@ -658,11 +658,14 @@ func (d *Display) tryGPUTurnVis(s scene, now time.Time) (time.Duration, bool) {
 		ts.visBandsImg.Pix[off+2] = 0
 		ts.visBandsImg.Pix[off+3] = 255
 	}
+	d.gpuUI.claimSlot(fxSlotStrip, fxOwnerTurnVis)
 	if err := d.dev.SetFXTexture(fxSlotStrip, ts.visBandsImg, isWave, 0, 0); err != nil {
+		if d.gpuUI.texOwner[fxSlotStrip] == fxOwnerTurnVis {
+			d.gpuUI.texOwner[fxSlotStrip] = fxOwnerNone
+		}
 		slog.Warn("gpu ui: turn bands upload failed", "err", err)
 		return 0, false
 	}
-	d.gpuUI.claimSlot(fxSlotStrip, fxOwnerTurnVis)
 
 	var params [][4]float32
 	var everyMs, untilMs uint32

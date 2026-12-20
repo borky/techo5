@@ -314,6 +314,17 @@ func (d *Device) PresentFX(skipCanvas bool, progSlot uint32, params [][4]float32
 	return true
 }
 
+// SetGPURetryFirstForTest overrides the post-crash GPU retry backoff duration for tests and
+// returns a restore function.
+func SetGPURetryFirstForTest(d time.Duration) func() {
+	if !testing.Testing() {
+		return func() {}
+	}
+	old := gpuRetryFirst
+	gpuRetryFirst = d
+	return func() { gpuRetryFirst = old }
+}
+
 // NewTestGPUDevice creates an in-memory screen.Device backed by the configured GPU helper (e.g.
 // Mesa llvmpipe via TECHO5_GPU_FB_TEST) for end-to-end integration tests in feature/display.
 func NewTestGPUDevice(w, h int) (*Device, error) {

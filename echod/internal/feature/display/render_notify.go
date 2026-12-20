@@ -93,7 +93,7 @@ func (r *renderer) notifyCard(s scene) {
 		foot = r.notifyFoot()
 	}
 	box := r.notifyBoxFor(n)
-	if s.notifyPulse > 0 {
+	if s.notifyPulse > 0 && !r.skipCriticalScreen {
 		r.criticalScreen(s.notifyPulse)
 	}
 	if n.Size != notify.SizeNormal {

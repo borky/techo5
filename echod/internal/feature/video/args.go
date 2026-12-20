@@ -364,10 +364,21 @@ func DemuxArgs(d Decoding) []string {
 		sound = seekSound(d.Start)
 	}
 	a = append(a, "-i", d.URL)
+	audioMap := "0:a:" + strconv.Itoa(d.Info.AudioIndex)
+	if d.Audio != "" {
+		// Separate sound stream (e.g. adaptive DASH): open and seek with matching -ss so
+		// global -copyts -start_at_zero keeps audio aligned with video PTS and seekSound.
+		a = append(a, netArgs(d.Audio, d.CAFile, d.Insecure, d.Proxy)...)
+		if d.Start > 0 {
+			a = append(a, "-ss", strconv.FormatFloat(d.Start.Seconds(), 'f', 3, 64))
+		}
+		a = append(a, "-i", d.Audio)
+		audioMap = "1:a:0"
+	}
 	a = append(a, "-map", "0:v:"+strconv.Itoa(d.Info.VideoIndex), "-an", "-sn", "-dn",
 		"-c:v", "copy", "-bsf:v", annexBFilter(d.Info.VideoCodec), "-f", "matroska", "pipe:3")
 	if d.Info.AudioIndex >= 0 {
-		a = append(a, "-map", "0:a:"+strconv.Itoa(d.Info.AudioIndex), "-vn", "-sn", "-dn",
+		a = append(a, "-map", audioMap, "-vn", "-sn", "-dn",
 			"-af", sound, "-ac", strconv.Itoa(soundChannels), "-ar", strconv.Itoa(soundRate),
 			"-f", "s16le", "pipe:1")
 	}

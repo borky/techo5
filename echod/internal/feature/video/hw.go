@@ -140,8 +140,7 @@ type hwRun struct {
 // cores'. Else it returns the demuxer and how the picture ended (io.EOF for its end, errFallbackSW when
 // the hardware failed partway).
 func (s *session) decodeHW(d Decoding) (dec *decoder, readErr error, ok bool) {
-	// DemuxArgs takes sound from the picture's input. Only DecodeArgs opens a separate sound URL.
-	if d.Audio != "" || s.noHW || !gpuUp() || hwCodec(d.Info.VideoCodec) == 0 || !hwProbe() {
+	if s.noHW || !gpuUp() || hwCodec(d.Info.VideoCodec) == 0 || !hwProbe() {
 		return nil, nil, false
 	}
 	// What needs no helper first: a stream it would refuse anyway does not start one.

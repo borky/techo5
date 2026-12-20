@@ -184,6 +184,7 @@ const (
 	fxOwnerTurnVis
 	fxOwnerCamera
 	fxOwnerYTApp
+	fxOwnerBlur
 )
 
 type gpuDrawerCloseState struct {
@@ -325,6 +326,7 @@ type gpuUIState struct {
 	controls gpuControlsState
 	cam      gpuCameraState
 	ytapp    gpuYTAppState
+	blur     gpuBlurState
 	overlay  gpuOverlayState
 	prof     gpuProfState
 }
@@ -456,6 +458,9 @@ func (g *gpuUIState) claimSlot(slot uint32, owner fxTexOwner) {
 			g.cam.gen = 0
 		case fxOwnerYTApp:
 			g.invalidateYTAppSlot(slot)
+		case fxOwnerBlur:
+			g.blur.gen = 0
+			g.blur.key = ""
 		}
 	}
 	g.texOwner[slot] = owner
@@ -472,6 +477,7 @@ func (g *gpuUIState) releaseOwned(dev interface{ ReleaseFXTexture(uint32) }, slo
 }
 
 func (g *gpuUIState) resetDrawer(dev interface{ ReleaseFXTexture(uint32) }) {
+	g.resetBlur(dev)
 	g.drawerCanvasSeq = 0
 	g.drawerCanvasGen = 0
 	g.drawerSlideStart = time.Time{}
@@ -543,6 +549,7 @@ func (g *gpuUIState) resetForGen(dev any, gen uint64) {
 	g.invalidateYTAppSlot(fxSlotPage)
 	g.invalidateYTAppSlot(fxSlotStrip)
 	g.invalidateYTAppSlot(fxSlotDrawer)
+	g.blur = gpuBlurState{}
 	g.drawerClose.active = false
 	g.volume.gen = 0
 	g.media.slideGen, g.media.saverGen, g.media.saverBaseOK, g.media.radarGen = 0, 0, false, 0
@@ -970,6 +977,10 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 			d.gpuUI.prof.lastPath = "glow"
 			return next, true
 		}
+		if next, ok := d.tryGPUSunrise(s, now); ok {
+			d.gpuUI.prof.lastPath = "sunrise"
+			return next, true
+		}
 		if next, ok := d.tryGPUSlideshowCrossfade(s, now); ok {
 			d.gpuUI.prof.lastPath = "slide_xfade"
 			return next, true
@@ -1278,6 +1289,9 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 		baseMode = fxBaseModeCanvas
 		baseReads = 0
 	}
+	// Keep the drawer backdrop sharp to match CPU refreshes of r.under (no sharp/blurred flicker).
+	// The v2 1/4-res 2-pass Kawase modal blur pipeline (gpu_blur_fork.go) stays ready for static modals.
+	const baseProg uint32 = fxProgLayerBase
 
 	// Build or incrementally update premultiplied drawer panel chrome in dedicated slot t4.
 	sk := skin()
@@ -1435,6 +1449,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 	}
 
 	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+		baseProg:     baseProg,
 		baseMode:     baseMode,
 		baseReads:    baseReads,
 		dim0:         dim0,

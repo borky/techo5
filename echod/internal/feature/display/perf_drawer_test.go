@@ -759,13 +759,13 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	if st.drawerBGGen != 5 {
 		t.Fatalf("drawerBGGen = %d, want 5 (its own generation untouched)", st.drawerBGGen)
 	}
-	st.volume.img = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	st.volume.key = "vol-k"
 	released = len(dev.released)
 	st.resetVolume(dev)
 	if len(dev.released) != released {
 		t.Fatalf("resetVolume released %v, want nothing (DrawerBG owns t2)", dev.released[released:])
 	}
-	if st.volume.img != nil || st.volume.gen != 0 {
+	if st.volume.key != "" || st.volume.gen != 0 {
 		t.Fatal("resetVolume left its own state behind")
 	}
 	if st.texOwner[fxTexOverlay] != fxOwnerDrawerBG {
@@ -780,13 +780,13 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	if st.controls.gen != 0 {
 		t.Fatalf("controls.gen = %d after Scroll claimed t0 back, want 0 (invalidated)", st.controls.gen)
 	}
-	st.controls.img = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	st.controls.key = "ctrl-k"
 	released = len(dev.released)
 	st.resetControls(dev)
 	if len(dev.released) != released {
 		t.Fatalf("resetControls released %v, want nothing (Scroll owns t0)", dev.released[released:])
 	}
-	if st.controls.img != nil || st.controls.gen != 0 {
+	if st.controls.key != "" || st.controls.gen != 0 {
 		t.Fatal("resetControls left its own state behind")
 	}
 	if st.texOwner[fxTexChrome] != fxOwnerScroll {
@@ -826,7 +826,7 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	// Claiming either slot away invalidates cam.gen, and resetCamera releases only the slots it
 	// still owns.
 	st.cam.gen = 11
-	st.cam.ovImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	st.cam.ovKey = "cam-k"
 	st.claimSlot(fxTexChrome, fxOwnerCamera)
 	st.claimSlot(fxTexOverlay, fxOwnerCamera)
 	if st.texOwner[fxTexChrome] != fxOwnerCamera || st.texOwner[fxTexOverlay] != fxOwnerCamera {
@@ -853,13 +853,13 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	if st.texOwner[fxTexChrome] != fxOwnerNone || st.texOwner[fxTexOverlay] != fxOwnerGlow {
 		t.Fatalf("texOwner after resetCamera: t0=%v t2=%v, want none and Glow", st.texOwner[fxTexChrome], st.texOwner[fxTexOverlay])
 	}
-	if st.cam.ovImg != nil || st.cam.gen != 0 {
+	if st.cam.ovKey != "" || st.cam.gen != 0 {
 		t.Fatal("resetCamera left its own state behind")
 	}
 	// Camera takes both slots back; Scroll claims t0 and Glow claims t2, killing cam.gen through
 	// either slot, and with nothing left owned resetCamera is a no-op.
 	st.cam.gen = 4
-	st.cam.ovImg = image.NewRGBA(image.Rect(0, 0, 8, 8))
+	st.cam.ovKey = "cam-k2"
 	st.claimSlot(fxTexChrome, fxOwnerCamera)
 	st.claimSlot(fxTexOverlay, fxOwnerCamera)
 	st.claimSlot(fxTexChrome, fxOwnerScroll)
@@ -875,7 +875,7 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	if len(dev.released) != released {
 		t.Fatalf("resetCamera released %v, want nothing (Scroll owns t0, Glow owns t2)", dev.released[released:])
 	}
-	if st.cam.ovImg != nil || st.cam.gen != 0 {
+	if st.cam.ovKey != "" || st.cam.gen != 0 {
 		t.Fatal("resetCamera left its own state behind with no slot of its own")
 	}
 }
