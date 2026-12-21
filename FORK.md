@@ -8,12 +8,13 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` includes upstream through `ef8ee673` (`v1.6.84`: vendor wake browser-side extraction and
-multi-word support, own add-ons, Echo Pop board support, Music Assistant 2.11 player lookup and
-`library_show`, localized drawn dashboard entity states, night clock burn-in drift, and Spot
-`roundFill`/`aaRing` drawing speedups). Stock volume curve, Residual echo suppressor and YouTube
-cast remain based on `243fb822` (with YouTube cast also updated on `develop`). Resources, the video
-stop fix and the Resources reconnect fix all come from upstream now.
+`develop` includes upstream through `d8f94578` (`v1.6.84` plus 72 commits: Show 5 2nd gen Linux 6.18
+migration/restore tooling, Dot 4th/5th gen delta updates and signed manifest expiry, DHCP option 42
+NTP and RAM-only Time server status, `weather1` add-on API, unified Japanese line wrapping, 64-peer
+nearest-device cap, Spot camera 29.3 fps and IMGO slot fixes, and Dot 4th gen ES7210 mic support).
+Stock volume curve, Residual echo suppressor and YouTube cast remain based on `243fb822` (with
+YouTube cast also updated on `develop`). Resources, the video stop fix and the Resources reconnect
+fix all come from upstream now.
 
 - **`main`**: a mirror of upstream's `main`, nothing else. Never commit to it. Bring it up to date with
   `git fetch upstream && git merge --ff-only upstream/main && git push origin main`.
