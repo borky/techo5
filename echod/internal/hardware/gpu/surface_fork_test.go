@@ -161,4 +161,92 @@ func TestMemfdSurfacePoolPunchHoleAndBudget(t *testing.T) {
 	if !errors.Is(err, ErrSurfaceLost) {
 		t.Fatalf("PaintFXSurfaceRows after ReleaseFXTexture = %v, want ErrSurfaceLost", err)
 	}
+
+	// 6. PaintFXSurfaceRowsGen rejects a stale generation even when dimensions still match,
+	//    and S1: same-size PaintFXSurface AND SetFXTexture replacements MUST bump texGen.
+	s3, err := disp.PaintFXSurface(0, 64, 64, image.Rect(0, 0, 64, 64), false, true, func(dst *image.RGBA) (int, int, bool) {
+		clear(dst.Pix)
+		return 0, 0, true
+	})
+	if err != nil {
+		t.Fatalf("PaintFXSurface slot 0: %v", err)
+	}
+	if s3.Gen <= surf2.Gen {
+		t.Fatalf("S1 regression: same-size full PaintFXSurface did not bump Gen (%d -> %d)", surf2.Gen, s3.Gen)
+	}
+	// S2: Partial ordinary PaintFXSurface on a previously punched slot MUST return ErrSurfaceLost (never widen holes).
+	_, err = disp.PaintFXSurface(0, 64, 64, image.Rect(0, 0, 64, 64), false, true, func(dst *image.RGBA) (int, int, bool) {
+		return 8, 24, true
+	})
+	if !errors.Is(err, ErrSurfaceLost) {
+		t.Fatalf("S2 regression: partial PaintFXSurface on punched backing = %v, want ErrSurfaceLost", err)
+	}
+	_, err = disp.PaintFXSurfaceRowsGen(0, s3.Gen+99, 64, 64, image.Rect(0, 0, 64, 64), false, true, func(dst *image.RGBA) (int, int, bool) {
+		return 0, 16, true
+	})
+	if !errors.Is(err, ErrSurfaceLost) {
+		t.Fatalf("PaintFXSurfaceRowsGen with wrong gen = %v, want ErrSurfaceLost", err)
+	}
+	// S1: SetFXTexture replacing slot 0 must supersede s3.Gen so subsequent RowsGen(s3.Gen) fails with ErrSurfaceLost.
+	dummy := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	if err := disp.SetFXTexture(0, dummy, false, 0, 0); err != nil {
+		t.Fatalf("SetFXTexture replace slot 0: %v", err)
+	}
+	_, err = disp.PaintFXSurfaceRowsGen(0, s3.Gen, 64, 64, image.Rect(0, 0, 64, 64), false, true, func(dst *image.RGBA) (int, int, bool) {
+		return 0, 16, true
+	})
+	if !errors.Is(err, ErrSurfaceLost) {
+		t.Fatalf("S1 regression: SetFXTexture did not bump texGen (RowsGen err = %v, want ErrSurfaceLost)", err)
+	}
+
+	// 7. SetFXTextureRowsOnly with invalid y1 <= y0 (0, 0) must be rejected cleanly.
+	if err := disp.SetFXTextureRowsOnly(0, dummy, false, 0, 0); err == nil {
+		t.Fatal("SetFXTextureRowsOnly(y0=0, y1=0) unexpectedly succeeded")
+	}
+
+	// SF3: Mismatched-size SetFXTextureRowsOnly on a live complete 64x64 slot must fail preflight
+	// WITHOUT replacing the 64x64 backing or leaving an uninitialized larger backing marked complete.
+	bigger := image.NewRGBA(image.Rect(0, 0, 96, 96))
+	if err := disp.SetFXTextureRowsOnly(0, bigger, false, 0, 16); !errors.Is(err, ErrSurfaceLost) {
+		t.Fatalf("SF3 regression: oversized SetFXTextureRowsOnly = %v, want ErrSurfaceLost", err)
+	}
+	// Original 64x64 slot must still be live for valid 64x64 rows-only updates!
+	if err := disp.SetFXTextureRowsOnly(0, dummy, false, 0, 16); err != nil {
+		t.Fatalf("SF3 regression: failed oversized rows-only clobbered existing 64x64 slot: %v", err)
+	}
+	// And a partial ordinary PaintFXSurface at the new 96x96 size must NOT inherit complete=true.
+	_, err = disp.PaintFXSurface(0, 96, 96, image.Rect(0, 0, 96, 96), false, false, func(dst *image.RGBA) (int, int, bool) {
+		return 0, 16, true
+	})
+	if !errors.Is(err, ErrSurfaceLost) {
+		t.Fatalf("SF3 regression: partial PaintFXSurface after resize inherited complete backing (err=%v, want ErrSurfaceLost)", err)
+	}
+
+	// 8. Unified MemStats + Evictor frees optional textures before returning ErrSurfaceBudget.
+	if err := disp.AllocFXTexture(7, 64, 64, true); err != nil {
+		t.Fatalf("AllocFXTexture slot 7: %v", err)
+	}
+	disp.ReportCPURetainedBytes(4096)
+	ms := disp.MemStats()
+	if ms.GLBytes == 0 || ms.CPURetainedBytes != 4096 || ms.BudgetBytes == 0 {
+		t.Fatalf("MemStats unexpected: %+v", ms)
+	}
+	evicted := false
+	disp.RegisterEvictor(func(need uint64) uint64 {
+		evicted = true
+		disp.ReleaseFXTexture(7)
+		return 64 * 64 * 4
+	})
+	// Budget allows current GLBytes (after evicting 16 KB slot 7) + new 16 KB slot 2, NOT all three.
+	disp.fx.budgetOverride = 1 << 20
+	disp.fx.glBudgetOverride = ms.GLBytes + 8*1024
+	if err := disp.AllocFXTexture(2, 64, 64, false); err != nil {
+		t.Fatalf("AllocFXTexture slot 2 after eviction failed: %v", err)
+	}
+	if !evicted {
+		t.Fatal("expected evictor callback to run before admission failed")
+	}
+	disp.RegisterEvictor(nil)
+	disp.fx.budgetOverride = 0
+	disp.fx.glBudgetOverride = 0
 }

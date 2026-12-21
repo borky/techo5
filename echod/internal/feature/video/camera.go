@@ -13,10 +13,12 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/redact"
 )
 
 // Camera is a camera's live stream decoded for the camera page: the picture only, scaled to the size
@@ -46,7 +48,9 @@ func cameraArgs(url string, w, h int, insecure bool, proxy string, filter string
 	a := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-max_pixels", maxPixels}
 	a = append(a, netArgs(url, caFileIf(), insecure, proxy)...)
 	a = append(a, "-threads", strconv.Itoa(threads(h)), "-re", "-live_start_index", "-1",
-		"-fflags", "nobuffer", "-i", url,
+		"-fflags", "nobuffer", "-flags", "low_delay",
+		"-probesize", "500000", "-analyzeduration", "500000",
+		"-i", url,
 		"-map", "0:v:0", "-an", "-sn", "-dn",
 		"-vf", filter, "-fps_mode", "passthrough",
 		"-f", "rawvideo", "-pix_fmt", "rgba", "pipe:3")
@@ -122,7 +126,7 @@ func (c *Camera) Next(wait time.Duration) (*image.RGBA, error) {
 	if _, err := io.ReadFull(c.d.video, img.Pix); err != nil {
 		select {
 		case <-c.d.done:
-			if why := c.d.stderr.last(); why != "" {
+			if why := c.d.stderr.lastRawFinal(); why != "" {
 				return nil, errors.New("video: camera stream: " + hideTokens(why))
 			}
 		default:
@@ -140,18 +144,29 @@ func (c *Camera) Close() {
 	}
 }
 
-// hlsToken is the part of a Home Assistant stream's address that opens it, and urlLogin the login in
-// an address (a camera's RTSP one carries it: rtspURL).
+// hlsToken is the part of a Home Assistant stream's address that opens it (with or without a trailing
+// slash, in case a line was truncated mid-path), urlLogin is the login in an address, and urlTailAuth
+// catches an incomplete terminal authority (e.g. "rtsp://admin:123456" truncated before "@host").
 var (
-	hlsToken = regexp.MustCompile(`/api/hls/[^/\s]+/`)
-	urlLogin = regexp.MustCompile(`://[^/\s@]*@`)
+	hlsToken    = regexp.MustCompile(`/api/hls/[^/\s]+/?`)
+	urlLogin    = regexp.MustCompile(`://[^/\s@]*@`)
+	urlTailAuth = regexp.MustCompile(`://[^/\s@]+\s*$`)
 )
 
-// hideTokens is what ffmpeg said with any stream's token and any address's login taken out: an error
-// can carry the address it was opening ("Error opening input file rtsp://user:pass@…"), and logs get
-// pasted into issues.
+// hideTokens strips HLS path tokens, URL logins, incomplete terminal URL authorities, query strings
+// (e.g. RTSP auth tokens), and fragments from ffmpeg stderr BEFORE clipping to 200 bytes so
+// credentials can never survive a cut.
 func hideTokens(s string) string {
-	return urlLogin.ReplaceAllString(hlsToken.ReplaceAllString(s, "/api/hls/…/"), "://…@")
+	s = hlsToken.ReplaceAllStringFunc(s, func(m string) string {
+		if strings.HasSuffix(m, "/") {
+			return "/api/hls/…/"
+		}
+		return "/api/hls/…"
+	})
+	s = redact.URLSecrets(s)
+	s = urlLogin.ReplaceAllString(s, "://…@")
+	s = urlTailAuth.ReplaceAllString(s, "://…")
+	return clip(s, 200)
 }
 
 // cameraSoundArgs runs the decoder on a camera's stream for its sound alone: at its own pace from the
@@ -161,7 +176,10 @@ func hideTokens(s string) string {
 func cameraSoundArgs(url string, insecure bool, proxy string) []string {
 	a := []string{"-hide_banner", "-nostdin", "-loglevel", "error"}
 	a = append(a, netArgs(url, caFileIf(), insecure, proxy)...)
-	a = append(a, "-re", "-live_start_index", "-1", "-fflags", "nobuffer", "-i", url,
+	a = append(a, "-re", "-live_start_index", "-1",
+		"-fflags", "nobuffer", "-flags", "low_delay",
+		"-probesize", "500000", "-analyzeduration", "500000",
+		"-i", url,
 		"-map", "0:a:0", "-vn", "-sn", "-dn",
 		"-af", "aresample="+strconv.Itoa(soundRate)+":async=1",
 		"-ac", strconv.Itoa(soundChannels), "-ar", strconv.Itoa(soundRate),
@@ -209,7 +227,16 @@ func (c cameraSound) Close() error {
 func (c cameraSound) SetReadDeadline(t time.Time) error { return c.d.video.SetReadDeadline(t) }
 
 // Reason is what ffmpeg said last, without a stream's token: why a run that ended brought no sound.
-func (c cameraSound) Reason() string { return hideTokens(c.d.stderr.last()) }
+// While ffmpeg is still running, only committed newline-terminated lines are inspected so an in-flight
+// stderr write cannot expose a partial credential.
+func (c cameraSound) Reason() string {
+	select {
+	case <-c.d.done:
+		return hideTokens(c.d.stderr.lastRawFinal())
+	default:
+		return hideTokens(c.d.stderr.lastRaw())
+	}
+}
 
 // CameraLiveChanged is the live camera switch having been turned: once neither videos nor live cameras
 // may decode, nothing is left listening for the decoder (closeGuard), as soon as no camera's stream that

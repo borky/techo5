@@ -123,7 +123,16 @@ enum {
 				// frame (as OP_PRESENT_MM21's, when new), the out buffer (crop w * h * 4 bytes, R,
 				// G, B, A), when new
 	OP_CAPS = 20,		// negotiated GPU/backend capabilities and driver quirk parameters: versioned
-				// struct gpu_caps (48 bytes) in reply.text, byte length in reply.a[0]
+				// struct gpu_caps in reply.text, byte length in reply.a[0]
+	OP_FX_ALLOC = 21,	// allocate/resize GPU render-target texture without memfd/zero-upload:
+				// a[0] slot, a[1..2] w, h, a[3] bit 0 linear, bit 1 clear transparent
+	OP_FX_ABORT = 22,	// cancel queued FX passes & item sets cleanly without presenting
+	OP_FX_FRAME = 23,	// atomic FX frame submission (base + all item sets + optional canvas band)
+				// in a single shared memfd (struct fx_frame_wire); a[0] serial, a[1] bytes
+	OP_VIDEO_SLOT = 24,	// register/unregister persistent shared video buffer slot: a[0] slot (0..15),
+				// a[1] size, a[2] gen, a[3] bit 0 unregister, bit 1 dmabuf; fd when registering
+	OP_PRESENT_VIDEO_SLOT = 25, // present registered video slot (zero CPU copy, generation checked)
+	OP_METRICS = 26,	// helper-side telemetry (struct gpu_metrics in reply.text, len in reply.a[0])
 };
 
 enum {
@@ -136,9 +145,39 @@ enum {
 	CAP_VIDEO_SKIP_OVER = 1u << 6,
 	CAP_ITEMS_TO_TEX    = 1u << 7,
 	CAP_PRECOMPILE_VAR  = 1u << 8,
+	CAP_FX_ALLOC        = 1u << 9,
+	CAP_FX_ABORT        = 1u << 10,
+	CAP_FX_FRAME        = 1u << 11,
+	CAP_VIDEO_SLOTS     = 1u << 12,
+	CAP_DMABUF_VIDEO    = 1u << 13,
+	CAP_CANVAS_BANDS    = 1u << 14,
+	CAP_STRUCT_ERR      = 1u << 15,
+	CAP_ASYNC_DRM       = 1u << 16,
+	CAP_CAMERA_GL       = 1u << 17,
+	CAP_METRICS         = 1u << 18,
+};
+
+enum {
+	SCANOUT_UNKNOWN             = 0,
+	SCANOUT_DRM_GBM             = 1,
+	SCANOUT_FBDEV_IMPORT        = 2,
+	SCANOUT_FBDEV_READBACK      = 3,
+	SCANOUT_FBDEV_READBACK_SWAP = 4,
+	SCANOUT_FB_TEST             = 5,
+};
+
+enum {
+	ERR_CLASS_NONE    = 0,
+	ERR_CLASS_PROTO   = 1,
+	ERR_CLASS_SHADER  = 2,
+	ERR_CLASS_GL      = 3,
+	ERR_CLASS_DEVICE  = 4,
+	ERR_CLASS_SCANOUT = 5,
+	ERR_MAGIC         = 0x54354552u, // "T5ER"
 };
 
 struct gpu_caps {
+	// ABI v1 prefix (48 bytes):
 	uint32_t abi_version;
 	uint32_t flags;
 	uint32_t reply_wait_ms;
@@ -151,14 +190,49 @@ struct gpu_caps {
 	uint32_t refresh_hz;
 	uint32_t partial_upload_pct;
 	uint32_t preferred_tile_h;
+	// ABI v2 extensions (bytes 48..72):
+	uint32_t nv12_stride_align;
+	uint32_t scanout_kind;
+	uint32_t video_slots;
+	uint32_t caps_flags2;
+	uint32_t safety_wait_floor_ms;
+	uint32_t gl_major_minor;
 };
+
+struct gpu_metrics {
+	uint64_t flip_count;
+	uint64_t flip_seq;
+	uint64_t last_flip_ns;
+	uint64_t self_redraws;
+	uint64_t upload_bytes;
+	uint64_t gl_est_bytes;
+	uint32_t present_us_p50;
+	uint32_t present_us_p95;
+	uint32_t present_us_p99;
+	uint32_t flip_interval_us;
+	uint32_t drm_timeouts;
+	uint32_t fx_errors;
+};
+
+_Static_assert(sizeof(struct gpu_caps) <= 112, "gpu_caps must fit in rep.text");
+_Static_assert(sizeof(struct gpu_metrics) <= 112, "gpu_metrics must fit in rep.text");
 
 enum {
 	FX_TEX_LINEAR    = 1u << 0,
 	FX_TEX_ROWS_ONLY = 1u << 1,
+	FX_ALLOC_LINEAR  = 1u << 0,
+	FX_ALLOC_CLEAR   = 1u << 1,
 	FX_PASS_ONESHOT  = 1u << 30,
 	FX_PASS_ITEMS    = 1u << 31,
 	FX_PASS_N_MASK   = 0x3fffffffu,
+	FX_FRAME_MAGIC       = 0x54354646u, // "T5FF"
+	FX_FRAME_SKIP_CANVAS = 1u << 0,
+	FX_FRAME_AHEAD       = 1u << 1,
+	FX_FRAME_CANVAS_BAND = 1u << 2,
+	FX_FRAME_SET_UPLOAD  = 1u << 0,
+	VIDEO_SLOTS          = 16,
+	VIDEO_SLOT_UNREG     = 1u << 0,
+	VIDEO_SLOT_DMABUF    = 1u << 1,
 };
 
 // struct color is OP_COLOR's buffer: a 3x3 matrix applied to the panel's R, G, B (row-major, out =
@@ -205,6 +279,17 @@ struct shm {
 // shm_take puts the memfd *fd, when one was passed, in m's place, and takes it: *fd becomes -1, and
 // it is closed here if it cannot be used. Either way m must then hold need bytes. Nothing of m changes
 // unless the new buffer is mapped and big enough: a request refused leaves what was there.
+static void shm_drop(struct shm *m)
+{
+	if (m->p)
+		munmap(m->p, m->size);
+	if (m->fd >= 0)
+		close(m->fd);
+	m->p = NULL;
+	m->size = 0;
+	m->fd = -1;
+}
+
 static int shm_take(struct shm *m, int *fd, uint64_t need)
 {
 	if (*fd < 0)
@@ -254,16 +339,24 @@ static GLuint shader(GLenum type, const char *src)
 	return s;
 }
 
-// program links vs and fs, fs with defines ("#define ..." lines, or "") ahead of it.
+// program links vs and fs, both with defines ("#define ..." lines, or "") ahead of them so
+// precision/feature defines such as NO_HIGHP stay matched across vertex and fragment stages.
 static GLuint program(const char *vs, const char *defines, const char *fs)
 {
-	char *src = malloc(strlen(defines) + strlen(fs) + 1);
-	if (!src)
+	char *vsrc = malloc(strlen(defines) + strlen(vs) + 1);
+	char *fsrc = malloc(strlen(defines) + strlen(fs) + 1);
+	if (!vsrc || !fsrc) {
+		free(vsrc);
+		free(fsrc);
 		return 0;
-	strcpy(src, defines);
-	strcat(src, fs);
-	GLuint v = shader(GL_VERTEX_SHADER, vs), f = shader(GL_FRAGMENT_SHADER, src);
-	free(src);
+	}
+	strcpy(vsrc, defines);
+	strcat(vsrc, vs);
+	strcpy(fsrc, defines);
+	strcat(fsrc, fs);
+	GLuint v = shader(GL_VERTEX_SHADER, vsrc), f = shader(GL_FRAGMENT_SHADER, fsrc);
+	free(vsrc);
+	free(fsrc);
 	if (!v || !f) {
 		glDeleteShader(v); // 0 is ignored
 		glDeleteShader(f);
@@ -298,16 +391,53 @@ static GLuint program(const char *vs, const char *defines, const char *fs)
 static const char *vs_quad =
 	"attribute vec2 pos;\n"
 	"uniform float flip;\n"
+	"#ifdef NO_HIGHP\n"
+	"varying mediump vec2 uv;\n"
+	"#else\n"
 	"varying highp vec2 uv;\n"
+	"#endif\n"
 	"void main() {\n"
 	"  uv = pos * 0.5 + 0.5;\n"
 	"  if (flip > 0.5) uv.y = 1.0 - uv.y;\n"
 	"  gl_Position = vec4(pos, 0.0, 1.0);\n"
 	"}\n";
 
+// Tight canvas-space rectangle vertex shader (for NV12 video destination & video controls HUD):
+// projects rect (x0, y0, x1, y1) directly into rotated/flipped NDC so fragment shaders never run
+// outside the video or controls rectangle and need no per-pixel discard/bounds branch.
+static const char *vs_rect =
+	"attribute vec2 pos;\n"
+	"uniform vec4 rect;\n"
+	"uniform float panelw, panelh, rotated, flip;\n"
+	"#ifdef NO_HIGHP\n"
+	"varying mediump vec2 v_c;\n"
+	"varying mediump vec2 v_pp;\n"
+	"varying mediump vec2 v_uv;\n"
+	"#else\n"
+	"varying highp vec2 v_c;\n"
+	"varying highp vec2 v_pp;\n"
+	"varying highp vec2 v_uv;\n"
+	"#endif\n"
+	"void main() {\n"
+	"  v_uv = pos;\n"
+	"  vec2 c = mix(rect.xy, rect.zw, pos);\n"
+	"  v_c = c;\n"
+	"  vec2 pp = rotated > 0.5 ? vec2(panelw - c.y, c.x) : c;\n"
+	"  v_pp = pp;\n"
+	"  gl_Position = vec4(2.0 * pp.x / panelw - 1.0, flip > 0.5 ? 2.0 * pp.y / panelh - 1.0 : 1.0 - 2.0 * pp.y / panelh, 0.0, 1.0);\n"
+	"}\n";
+
 static void quad(void)
 {
 	static const GLfloat v[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, v);
+	glEnableVertexAttribArray(0);
+	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+static void rect_quad(void)
+{
+	static const GLfloat v[] = { 0, 0, 1, 0, 0, 1, 1, 1 };
 	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, v);
 	glEnableVertexAttribArray(0);
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -351,24 +481,43 @@ static void quad(void)
 
 // The canvas onto the panel: panel pixel (px, py) shows canvas (py, panelW-1-px) when rotated, as
 // hardware/screen's rotate does. The canvas is premultiplied RGBA; the panel has no alpha.
+// When OVER is defined, vs_rect draws only the tight controls quad (zero discard, zero out-of-rect
+// fragment work). When NO_HIGHP is defined (strict ES 2.0 without fragment highp), normalized uv
+// avoids >1024 mediump coordinate rounding.
 static const char *fs_canvas =
+	"#ifdef NO_HIGHP\n"
+	"precision mediump float;\n"
+	"#else\n"
 	"precision highp float;\n"
-	"varying highp vec2 uv;\n"
+	"#endif\n"
+	"#ifdef OVER\n"
+	"varying vec2 v_c;\n"
+	"varying vec2 v_pp;\n"
+	"#else\n"
+	"varying vec2 uv;\n"
+	"#endif\n"
 	"uniform sampler2D canvas;\n"
 	"uniform vec2 csize;\n"		// canvas w, h
 	"uniform float panelw;\n"
 	"uniform float panelh;\n"
 	"uniform float rotated;\n"
-	"uniform vec4 clip;\n"		// OVER: canvas x0, y0, x1, y1 to draw, its alpha kept for the blend
 	LIFT_GLSL
 	TONE_GLSL
 	"void main() {\n"
+	"#ifdef OVER\n"
+	"  vec2 p = v_pp;\n"
+	"  vec4 t = texture2D(canvas, v_c / csize);\n"
+	"#else\n"
+	"#ifdef NO_HIGHP\n"
+	"  vec2 p = vec2(uv.x * panelw, (1.0 - uv.y) * panelh);\n"
+	"  vec2 tc = rotated > 0.5 ? vec2(1.0 - uv.y, 1.0 - uv.x) : vec2(uv.x, 1.0 - uv.y);\n"
+	"  vec4 t = texture2D(canvas, tc);\n"
+	"#else\n"
 	"  vec2 p = vec2(uv.x * panelw, (1.0 - uv.y) * panelh);\n"
 	"  vec2 c = rotated > 0.5 ? vec2(p.y, panelw - p.x) : p;\n"
-	"#ifdef OVER\n"
-	"  if (c.x < clip.x || c.y < clip.y || c.x >= clip.z || c.y >= clip.w) discard;\n"
-	"#endif\n"
 	"  vec4 t = texture2D(canvas, c / csize);\n"
+	"#endif\n"
+	"#endif\n"
 	"  vec3 v = t.rgb;\n"
 	"#ifdef LIFT\n"
 	"#ifdef OVER\n"
@@ -389,8 +538,12 @@ static const char *fs_canvas =
 
 // A video frame, already in the panel's orientation, top row first like the canvas.
 static const char *fs_frame =
+	"#ifdef NO_HIGHP\n"
+	"precision mediump float;\n"
+	"#else\n"
 	"precision highp float;\n"
-	"varying highp vec2 uv;\n"
+	"#endif\n"
+	"varying vec2 uv;\n"
 	"uniform sampler2D frame;\n"
 	"uniform float panelw;\n"
 	"uniform float panelh;\n"
@@ -529,15 +682,65 @@ static const char *fs_planar =
 static PFNEGLCREATEIMAGEKHRPROC create_image;
 static PFNEGLDESTROYIMAGEKHRPROC destroy_image;
 static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_texture;
+typedef EGLBoolean (*query_dmabuf_formats_fn)(EGLDisplay, EGLint, EGLint *, EGLint *);
+static query_dmabuf_formats_fn query_dmabuf_formats;
+
+// Cached uniform locations & active sampler info per linked FX program variant.
+struct fx_locs {
+	GLint u_canvas, u_csize, u_panelw, u_panelh, u_rotated, u_flip, u_gain, u_ctm, u_since, u_p;
+	GLint u_tex[FX_TEXTURES];
+	uint16_t sampler_mask;
+	uint8_t uses_canvas;
+	uint8_t max_p;
+};
+
+// Atomic OP_FX_FRAME wire format (header in shared memfd followed by inline item floats).
+struct fx_frame_set_wire {
+	uint32_t slot, reads, count, nparams, set_idx, flags, items_off, _pad;
+	float params[FX_PARAMS * 4];
+};
+
+struct fx_frame_wire {
+	uint32_t magic, serial, flags, base_slot;
+	uint32_t base_nparams, base_reads, every_ms, until_ms;
+	uint32_t dirty_y0, dirty_y1, num_sets, _pad;
+	float base_params[FX_PARAMS * 4];
+	struct fx_frame_set_wire sets[FX_ITEMSETS];
+};
+
+// Persistent shared video slot (SW NV12 memfd, HW vdec sealed memfd, or optional DMA-BUF).
+struct video_slot {
+	struct shm mem;
+	int raw_fd;
+	uint32_t size;
+	uint32_t gen;
+	int active;
+	int is_dmabuf;
+	EGLImageKHR y_img, uv_img;
+	GLuint y_tex, uv_tex;
+	uint32_t w, h;
+};
+
+#define PRESENT_RING 64
 
 static struct {
 	EGLDisplay dpy;
 	EGLContext ctx;
 	EGLConfig cfg;
+	EGLSurface dummy_surf; // EGL_NO_SURFACE when surfaceless works, else 16x16 pbuffer fallback
 	struct gbm_device *gbm;
 	int drm;
 	char gpu[64];
 	struct gpu_caps caps;
+	struct gpu_metrics metrics;
+	uint32_t present_ring[PRESENT_RING];
+	uint32_t present_ring_n, present_ring_idx;
+
+	// Structured last-error state (populated on failures for CAP_STRUCT_ERR)
+	uint32_t err_class, err_op, err_slot, err_serial;
+	uint32_t def_class, def_op, def_slot, def_serial;
+	uint32_t cur_op, cur_serial;
+	uint32_t fx_op, later_op, later_serial;
 
 	// screen
 	int open;
@@ -547,10 +750,18 @@ static struct {
 	struct gbm_surface *surf;
 	EGLSurface esurf;
 	struct gbm_bo *shown;
+	struct gbm_bo *flip_bo; // BO submitted to drmModePageFlip, awaiting flip_done
+	uint64_t flip_cookie;
+	double flip_submit_ms, flip_deadline_ms;
+	int flip_pending;
+	int flip_timed_out;
+	int drm_dead;
+	uint32_t flip_op, flip_serial;
 	uint32_t shown_fb;
 	int crtc_set;
 	struct shm canvas;
 	GLuint canvas_tex;
+	int canvas_linear;
 	uint32_t cw, ch, rotated;
 	GLuint p_panel[2][8]; // the canvas's and the frame's programs, by variant (panel_program)
 	struct shm frame;
@@ -562,9 +773,11 @@ static struct {
 	GLuint mm_ytex, mm_uvtex, p_mm21[8], mmc_tex, mmc_fbo;
 	uint32_t mm_bw, mm_bh, mm_k, mm_th;
 	// linear NV12 frames: the planes' textures, their size and filter, the programs by variant
-	GLuint nv_ytex, nv_uvtex, p_nv12[16];
+	// (bits 0..1=V_LIFT/V_TONE, bit 3=CLAMP, bit 4=DMABUF_UV .rg swizzle)
+	GLuint nv_ytex, nv_uvtex, p_nv12[32];
 	uint32_t nv_w, nv_h, nv_tex_w;
 	int nv_nearest;
+	struct video_slot vslots[VIDEO_SLOTS];
 	// the CRTC's color properties (0 when it has none), and whether either was ever set
 	uint32_t ctm_prop, lut_prop, lut_size;
 	int ctm_set, lut_set;
@@ -598,15 +811,18 @@ static struct {
 	// pixels, the parameters' buffer, and the frame in hand: its program, its parameters as they were
 	// when it was asked for, and the textures it reads
 	char *fx_src[FX_PROGRAMS];
-	int fx_pass[FX_PROGRAMS]; // a pass's program: its one variant is fx_prog[][0]
+	int fx_pass[FX_PROGRAMS]; // 0=present, 1=pass, 2=items, 3=opaque items
+	uint8_t fx_need_p[FX_PROGRAMS]; // per-program vec4 p[] array size (1..FX_PARAMS)
 	GLuint fx_prog[FX_PROGRAMS][4];
+	struct fx_locs fx_locs[FX_PROGRAMS][4];
 	GLuint fx_fbo;
 	struct shm fx_mem[FX_TEXTURES];
 	GLuint fx_tex[FX_TEXTURES];
 	uint32_t fx_w[FX_TEXTURES], fx_h[FX_TEXTURES];
 	struct shm fx_params;
+	struct shm fx_frame_mem;
 	float fx_p[FX_PARAMS * 4];
-	uint32_t fx_slot, fx_n, fx_reads;
+	uint32_t fx_slot, fx_n, fx_reads, fx_serial;
 	// the passes asked for since the last present, and the frame's own, drawn again while it moves by
 	// itself: when it was asked for (`since` counts from then), how often, and until when
 	struct fx_pass {
@@ -622,8 +838,12 @@ static struct {
 	int fx_niasked, fx_nitems;
 	GLuint fx_vbo[FX_ITEMSETS];
 	uint32_t fx_vbo_count[FX_ITEMSETS]; // the items each vertex buffer holds now
+	uint32_t fx_vbo_cap[FX_ITEMSETS];   // allocated vertex capacity in items
+	GLuint fx_ebo;                      // static 16-bit index buffer for 4-vertex quads
+	float *fx_vscratch;                 // grow-only CPU expansion scratch buffer
+	size_t fx_vscratch_cap;             // capacity in floats
 	struct shm fx_imem[FX_ITEMSETS];
-	double fx_t0, fx_every, fx_until;
+	double fx_t0, fx_every, fx_until, fx_next_ms, fx_lead_ms, fx_last_done_ms, fx_last_dur_ms;
 
 	// camera
 	GLuint p_unpack, p_develop, p_yuyv, p_planar;
@@ -637,10 +857,113 @@ static struct {
 	GLuint dma_tex, dma_fbo;
 	uint32_t dma_w, dma_h;
 	uint32_t dw, dh, dbpl;
-} g = { .drm = -1, .canvas.fd = -1, .frame.fd = -1, .mm.fd = -1, .mmk.fd = -1, .mm_out.fd = -1, .raw.fd = -1, .tables.fd = -1, .out.fd = -1,
-	.color.fd = -1, .gain = 1, .fb = -1, .page.fd = -1, .fx_params.fd = -1,
+} g = { .drm = -1, .dummy_surf = EGL_NO_SURFACE, .canvas.fd = -1, .frame.fd = -1, .mm.fd = -1, .mmk.fd = -1,
+	.mm_out.fd = -1, .raw.fd = -1, .tables.fd = -1, .out.fd = -1, .color.fd = -1, .gain = 1, .fb = -1,
+	.page.fd = -1, .fx_params.fd = -1, .fx_frame_mem.fd = -1,
 	.fx_mem = { { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 } },
-	.fx_imem = { { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 } } };
+	.fx_imem = { { .fd = -1 }, { .fd = -1 }, { .fd = -1 }, { .fd = -1 } },
+	.vslots = {
+		{ .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 },
+		{ .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 },
+		{ .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 },
+		{ .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 }, { .mem.fd = -1, .raw_fd = -1 },
+	} };
+
+static void set_err(uint32_t cls, uint32_t slot)
+{
+	g.err_class = cls;
+	g.err_op = g.cur_op;
+	g.err_slot = slot;
+	g.err_serial = g.cur_serial;
+	if (cls == ERR_CLASS_SHADER || cls == ERR_CLASS_GL)
+		g.metrics.fx_errors++;
+}
+
+static void set_flip_err(void)
+{
+	g.err_class = ERR_CLASS_SCANOUT;
+	g.err_op = g.flip_op ? g.flip_op : (g.cur_op ? g.cur_op : OP_PRESENT);
+	g.err_slot = 0;
+	g.err_serial = g.flip_serial;
+	g.metrics.fx_errors++;
+}
+
+static void fill_err_reply(struct rep *out, uint32_t cls, uint32_t op, uint32_t slot, uint32_t serial)
+{
+	if (cls == ERR_CLASS_NONE)
+		return;
+	out->a[0] = ((cls & 0xffu) << 24) | ((op & 0xffu) << 16) | (slot & 0xffffu);
+	out->a[1] = serial;
+	out->a[2] = ERR_MAGIC;
+}
+
+static void update_gl_est_bytes(void)
+{
+	uint64_t total = 0;
+	if (g.canvas_tex)
+		total += (uint64_t)g.cw * g.ch * 4;
+	for (uint32_t i = 0; i < FX_TEXTURES; i++)
+		if (g.fx_tex[i])
+			total += (uint64_t)g.fx_w[i] * g.fx_h[i] * 4;
+	if (g.frame_tex)
+		total += (uint64_t)g.fw * g.fh * 4;
+	if (g.mm_ytex)
+		total += (uint64_t)g.mm_bw * g.mm_bh * 3 / 2;
+	if (g.nv_ytex)
+		total += (uint64_t)g.nv_tex_w * g.nv_h * 3 / 2;
+	if (g.fb >= 0 && g.page_tex)
+		total += (uint64_t)g.pw * g.ph * 4;
+	g.metrics.gl_est_bytes = total;
+}
+
+static uint64_t now_ns(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;
+}
+
+static int cmp_u32(const void *a, const void *b)
+{
+	uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+static void record_flip_metric(uint64_t flip_ns, uint32_t seq, uint32_t dur_us)
+{
+	if (g.metrics.last_flip_ns > 0 && flip_ns > g.metrics.last_flip_ns) {
+		uint64_t diff = (flip_ns - g.metrics.last_flip_ns) / 1000ULL;
+		g.metrics.flip_interval_us = diff > 0xffffffffULL ? 0xffffffffu : (uint32_t)diff;
+	}
+	g.metrics.last_flip_ns = flip_ns;
+	g.metrics.flip_count++;
+	g.metrics.flip_seq = seq ? (uint64_t)seq : g.metrics.flip_count;
+	g.present_ring[g.present_ring_idx] = dur_us;
+	g.present_ring_idx = (g.present_ring_idx + 1) % PRESENT_RING;
+	if (g.present_ring_n < PRESENT_RING)
+		g.present_ring_n++;
+}
+
+static void compute_metrics_percentiles(struct gpu_metrics *m)
+{
+	*m = g.metrics;
+	if (g.present_ring_n == 0) {
+		m->present_us_p50 = m->present_us_p95 = m->present_us_p99 = 0;
+		return;
+	}
+	uint32_t tmp[PRESENT_RING];
+	memcpy(tmp, g.present_ring, g.present_ring_n * sizeof(uint32_t));
+	qsort(tmp, g.present_ring_n, sizeof(uint32_t), cmp_u32);
+	uint32_t n = g.present_ring_n;
+	m->present_us_p50 = tmp[(n - 1) * 50 / 100];
+	m->present_us_p95 = tmp[(n - 1) * 95 / 100];
+	m->present_us_p99 = tmp[(n - 1) * 99 / 100];
+}
+
+static int make_offscreen_current(void)
+{
+	return eglMakeCurrent(g.dpy, g.dummy_surf, g.dummy_surf, g.ctx) ? 0 : -EIO;
+}
 
 static GLuint texture(void)
 {
@@ -685,14 +1008,23 @@ static int open_card(void)
 // frame. Each variant is compiled the first time it is asked for; 0 when it cannot be.
 enum { V_LIFT = 1, V_TONE = 2, V_OVER = 4 };
 
+#ifndef FOURCC
+#define FOURCC(a, b, c, d) ((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
+#endif
+
 static GLuint panel_program(int frame, int over)
 {
 	int v = (g.gain > 1 ? V_LIFT : 0) | (g.ctm_on ? V_TONE : 0) | (over && !frame ? V_OVER : 0);
 	if (!g.p_panel[frame][v]) {
-		char defines[64];
-		snprintf(defines, sizeof(defines), "%s%s%s", v & V_LIFT ? "#define LIFT\n" : "",
-			 v & V_TONE ? "#define TONE\n" : "", v & V_OVER ? "#define OVER\n" : "");
-		g.p_panel[frame][v] = program(vs_quad, defines, frame ? fs_frame : fs_canvas);
+		char defines[96];
+		int no_highp = !(g.caps.flags & CAP_HIGHP_FRAG);
+		snprintf(defines, sizeof(defines), "%s%s%s%s",
+			 no_highp ? "#define NO_HIGHP\n" : "",
+			 v & V_LIFT ? "#define LIFT\n" : "",
+			 v & V_TONE ? "#define TONE\n" : "",
+			 v & V_OVER ? "#define OVER\n" : "");
+		const char *vs = (v & V_OVER) ? vs_rect : vs_quad;
+		g.p_panel[frame][v] = program(vs, defines, frame ? fs_frame : fs_canvas);
 	}
 	return g.p_panel[frame][v];
 }
@@ -714,24 +1046,28 @@ static int has_drm_card(void)
 
 // Declarative GPU/driver quirk table: only un-queryable silicon/driver behaviours live here;
 // everything queryable (max texture size, texture units, uniforms, highp, refresh rate, scanout
-// present-ahead) is probed at runtime in probe_caps() and exported to Go via OP_CAPS.
+// path, DMA-BUF formats) is probed at runtime in probe_caps() and exported to Go via OP_CAPS.
 struct gpu_quirk {
 	const char *match; // substring of GL_RENDERER, or NULL for conservative generic default
 	int need_kbase;    // 1 = only when /dev/mali0 is present, 0 = any kernel driver
 	uint32_t reply_wait_ms;
+	uint32_t safety_wait_floor_ms; // minimum safe timeout (e.g. 8000 on kbase 4.9)
 	uint32_t partial_upload_pct;
 	uint32_t preferred_tile_h;
+	uint32_t nv12_stride_align;    // independent of partial_upload_pct (e.g. 64 on Panfrost/Midgard/unknown)
 };
 
 static const struct gpu_quirk gpu_quirks[] = {
-	{ "Mali-T720", 1, 8000, 50, 256 }, // MT8163 kbase 4.9: 8s avoids kbasep_js_kctx_term oops; T720 subimage stall
-	{ "Mali-T720", 0, 3000, 50, 256 }, // Mainline Panfrost Mali-T720
-	{ "Mali-G",    0, 3000, 75, 512 }, // Mainline Panfrost Bifrost / Valhall
-	{ "Adreno",    0, 3000, 75, 512 }, // Freedreno / Adreno
-	{ "VC4",       0, 3000, 50, 256 }, // VideoCore VC4 (must precede "V3D": Mesa reports "VC4 V3D 2.1")
-	{ "V3D",       0, 3000, 75, 512 }, // VideoCore V3D
-	{ "llvmpipe",  0, 8000, 100, 256 }, // Mesa software GL (CI / portability tests)
-	{ NULL,        0, 8000, 50, 256 }, // Safe conservative default for any unknown GPU
+	{ "Mali-T720", 1, 8000, 8000, 50, 256, 64 }, // MT8163 kbase 4.9: 8s safety floor, T720 subimage stall
+	{ "Mali-T720", 0, 3000,    0, 50, 256, 64 }, // Mainline Panfrost Mali-T720 (64B linear pitch align)
+	{ "Mali-G",    0, 3000,    0, 75, 512, 64 }, // Mainline Panfrost Bifrost / Valhall
+	{ "Adreno",    0, 3000,    0, 75, 512, 64 }, // Freedreno / Adreno
+	{ "VC4",       0, 3000,    0, 50, 256, 16 }, // VideoCore VC4 (must precede "V3D": Mesa reports "VC4 V3D 2.1")
+	{ "V3D",       0, 3000,    0, 75, 512, 64 }, // VideoCore V3D
+	{ "PowerVR",   0, 3000,    0, 50, 256, 64 }, // PowerVR Rogue/SGX
+	{ "Vivante",   0, 3000,    0, 50, 256, 64 }, // Etnaviv / Vivante
+	{ "llvmpipe",  0, 8000,    0, 100, 256, 0 }, // Mesa software GL (CI / portability tests)
+	{ NULL,        0, 8000,    0, 50, 256, 64 }, // Safe conservative default for any unknown GPU
 };
 
 static uint32_t fb_refresh_hz(void)
@@ -744,6 +1080,48 @@ static uint32_t fb_refresh_hz(void)
 		return 60;
 	uint64_t hz = (1000000000000ULL / (uint64_t)g.fb_var.pixclock) / (ht * vt);
 	return (hz >= 24 && hz <= 240) ? (uint32_t)hz : 60;
+}
+
+static int probe_dmabuf_nv12(void)
+{
+	const char *eext = eglQueryString(g.dpy, EGL_EXTENSIONS);
+	const char *gext = (const char *)glGetString(GL_EXTENSIONS);
+	if (!eext || !gext || !create_image || !destroy_image || !image_texture)
+		return 0;
+	if (!strstr(eext, "EGL_EXT_image_dma_buf_import"))
+		return 0;
+	if (!strstr(gext, "GL_OES_EGL_image"))
+		return 0;
+	if (query_dmabuf_formats) {
+		EGLint count = 0;
+		if (query_dmabuf_formats(g.dpy, 0, NULL, &count) && count > 0 && count <= 256) {
+			EGLint fmts[256];
+			if (query_dmabuf_formats(g.dpy, count, fmts, &count)) {
+				int has_r8 = 0, has_gr88 = 0;
+				for (EGLint i = 0; i < count; i++) {
+					if ((uint32_t)fmts[i] == FOURCC('R', '8', ' ', ' '))
+						has_r8 = 1;
+					if ((uint32_t)fmts[i] == FOURCC('G', 'R', '8', '8'))
+						has_gr88 = 1;
+				}
+				return has_r8 && has_gr88;
+			}
+		}
+	}
+	return 0;
+}
+
+static uint32_t parse_gl_version(void)
+{
+	const char *ver = (const char *)glGetString(GL_VERSION);
+	unsigned maj = 2, min = 0;
+	if (ver) {
+		const char *p = ver;
+		while (*p && (*p < '0' || *p > '9'))
+			p++;
+		sscanf(p, "%u.%u", &maj, &min);
+	}
+	return (maj << 16) | (min & 0xffffu);
 }
 
 static void probe_caps(void)
@@ -784,19 +1162,48 @@ static void probe_caps(void)
 		if (v >= 2 && v < max_units)
 			max_units = v;
 	}
+	const char *env_uni = getenv("TECHO5_GPU_MAX_FRAG_UNIFORMS");
+	if (env_uni) {
+		int v = atoi(env_uni);
+		if (v >= 8 && v < max_uni)
+			max_uni = v;
+	}
 	GLint range[2] = { 0, 0 }, prec = 0;
 	glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_HIGH_FLOAT, range, &prec);
 	int highp = prec > 0 || range[0] > 0 || range[1] > 0;
+	const char *env_no_highp = getenv("TECHO5_GPU_NO_HIGHP");
+	if (env_no_highp && atoi(env_no_highp) != 0)
+		highp = 0;
+	uint32_t nv12_align = q->nv12_stride_align;
+	const char *env_align = getenv("TECHO5_GPU_NV12_ALIGN");
+	if (env_align) {
+		int v = atoi(env_align);
+		if (v >= 0 && v <= 256 && (v == 0 || (v & (v - 1)) == 0))
+			nv12_align = (uint32_t)v;
+	}
+	uint32_t safety_floor = q->safety_wait_floor_ms;
+	if (kbase && safety_floor < 8000)
+		safety_floor = 8000;
+	uint32_t reply_ms = q->reply_wait_ms;
+	if (reply_ms < safety_floor)
+		reply_ms = safety_floor;
 	uint32_t flags = CAP_SAFE_SELF_TIME | CAP_FX_LIFT_COLOR | CAP_DITHERED_ITEMS |
-			 CAP_ROWS_ONLY_TEX | CAP_VIDEO_SKIP_OVER | CAP_ITEMS_TO_TEX | CAP_PRECOMPILE_VAR;
+			 CAP_ROWS_ONLY_TEX | CAP_VIDEO_SKIP_OVER | CAP_ITEMS_TO_TEX | CAP_PRECOMPILE_VAR |
+			 CAP_FX_ALLOC | CAP_FX_ABORT | CAP_FX_FRAME | CAP_VIDEO_SLOTS |
+			 CAP_CANVAS_BANDS | CAP_STRUCT_ERR | CAP_METRICS;
 	if (g.fb >= 0)
 		flags |= CAP_PRESENTS_AHEAD;
+	else
+		flags |= CAP_ASYNC_DRM;
 	if (highp)
 		flags |= CAP_HIGHP_FRAG;
+	if (probe_dmabuf_nv12())
+		flags |= CAP_DMABUF_VIDEO;
+	uint32_t scanout = g.fb < 0 ? SCANOUT_DRM_GBM : (g.fb_test ? SCANOUT_FB_TEST : SCANOUT_FBDEV_READBACK);
 	g.caps = (struct gpu_caps){
-		.abi_version        = 1,
+		.abi_version        = 2,
 		.flags              = flags,
-		.reply_wait_ms      = q->reply_wait_ms,
+		.reply_wait_ms      = reply_ms,
 		.max_tex_size       = (uint32_t)max_tex,
 		.max_tex_units      = (uint32_t)max_units,
 		.max_frag_uniforms  = (uint32_t)max_uni,
@@ -806,6 +1213,12 @@ static void probe_caps(void)
 		.refresh_hz         = g.fb >= 0 ? fb_refresh_hz() : 60,
 		.partial_upload_pct = q->partial_upload_pct,
 		.preferred_tile_h   = q->preferred_tile_h,
+		.nv12_stride_align  = nv12_align,
+		.scanout_kind       = scanout,
+		.video_slots        = VIDEO_SLOTS,
+		.caps_flags2        = 0,
+		.safety_wait_floor_ms = safety_floor,
+		.gl_major_minor     = parse_gl_version(),
 	};
 }
 
@@ -830,6 +1243,8 @@ static int gl_start(void)
 		}
 		clock_up();
 		g.dpy = get ? get(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL) : EGL_NO_DISPLAY;
+		if (g.dpy == EGL_NO_DISPLAY)
+			g.dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
 	} else {
 		g.gbm = gbm_create_device(g.drm);
 		if (!g.gbm)
@@ -858,26 +1273,53 @@ static int gl_start(void)
 		return -ENODEV;
 	EGLint cattrs[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
 	g.ctx = eglCreateContext(g.dpy, g.cfg, EGL_NO_CONTEXT, cattrs);
-	if (g.ctx == EGL_NO_CONTEXT || !eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx))
+	if (g.ctx == EGL_NO_CONTEXT)
 		return -ENODEV;
+	g.dummy_surf = EGL_NO_SURFACE;
+	if (!eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx)) {
+		// Fallback for non-Mesa EGL stacks without EGL_KHR_surfaceless_context: tiny 16x16 pbuffer.
+		EGLint pbuf_attrs[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+		g.dummy_surf = eglCreatePbufferSurface(g.dpy, g.cfg, pbuf_attrs);
+		if (g.dummy_surf == EGL_NO_SURFACE || !eglMakeCurrent(g.dpy, g.dummy_surf, g.dummy_surf, g.ctx))
+			return -ENODEV;
+	}
 	create_image = (void *)eglGetProcAddress("eglCreateImageKHR");
 	destroy_image = (void *)eglGetProcAddress("eglDestroyImageKHR");
 	image_texture = (void *)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+	query_dmabuf_formats = (query_dmabuf_formats_fn)eglGetProcAddress("eglQueryDmaBufFormatsEXT");
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 	glPixelStorei(GL_PACK_ALIGNMENT, 1);
-	g.p_unpack = program(vs_quad, "", fs_unpack);
-	g.p_develop = program(vs_quad, "", fs_develop);
-	g.p_yuyv = program(vs_quad, "", fs_yuyv);
-	g.p_planar = program(vs_quad, "", fs_planar);
-	if (!panel_program(0, 0) || !panel_program(1, 0) || !g.p_unpack || !g.p_develop || !g.p_yuyv || !g.p_planar)
-		return -EINVAL;
-	// The lift's variants now, not at its first step: a step has half a second (echod's liftWait), and a
-	// compile on a cold shader cache on the T720 can take a good part of that. A failure here is left to
-	// panel_program, which tries again when a frame asks.
-	g.p_panel[0][V_LIFT] = program(vs_quad, "#define LIFT\n", fs_canvas);
-	g.p_panel[0][V_LIFT | V_TONE] = program(vs_quad, "#define LIFT\n#define TONE\n", fs_canvas);
-	snprintf(g.gpu, sizeof(g.gpu), "%s", (const char *)glGetString(GL_RENDERER));
+	const char *rend = (const char *)glGetString(GL_RENDERER);
+	snprintf(g.gpu, sizeof(g.gpu), "%s", rend ? rend : "unknown");
+	// Probe GPU capabilities BEFORE compiling any shaders so missing fragment highp or optional
+	// camera shaders never abort helper startup.
 	probe_caps();
+	if (!panel_program(0, 0) || !panel_program(1, 0))
+		return -EINVAL;
+	// Camera unpack/develop shaders require fragment highp and are decoupled from display startup.
+	if (g.caps.flags & CAP_HIGHP_FRAG) {
+		g.p_unpack = program(vs_quad, "", fs_unpack);
+		g.p_develop = program(vs_quad, "", fs_develop);
+		g.p_yuyv = program(vs_quad, "", fs_yuyv);
+		g.p_planar = program(vs_quad, "", fs_planar);
+		if (g.p_unpack && g.p_develop && g.p_yuyv && g.p_planar) {
+			g.caps.flags |= CAP_CAMERA_GL;
+		} else {
+			if (g.p_unpack) glDeleteProgram(g.p_unpack);
+			if (g.p_develop) glDeleteProgram(g.p_develop);
+			if (g.p_yuyv) glDeleteProgram(g.p_yuyv);
+			if (g.p_planar) glDeleteProgram(g.p_planar);
+			g.p_unpack = g.p_develop = g.p_yuyv = g.p_planar = 0;
+			say("camera shaders unavailable on this GPU; display stays enabled");
+		}
+	}
+	// Pre-warm lift variants opportunistically (failure deferred to panel_program).
+	const char *nh = !(g.caps.flags & CAP_HIGHP_FRAG) ? "#define NO_HIGHP\n" : "";
+	char d1[64], d2[80];
+	snprintf(d1, sizeof(d1), "%s#define LIFT\n", nh);
+	snprintf(d2, sizeof(d2), "%s#define LIFT\n#define TONE\n", nh);
+	g.p_panel[0][V_LIFT] = program(vs_quad, d1, fs_canvas);
+	g.p_panel[0][V_LIFT | V_TONE] = program(vs_quad, d2, fs_canvas);
 	return 0;
 }
 
@@ -885,7 +1327,32 @@ static int gl_start(void)
 
 static void flip_done(int fd, unsigned int seq, unsigned int s, unsigned int us, void *data)
 {
-	*(int *)data = 0;
+	(void)fd;
+	uint64_t cookie = (uint64_t)(uintptr_t)data;
+	if (!g.flip_pending || cookie != g.flip_cookie)
+		return; // stale event from an earlier timed-out flip; ignore safely
+	if (g.shown)
+		gbm_surface_release_buffer(g.surf, g.shown);
+	g.shown = g.flip_bo;
+	g.flip_bo = NULL;
+	g.flip_pending = 0;
+	g.flip_timed_out = 0;
+	g.flip_deadline_ms = 0;
+	uint64_t fns = (s || us) ? (uint64_t)s * 1000000000ULL + (uint64_t)us * 1000ULL : now_ns();
+	double dur_ms = now_ms() - g.flip_submit_ms;
+	uint32_t dur_us = dur_ms > 0 ? (uint32_t)(dur_ms * 1000.0) : 0;
+	record_flip_metric(fns, seq, dur_us);
+}
+
+static void bo_fb_destroy(struct gbm_bo *bo, void *data)
+{
+	(void)bo;
+	uint32_t *fb = data;
+	if (!fb)
+		return;
+	if (g.drm >= 0 && *fb)
+		drmModeRmFB(g.drm, *fb);
+	free(fb);
 }
 
 static uint32_t bo_fb(struct gbm_bo *bo)
@@ -902,8 +1369,36 @@ static uint32_t bo_fb(struct gbm_bo *bo)
 		free(fb);
 		return 0;
 	}
-	gbm_bo_set_user_data(bo, fb, NULL);
+	gbm_bo_set_user_data(bo, fb, bo_fb_destroy);
 	return *fb;
+}
+
+static uint32_t pick_crtc(int fd, drmModeRes *res, drmModeConnector *conn)
+{
+	if (conn->encoder_id) {
+		drmModeEncoder *enc = drmModeGetEncoder(fd, conn->encoder_id);
+		if (enc) {
+			uint32_t c = enc->crtc_id;
+			uint32_t mask = enc->possible_crtcs;
+			drmModeFreeEncoder(enc);
+			if (c)
+				return c;
+			for (int i = 0; i < res->count_crtcs; i++)
+				if (mask & (1u << i))
+					return res->crtcs[i];
+		}
+	}
+	for (int e = 0; e < conn->count_encoders; e++) {
+		drmModeEncoder *enc = drmModeGetEncoder(fd, conn->encoders[e]);
+		if (!enc)
+			continue;
+		uint32_t mask = enc->possible_crtcs;
+		drmModeFreeEncoder(enc);
+		for (int i = 0; i < res->count_crtcs; i++)
+			if (mask & (1u << i))
+				return res->crtcs[i];
+	}
+	return res->count_crtcs > 0 ? res->crtcs[0] : 0;
 }
 
 static void color_props(void);
@@ -927,9 +1422,7 @@ static int kms_open(void)
 		drmModeFreeResources(res);
 		return -ENODEV;
 	}
-	drmModeEncoder *enc = conn->encoder_id ? drmModeGetEncoder(g.drm, conn->encoder_id) : NULL;
-	uint32_t crtc = enc && enc->crtc_id ? enc->crtc_id : res->count_crtcs > 0 ? res->crtcs[0] : 0;
-	drmModeFreeEncoder(enc);
+	uint32_t crtc = pick_crtc(g.drm, res, conn);
 	if (!crtc) {
 		drmModeFreeConnector(conn);
 		drmModeFreeResources(res);
@@ -962,32 +1455,77 @@ static int panel(void);
 static int target(GLuint *tex, GLuint *fbo, uint32_t w, uint32_t h);
 static EGLImageKHR image_of(int fd, uint32_t w, uint32_t h, int bgra);
 
-// The canvas is drawn from a copy taken at each present, its texture's own storage, never from echod's
-// memory where it is, on the framebuffer's panel either. echod goes on drawing the next frame while
-// this one is on its way to the panel (an early present), and the lift draws the last one again from
-// the copy. And the kernel driver there (kbase) ends a job by dropping whatever the processor has
-// written, and not yet let out of its caches, to memory it lent the GPU for the job: strokes echod
-// made meanwhile would be lost from the canvas itself. A copy into a buffer of this process's own for
-// the GPU to read in place was tried and is no quicker than the upload (2.3 ms against 2.1 for the
-// Show 5's canvas).
-static void canvas_take(void)
+// Upload full canvas or a dirty row band [y0..y1) when below the partial upload crossover.
+// Returns 0 on verified GL_NO_ERROR, or -EIO with ERR_CLASS_GL so callers never acknowledge or
+// cache a stale canvas texture after a failed upload.
+static int canvas_take_rows(uint32_t y0, uint32_t y1)
 {
+	if (g.fb_test) {
+		const char *fail = getenv("TECHO5_GPU_TEST_FAIL_CANVAS");
+		if (fail && fail[0] && fail[0] != '0') {
+			set_err(ERR_CLASS_GL, 0);
+			return -EIO;
+		}
+	}
+	while (glGetError() != GL_NO_ERROR)
+		;
+	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.canvas_tex);
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g.cw, g.ch, GL_RGBA, GL_UNSIGNED_BYTE, g.canvas.p);
+	uint32_t pct = g.caps.partial_upload_pct ? g.caps.partial_upload_pct : 50;
+	uint64_t bytes;
+	if (y1 > y0 && y1 <= g.ch && (y1 - y0) * 100 < g.ch * pct) {
+		uint32_t rows = y1 - y0;
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, g.cw, rows, GL_RGBA, GL_UNSIGNED_BYTE,
+				(const uint8_t *)g.canvas.p + (size_t)y0 * g.cw * 4);
+		bytes = (uint64_t)g.cw * rows * 4;
+	} else {
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g.cw, g.ch, GL_RGBA, GL_UNSIGNED_BYTE, g.canvas.p);
+		bytes = (uint64_t)g.cw * g.ch * 4;
+	}
+	if (glGetError() != GL_NO_ERROR) {
+		set_err(ERR_CLASS_GL, 0);
+		return -EIO;
+	}
+	g.metrics.upload_bytes += bytes;
+	return 0;
+}
+
+static int canvas_take(void)
+{
+	return canvas_take_rows(0, 0);
+}
+
+static void canvas_set_filter(int linear)
+{
+	if (g.canvas_linear == linear)
+		return;
+	GLint f = linear ? GL_LINEAR : GL_NEAREST;
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, g.canvas_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+	g.canvas_linear = linear;
 }
 
 static int display_open(struct req *r, int *fd, struct rep *out)
 {
 	uint32_t w = r->a[0], h = r->a[1];
-	if (!side_ok(w) || !side_ok(h))
+	if (!side_ok(w) || !side_ok(h)) {
+		set_err(ERR_CLASS_PROTO, 0);
 		return -EINVAL;
+	}
 	int err = shm_take(&g.canvas, fd, (uint64_t)w * h * 4);
-	if (err)
+	if (err) {
+		set_err(ERR_CLASS_PROTO, 0);
 		return err;
+	}
 	if (!g.open) {
-		if ((err = g.fb >= 0 ? fb_open() : kms_open()))
+		if ((err = g.fb >= 0 ? fb_open() : kms_open())) {
+			set_err(ERR_CLASS_SCANOUT, 0);
 			return err;
+		}
 		g.canvas_tex = texture();
+		g.canvas_linear = 0;
 		g.open = 1;
 		if (g.fb < 0) {
 			color_props();
@@ -996,22 +1534,33 @@ static int display_open(struct req *r, int *fd, struct rep *out)
 		}
 	}
 	g.cw = w, g.ch = h, g.rotated = r->a[2] & 1;
-	if ((err = panel()))
+	if ((err = panel())) {
+		set_err(ERR_CLASS_DEVICE, 0);
 		return err;
+	}
 	if (g.fb >= 0 && !g.fb_test) {
 		// echod may have shown pages of its own since this last did.
 		struct fb_var_screeninfo v;
 		if (!ioctl(g.fb, FBIOGET_VSCREENINFO, &v))
 			g.fb_page = v.yoffset / g.ph < g.fb_pages ? v.yoffset / g.ph : 0;
 	}
+	while (glGetError() != GL_NO_ERROR)
+		;
+	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.canvas_tex);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g.cw, g.ch, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	if (glGetError() != GL_NO_ERROR) {
+		set_err(ERR_CLASS_GL, 0);
+		return -EIO;
+	}
+	g.canvas_linear = 0;
 	g.canvas_shown = 0;
 	g.fx_shown = 0;
 	g.fx_nasked = 0;
 	g.fx_niasked = 0;
 	uint32_t hz = g.fb >= 0 ? fb_refresh_hz() : (g.mode.vrefresh ? g.mode.vrefresh : 60);
 	g.caps.refresh_hz = hz;
+	update_gl_est_bytes();
 	out->a[0] = g.pw, out->a[1] = g.ph, out->a[2] = hz;
 	return 0;
 }
@@ -1029,56 +1578,136 @@ static int vblank_running(void)
 	return b != a;
 }
 
-// show swaps the drawn buffer onto the panel: the first time with a mode set, after that with a page
-// flip, waiting for it so the caller is paced by the panel and the buffer it frees is truly free.
+// drm_wait_flip drains any in-flight page flip up to its original submission deadline (or
+// timeout_ms when none is set), retrying EINTR. Ownership is strictly preserved: on timeout both
+// g.shown and g.flip_bo remain held until completion or process teardown, and timeout is latched
+// once so repeated checks never extend the stuck flip or busy-spin.
+static int drm_wait_flip(int timeout_ms)
+{
+	if (g.drm < 0 || !g.flip_pending)
+		return 0;
+	double deadline = g.flip_deadline_ms > 0 ? g.flip_deadline_ms : now_ms() + timeout_ms;
+	drmEventContext ev = { .version = 2, .page_flip_handler = flip_done };
+	while (g.flip_pending) {
+		double left = deadline - now_ms();
+		if (left <= 0) {
+			if (!g.flip_timed_out) {
+				g.flip_timed_out = 1;
+				g.metrics.drm_timeouts++;
+			}
+			set_flip_err();
+			return -ETIMEDOUT;
+		}
+		struct pollfd p = { .fd = g.drm, .events = POLLIN };
+		int r = poll(&p, 1, (int)(left + 0.999));
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			set_flip_err();
+			return -errno;
+		}
+		if (r == 0) {
+			if (!g.flip_timed_out) {
+				g.flip_timed_out = 1;
+				g.metrics.drm_timeouts++;
+			}
+			set_flip_err();
+			return -ETIMEDOUT;
+		}
+		if (p.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+			g.drm_dead = 1;
+			g.flip_timed_out = 1;
+			set_flip_err();
+			return -EIO;
+		}
+		if (drmHandleEvent(g.drm, &ev) != 0) {
+			int e = errno ? -errno : -EIO;
+			if (e == -EINTR || e == -EAGAIN)
+				continue;
+			g.drm_dead = 1;
+			g.flip_timed_out = 1;
+			set_flip_err();
+			return e;
+		}
+	}
+	return 0;
+}
+
 static int fb_show(void);
 
-static int show(void)
+// show_ex swaps the drawn buffer onto the panel. On DRM, at most one flip is ever in-flight: any
+// prior flip completes before locking the next front BO, BO ownership only transitions on
+// confirmed completion, and rejected flips immediately release the new BO while keeping g.shown.
+// Asynchronous return is used ONLY when sync_wait == 0 and a spare GBM buffer is free; synchronous
+// requests (non-ahead presents, lift redraws, video, handoffs) always wait for scanout completion.
+static int show_ex(int sync_wait)
 {
 	if (g.fb >= 0)
 		return fb_show();
-	if (!eglSwapBuffers(g.dpy, g.esurf))
+	int err = drm_wait_flip(200);
+	if (err)
+		return err;
+	double t0 = now_ms();
+	if (!eglSwapBuffers(g.dpy, g.esurf)) {
+		set_err(ERR_CLASS_DEVICE, 0);
 		return -EIO;
+	}
 	struct gbm_bo *bo = gbm_surface_lock_front_buffer(g.surf);
-	if (!bo)
+	if (!bo) {
+		set_err(ERR_CLASS_SCANOUT, 0);
 		return -EIO;
+	}
 	uint32_t fb = bo_fb(bo);
 	if (!fb) {
 		gbm_surface_release_buffer(g.surf, bo);
+		set_err(ERR_CLASS_SCANOUT, 0);
 		return -EIO;
 	}
-	int err;
 	if (!g.crtc_set) {
 		err = drmModeSetCrtc(g.drm, g.crtc, fb, 0, 0, &g.conn, 1, &g.mode) ? -errno : 0;
-		// Said, for the log: a pipeline that never starts (the Show 5's DSI could stall at the first
-		// enable after the bootloader's handover, before patches/0016) shows here first. Turning the
-		// CRTC off and on does not bring it back, so nothing more is tried.
-		if (!err && !vblank_running())
-			say("no vblank after the first modeset: the display pipeline has not started");
-		g.crtc_set = !err;
-	} else {
-		static int pending; // static: a flip's event can come after this frame has given up on it
-		drmEventContext ev = { .version = 2, .page_flip_handler = flip_done };
-		pending = 1;
-		err = drmModePageFlip(g.drm, g.crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, &pending) ? -errno : 0;
-		while (!err && pending) {
-			struct pollfd p = { .fd = g.drm, .events = POLLIN };
-			if (poll(&p, 1, 200) <= 0)
-				break;
-			drmHandleEvent(g.drm, &ev);
+		if (err) {
+			gbm_surface_release_buffer(g.surf, bo);
+			set_err(ERR_CLASS_SCANOUT, 0);
+			return err;
 		}
+		if (!vblank_running())
+			say("no vblank after the first modeset: the display pipeline has not started");
+		if (g.shown)
+			gbm_surface_release_buffer(g.surf, g.shown);
+		g.shown = bo;
+		g.crtc_set = 1;
+		record_flip_metric(now_ns(), 0, (uint32_t)((now_ms() - t0) * 1000.0));
+		return 0;
 	}
-	if (g.shown)
-		gbm_surface_release_buffer(g.surf, g.shown);
-	g.shown = bo;
-	return err;
+	g.flip_cookie++;
+	if (drmModePageFlip(g.drm, g.crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, (void *)(uintptr_t)g.flip_cookie)) {
+		err = -errno;
+		gbm_surface_release_buffer(g.surf, bo);
+		set_err(ERR_CLASS_SCANOUT, 0);
+		return err;
+	}
+	g.flip_bo = bo;
+	g.flip_pending = 1;
+	g.flip_timed_out = 0;
+	g.flip_submit_ms = t0;
+	g.flip_deadline_ms = t0 + 200.0;
+	g.flip_op = g.cur_op;
+	g.flip_serial = g.cur_serial;
+	if (sync_wait || !gbm_surface_has_free_buffers(g.surf))
+		return drm_wait_flip(200);
+	return 0;
+}
+
+static int show(void)
+{
+	return show_ex(1);
 }
 
 // panel makes the panel's pixels what is drawn on next: the window on DRM, else the page's picture.
 static int panel(void)
 {
 	if (g.fb >= 0) {
-		if (!eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx))
+		if (make_offscreen_current())
 			return -EIO;
 		glBindFramebuffer(GL_FRAMEBUFFER, g.page_fbo);
 	} else {
@@ -1102,22 +1731,29 @@ static void panel_uniforms(GLuint prog)
 	glUniformMatrix3fv(glGetUniformLocation(prog, "ctm"), 1, GL_FALSE, g.ctm);
 }
 
-// draw_canvas draws the canvas onto the panel: all of it, or, with over, its rectangle x0, y0 to x1, y1
-// with its alpha, for the blend over a frame. False if the program could not be made.
+// draw_canvas draws the canvas onto the panel: all of it, or, with over, only its tight rectangle
+// x0, y0 to x1, y1 via vs_rect (zero discard, zero out-of-rect fragment work).
 static int draw_canvas(int over, float x0, float y0, float x1, float y1)
 {
 	GLuint prog = panel_program(0, over);
-	if (!prog)
+	if (!prog) {
+		set_err(ERR_CLASS_SHADER, 0);
 		return 0;
+	}
 	glUseProgram(prog);
+	canvas_set_filter(0);
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.canvas_tex);
 	glUniform1i(glGetUniformLocation(prog, "canvas"), 0);
 	glUniform2f(glGetUniformLocation(prog, "csize"), g.cw, g.ch);
 	glUniform1f(glGetUniformLocation(prog, "rotated"), g.rotated);
-	glUniform4f(glGetUniformLocation(prog, "clip"), x0, y0, x1, y1);
 	panel_uniforms(prog);
-	quad();
+	if (over) {
+		glUniform4f(glGetUniformLocation(prog, "rect"), x0, y0, x1, y1);
+		rect_quad();
+	} else {
+		quad();
+	}
 	return 1;
 }
 
@@ -1167,10 +1803,10 @@ static int redraw(void)
 		return -EIO;
 	if (!draw_canvas(0, 0, 0, g.cw, g.ch))
 		return -EINVAL;
-	return show();
+	return show_ex(1);
 }
 
-static int fx_again(void);
+static int fx_again_ex(int sync_wait);
 
 static int lift(struct req *r)
 {
@@ -1183,7 +1819,7 @@ static int lift(struct req *r)
 	if (g.canvas_shown)
 		return redraw();
 	if (g.fx_shown && !g.fx_nasked && !g.fx_niasked)
-		return fx_again();
+		return fx_again_ex(1); // synchronous scanout before backlight update
 	return -EAGAIN;
 }
 
@@ -1193,20 +1829,24 @@ static int present(struct req *r, struct rep *out)
 		return -ENODEV;
 	if (panel())
 		return -EIO;
+	int err = canvas_take();
+	if (err)
+		return err;
 	if (r->a[0] & 1)
 		out->a[0] = brightest(g.canvas.p, (size_t)g.cw * g.ch) + 1;
 	g.canvas_shown = 1;
 	g.fx_shown = 0;
 	g.fx_nasked = 0;
 	g.fx_niasked = 0;
-	canvas_take();
 	if (g.fb >= 0 && (r->a[0] & 3) == 2) {
 		later = redraw;
+		g.later_op = OP_PRESENT;
+		g.later_serial = 0;
 		return 0;
 	}
 	if (!draw_canvas(0, 0, 0, g.cw, g.ch))
 		return -EINVAL;
-	return show();
+	return show_ex((r->a[0] & 3) != 2);
 }
 
 static int present_frame(struct req *r, int *fd)
@@ -1222,6 +1862,12 @@ static int present_frame(struct req *r, int *fd)
 		return err;
 	if (panel())
 		return -EIO;
+	// Explicitly select GL_TEXTURE0 and drain stale errors before creating/importing/uploading
+	// frame_tex so no prior multi-texture FX draw leaves a higher unit active and upload errors
+	// are caught immediately before any overlay canvas_take() can drain them.
+	while (glGetError() != GL_NO_ERROR)
+		;
+	glActiveTexture(GL_TEXTURE0);
 	// The frame where it is, as the canvas is, when its buffer or size is new; else uploaded.
 	if (g.frame.fd != had || w != g.fw || h != g.fh) {
 		if (g.frame_tex)
@@ -1241,9 +1887,16 @@ static int present_frame(struct req *r, int *fd)
 			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
 		g.fw = w, g.fh = h;
 	}
+	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.frame_tex);
-	if (g.frame_img == EGL_NO_IMAGE_KHR)
+	if (g.frame_img == EGL_NO_IMAGE_KHR) {
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g.frame.p);
+		if (glGetError() != GL_NO_ERROR) {
+			g.fw = g.fh = 0; // force a fresh allocation next time
+			set_err(ERR_CLASS_GL, 0);
+			return -EIO;
+		}
+	}
 	GLuint prog = panel_program(1, 0);
 	if (!prog)
 		return -EINVAL;
@@ -1258,8 +1911,10 @@ static int present_frame(struct req *r, int *fd)
 	quad();
 	if (r->a[4] > r->a[2] && r->a[5] > r->a[3]) {
 		// The controls: the canvas's rectangle, premultiplied, over the frame.
-		if (!(r->a[6] & 2))
-			canvas_take();
+		if (!(r->a[6] & 2)) {
+			if ((err = canvas_take()))
+				return err;
+		}
 		glEnable(GL_BLEND);
 		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 		int drawn = draw_canvas(1, r->a[2], r->a[3], r->a[4], r->a[5]);
@@ -1489,20 +2144,18 @@ static void mm21_draw(GLuint prog, const struct mm21 *m, const float *dst)
 
 // ---- linear NV12 ----
 //
-// The CPU de-tiled the frame while it copied it (tools/vdec's mm21_to_nv12_fast), so the GPU takes it as it
-// takes any picture: Y a GL_LUMINANCE texture w x h, UV a GL_LUMINANCE_ALPHA one w/2 x h/2 (a texel Cb,
-// Cr), read with the texture unit's own linear filtering: one fetch each, no address work. A chroma
-// texel's middle is the middle of its 2x2 luma pixels, so the luma position s / size is the chroma's too.
-// The picture is clamped half a pixel inside the crop, so a filter never reads past it.
+// Drawn on an exact destination rectangle via vs_rect so letterboxed bars pay zero fragment cost
+// and need no per-pixel bounds branch. Source texel coords interpolate directly from v_uv.
 static const char *fs_nv12 =
+	"#ifdef NO_HIGHP\n"
+	"precision mediump float;\n"
+	"#else\n"
 	"precision highp float;\n"
-	"varying highp vec2 uv;\n"
+	"#endif\n"
+	"varying vec2 v_pp;\n"
+	"varying vec2 v_uv;\n"
 	"uniform sampler2D ytex, uvtex;\n"
-	"uniform float panelw, panelh, rotated;\n"
-	"uniform vec4 dst;\n"
 	"uniform vec4 crop;\n"
-	"uniform vec2 scale;\n"
-	"uniform vec2 size;\n"		// the frame's w, h
 	"uniform vec4 ylim, climit;\n"	// CLAMP: luma's and chroma's lowest and highest coordinate, in their texels
 	"uniform vec4 isz;\n"		// 1 / luma size, 1 / chroma size
 	"uniform vec4 csc;\n"
@@ -1510,28 +2163,23 @@ static const char *fs_nv12 =
 	LIFT_GLSL
 	TONE_GLSL
 	"void main() {\n"
-	"  vec2 p = vec2(uv.x * panelw, (1.0 - uv.y) * panelh);\n"
-	"  vec2 c = rotated > 0.5 ? vec2(p.y, panelw - p.x) : p;\n"
-	"  if (c.x < dst.x || c.y < dst.y || c.x >= dst.z || c.y >= dst.w) {\n"
-	"    gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);\n"
-	"    return;\n"
-	"  }\n"
-	"  vec2 s0 = crop.xy + (c - dst.xy) * scale;\n"
+	"  vec2 s0 = crop.xy + v_uv * crop.zw;\n"
 	"#ifdef CLAMP\n"
 	"  vec2 s = clamp(s0, ylim.xy, ylim.zw) * isz.xy;\n"
-	// Chroma is half the resolution: its own clamp, to the centers of the first and last chroma texels of the crop,
-	// or a bilinear read at the edge would blend in the texel past it (padding, or rows not uploaded).
 	"  vec2 cs = clamp(s0 * 0.5, climit.xy, climit.zw) * isz.zw;\n"
 	"#else\n"
-	// The crop is the whole texture: the sampler's own clamp to the edge is exact there.
 	"  vec2 s = s0 * isz.xy;\n"
 	"  vec2 cs = s;\n"
 	"#endif\n"
 	"  float l = texture2D(ytex, s).r * csc.x + csc.y;\n"
+	"#ifdef DMABUF_UV\n"
+	"  vec2 k = texture2D(uvtex, cs).rg * csc.z + csc.w;\n"
+	"#else\n"
 	"  vec2 k = texture2D(uvtex, cs).ra * csc.z + csc.w;\n"
+	"#endif\n"
 	"  vec3 v = clamp(vec3(l + coef.x * k.y, l + coef.y * k.x + coef.z * k.y, l + coef.w * k.x), 0.0, 1.0);\n"
 	"#ifdef LIFT\n"
-	"  v = lift(v, p);\n"
+	"  v = lift(v, v_pp);\n"
 	"#endif\n"
 	"#ifdef TONE\n"
 	"  v = tone(v);\n"
@@ -1539,14 +2187,15 @@ static const char *fs_nv12 =
 	"  gl_FragColor = vec4(v, 1.0);\n"
 	"}\n";
 
-// Align linear NV12 GL texture width up to 64 bytes on tiled GPUs with partial_upload_pct < 100
-// (e.g. Mali-T720 Panfrost): Panfrost switches streaming GL_LUMINANCE/GL_LUMINANCE_ALPHA textures
-// from 16x16 u-interleaved to 64-byte-stride linear after a few frames and under-allocates the BO
-// when align64(w) > align16(w) (e.g. 854x480 -> stride 896 > 864), causing GPU TRANSLATION_FAULTs.
+// Align linear NV12 GL texture width using the dedicated nv12_stride_align quirk capability
+// (completely decoupled from partial_upload_pct). On Mali-T720 Panfrost and unknown GPUs this
+// defaults to 64 bytes so streaming LUMINANCE/LUMINANCE_ALPHA textures never trigger linear BO
+// under-allocation TRANSLATION_FAULTs when Panfrost transitions from u-interleaved to linear.
 static uint32_t nv12_tex_width(uint32_t bw)
 {
-	if (g.caps.partial_upload_pct && g.caps.partial_upload_pct < 100) {
-		uint32_t tw = (bw + 63u) & ~63u;
+	uint32_t align = g.caps.nv12_stride_align;
+	if (align > 1) {
+		uint32_t tw = (bw + align - 1u) & ~(align - 1u);
 		if (!g.caps.max_tex_size || tw <= g.caps.max_tex_size)
 			return tw;
 	}
@@ -1554,7 +2203,7 @@ static uint32_t nv12_tex_width(uint32_t bw)
 }
 
 // The clamp to the crop is needed only when the crop is less than the allocated texture: a frame
-// de-tiled to a 64-byte-aligned crop needs none, saving ~1.3 ms a draw on the T720.
+// aligned to nv12_tex_width needs none, saving ~1.3 ms a draw on the T720.
 static int nv12_clamp_needed(const struct mm21 *m)
 {
 	return m->cx || m->cy || m->cw != nv12_tex_width(m->bw) || m->ch != m->bh;
@@ -1563,15 +2212,19 @@ static int nv12_clamp_needed(const struct mm21 *m)
 static GLuint nv12_program(int v)
 {
 	if (!g.p_nv12[v]) {
-		char defines[80];
-		snprintf(defines, sizeof(defines), "%s%s%s", v & V_LIFT ? "#define LIFT\n" : "", v & V_TONE ? "#define TONE\n" : "",
-			 v & 8 ? "#define CLAMP\n" : "");
-		g.p_nv12[v] = program(vs_quad, defines, fs_nv12);
+		char defines[128];
+		snprintf(defines, sizeof(defines), "%s%s%s%s%s",
+			 !(g.caps.flags & CAP_HIGHP_FRAG) ? "#define NO_HIGHP\n" : "",
+			 v & V_LIFT ? "#define LIFT\n" : "",
+			 v & V_TONE ? "#define TONE\n" : "",
+			 v & 8 ? "#define CLAMP\n" : "",
+			 v & 16 ? "#define DMABUF_UV\n" : "");
+		g.p_nv12[v] = program(vs_rect, defines, fs_nv12);
 	}
 	return g.p_nv12[v];
 }
 
-// nv12_load puts the crop's rows of the frame in g.mm on the GPU: textures made once per size, a size
+// nv12_load puts the crop's rows of the frame on the GPU: textures made once per size, a size
 // change the only time they are allocated, and only the rows the crop shows sent. TECHO5_GPU_UPLOAD=image
 // sends them with glTexImage2D instead (a fresh storage each time), to compare what the driver likes.
 static int nv12_load(const struct mm21 *m)
@@ -1579,10 +2232,11 @@ static int nv12_load(const struct mm21 *m)
 	int nearest = m->flags & MM_NEAREST;
 	uint32_t tw = nv12_tex_width(m->bw);
 	if (m->bw != g.nv_w || m->bh != g.nv_h || tw != g.nv_tex_w || !g.nv_ytex) {
-		GLint max = 0;
-		glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max);
-		if (tw > (uint32_t)max || m->bh > (uint32_t)max)
+		uint32_t max = g.caps.max_tex_size ? g.caps.max_tex_size : 2048;
+		if (tw > max || m->bh > max) {
+			set_err(ERR_CLASS_PROTO, 0);
 			return -EINVAL;
+		}
 		if (!g.nv_ytex) {
 			g.nv_ytex = texture();
 			g.nv_uvtex = texture();
@@ -1596,9 +2250,12 @@ static int nv12_load(const struct mm21 *m)
 		glBindTexture(GL_TEXTURE_2D, g.nv_uvtex);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, tw / 2, m->bh / 2, 0, GL_LUMINANCE_ALPHA,
 			     GL_UNSIGNED_BYTE, NULL);
-		if (glGetError() != GL_NO_ERROR)
+		if (glGetError() != GL_NO_ERROR) {
+			set_err(ERR_CLASS_GL, 0);
 			return -ENOMEM;
+		}
 		g.nv_w = m->bw, g.nv_h = m->bh, g.nv_tex_w = tw;
+		update_gl_est_bytes();
 	}
 	glGetError();
 	if (nearest != g.nv_nearest) {
@@ -1613,8 +2270,6 @@ static int nv12_load(const struct mm21 *m)
 	}
 	const uint8_t *y = m->src, *uvp = y + (size_t)m->bw * m->bh;
 	uint32_t y0 = m->cy, y1 = m->cy + m->ch, c0 = y0 / 2, c1 = (y1 + 1) / 2;
-	// Partial upload threshold is driven by the GPU quirk profile (default 50% for Mali-T720, where a
-	// near-full glTexSubImage2D cost ~3x a whole update: 5.3 ms vs 1.95 ms).
 	uint32_t pct = g.caps.partial_upload_pct ? g.caps.partial_upload_pct : 50;
 	if (pct < 100 && m->ch * 100 >= m->bh * pct)
 		y0 = 0, y1 = m->bh, c0 = 0, c1 = m->bh / 2;
@@ -1626,39 +2281,45 @@ static int nv12_load(const struct mm21 *m)
 	int use_whole = whole && tw == m->bw;
 	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.nv_ytex);
-	if (use_whole)
+	if (use_whole) {
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, m->bw, m->bh, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, y);
-	else
+		g.metrics.upload_bytes += (uint64_t)m->bw * m->bh;
+	} else {
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, m->bw, y1 - y0, GL_LUMINANCE, GL_UNSIGNED_BYTE, y + (size_t)y0 * m->bw);
+		g.metrics.upload_bytes += (uint64_t)m->bw * (y1 - y0);
+	}
 	glBindTexture(GL_TEXTURE_2D, g.nv_uvtex);
-	if (use_whole)
+	if (use_whole) {
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, m->bw / 2, m->bh / 2, 0, GL_LUMINANCE_ALPHA,
 			     GL_UNSIGNED_BYTE, uvp);
-	else
+		g.metrics.upload_bytes += (uint64_t)m->bw * (m->bh / 2);
+	} else {
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, c0, m->bw / 2, c1 - c0, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE,
 				uvp + (size_t)c0 * m->bw);
-	return glGetError() == GL_NO_ERROR ? 0 : -EIO;
+		g.metrics.upload_bytes += (uint64_t)m->bw * (c1 - c0);
+	}
+	if (glGetError() != GL_NO_ERROR) {
+		set_err(ERR_CLASS_GL, 0);
+		return -EIO;
+	}
+	return 0;
 }
 
-static void nv12_draw(GLuint prog, const struct mm21 *m, const float *dst)
+static void nv12_draw_tex(GLuint prog, GLuint ytex, GLuint uvtex, uint32_t tw, const struct mm21 *m, const float *dst)
 {
 	static const float c709[4] = { 1.5748f, -0.187324f, -0.468124f, 1.8556f };
 	static const float c601[4] = { 1.402f, -0.344136f, -0.714136f, 1.772f };
 	const float *cf = m->flags & MM_709 ? c709 : c601;
-	uint32_t tw = g.nv_tex_w ? g.nv_tex_w : m->bw;
 	glUseProgram(prog);
 	glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, g.nv_ytex);
+	glBindTexture(GL_TEXTURE_2D, ytex);
 	glActiveTexture(GL_TEXTURE1);
-	glBindTexture(GL_TEXTURE_2D, g.nv_uvtex);
+	glBindTexture(GL_TEXTURE_2D, uvtex);
 	glUniform1i(glGetUniformLocation(prog, "ytex"), 0);
 	glUniform1i(glGetUniformLocation(prog, "uvtex"), 1);
-	glUniform4f(glGetUniformLocation(prog, "dst"), dst[0], dst[1], dst[2], dst[3]);
+	glUniform4f(glGetUniformLocation(prog, "rect"), dst[0], dst[1], dst[2], dst[3]);
 	glUniform4f(glGetUniformLocation(prog, "crop"), m->cx, m->cy, m->cw, m->ch);
-	glUniform2f(glGetUniformLocation(prog, "scale"), m->cw / (dst[2] - dst[0]), m->ch / (dst[3] - dst[1]));
-	glUniform2f(glGetUniformLocation(prog, "size"), tw, m->bh);
-	if (nv12_clamp_needed(m)) {
-		// the centers of the crop's first and last texels, luma and chroma (a chroma texel covers 2x2 luma)
+	if (nv12_clamp_needed(m) || tw != m->bw) {
 		glUniform4f(glGetUniformLocation(prog, "ylim"), m->cx + 0.5f, m->cy + 0.5f, m->cx + m->cw - 0.5f, m->cy + m->ch - 0.5f);
 		glUniform4f(glGetUniformLocation(prog, "climit"), floorf(m->cx * 0.5f) + 0.5f, floorf(m->cy * 0.5f) + 0.5f,
 			    floorf((m->cx + m->cw - 1) * 0.5f) + 0.5f, floorf((m->cy + m->ch - 1) * 0.5f) + 0.5f);
@@ -1670,31 +2331,177 @@ static void nv12_draw(GLuint prog, const struct mm21 *m, const float *dst)
 		glUniform4f(glGetUniformLocation(prog, "csc"), 255.0f / 219, -16.0f / 219, 255.0f / 224, -128.0f / 224);
 	glUniform4f(glGetUniformLocation(prog, "coef"), cf[0], cf[1], cf[2], cf[3]);
 	glActiveTexture(GL_TEXTURE0);
-	quad();
+	rect_quad();
 }
 
-static int present_mm21(struct req *r, int *fd, int nv12)
+static void nv12_draw(GLuint prog, const struct mm21 *m, const float *dst)
 {
-	if (!g.open)
-		return -ENODEV;
-	struct mm21 m;
-	int err = mm21_args(r->a, &m, nv12);
-	if (err)
-		return err;
-	m.flags = (r->a[0] >> 30 & 1 ? MM_709 : 0) | (r->a[0] >> 31 ? MM_FULL : 0) | (r->a[1] >> 31 ? MM_NEAREST : 0);
-	float d[4] = { r->a[3] & 0xffff, r->a[3] >> 16, r->a[4] & 0xffff, r->a[4] >> 16 };
-	if (d[2] <= d[0] || d[3] <= d[1] || d[2] > g.cw || d[3] > g.ch)
+	uint32_t tw = g.nv_tex_w ? g.nv_tex_w : m->bw;
+	nv12_draw_tex(prog, g.nv_ytex, g.nv_uvtex, tw, m, dst);
+}
+
+static void video_slot_clear(struct video_slot *vs)
+{
+	if (vs->y_img && vs->y_img != EGL_NO_IMAGE_KHR && destroy_image)
+		destroy_image(g.dpy, vs->y_img);
+	if (vs->uv_img && vs->uv_img != EGL_NO_IMAGE_KHR && destroy_image)
+		destroy_image(g.dpy, vs->uv_img);
+	if (vs->y_tex)
+		glDeleteTextures(1, &vs->y_tex);
+	if (vs->uv_tex)
+		glDeleteTextures(1, &vs->uv_tex);
+	if (vs->mem.p)
+		munmap(vs->mem.p, vs->mem.size);
+	if (vs->mem.fd >= 0)
+		close(vs->mem.fd);
+	if (vs->raw_fd >= 0)
+		close(vs->raw_fd);
+	memset(vs, 0, sizeof(*vs));
+	vs->mem.fd = -1;
+	vs->raw_fd = -1;
+}
+
+static int video_slot_set(struct req *r, int *fd)
+{
+	uint32_t idx = r->a[0], size = r->a[1], gen = r->a[2], flags = r->a[3];
+	if (idx >= VIDEO_SLOTS) {
+		set_err(ERR_CLASS_PROTO, idx);
 		return -EINVAL;
-	if ((err = shm_take(&g.mm, fd, (uint64_t)m.bw * m.bh * 3 / 2)))
-		return err;
-	m.src = g.mm.p;
-	if (panel())
+	}
+	struct video_slot *vs = &g.vslots[idx];
+	if (flags & VIDEO_SLOT_UNREG) {
+		video_slot_clear(vs);
+		return 0;
+	}
+	if (!size || *fd < 0) {
+		set_err(ERR_CLASS_PROTO, idx);
+		return -EINVAL;
+	}
+	video_slot_clear(vs);
+	if (flags & VIDEO_SLOT_DMABUF) {
+		if (!(g.caps.flags & CAP_DMABUF_VIDEO)) {
+			set_err(ERR_CLASS_PROTO, idx);
+			return -ENOSYS;
+		}
+		vs->raw_fd = *fd;
+		*fd = -1;
+		vs->is_dmabuf = 1;
+	} else {
+		int err = shm_take(&vs->mem, fd, size);
+		if (err) {
+			set_err(ERR_CLASS_PROTO, idx);
+			return err;
+		}
+	}
+	vs->size = size;
+	vs->gen = gen;
+	vs->active = 1;
+	return 0;
+}
+
+static int video_slot_import_dmabuf(struct video_slot *vs, uint32_t w, uint32_t h, int nearest)
+{
+	if (!(g.caps.flags & CAP_DMABUF_VIDEO) || vs->raw_fd < 0)
+		return -ENOSYS;
+	if (vs->y_img == EGL_NO_IMAGE_KHR || !vs->y_img || vs->w != w || vs->h != h) {
+		if (vs->y_img && vs->y_img != EGL_NO_IMAGE_KHR)
+			destroy_image(g.dpy, vs->y_img);
+		if (vs->uv_img && vs->uv_img != EGL_NO_IMAGE_KHR)
+			destroy_image(g.dpy, vs->uv_img);
+		vs->y_img = vs->uv_img = EGL_NO_IMAGE_KHR;
+		const EGLint yattrs[] = {
+			EGL_WIDTH, (EGLint)w, EGL_HEIGHT, (EGLint)h,
+			EGL_LINUX_DRM_FOURCC_EXT, (EGLint)FOURCC('R', '8', ' ', ' '),
+			EGL_DMA_BUF_PLANE0_FD_EXT, vs->raw_fd,
+			EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+			EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)w,
+			EGL_NONE };
+		const EGLint uvattrs[] = {
+			EGL_WIDTH, (EGLint)(w / 2), EGL_HEIGHT, (EGLint)(h / 2),
+			EGL_LINUX_DRM_FOURCC_EXT, (EGLint)FOURCC('G', 'R', '8', '8'),
+			EGL_DMA_BUF_PLANE0_FD_EXT, vs->raw_fd,
+			EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLint)((size_t)w * h),
+			EGL_DMA_BUF_PLANE0_PITCH_EXT, (EGLint)w,
+			EGL_NONE };
+		vs->y_img = create_image(g.dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, yattrs);
+		vs->uv_img = create_image(g.dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, uvattrs);
+		if (vs->y_img == EGL_NO_IMAGE_KHR || vs->uv_img == EGL_NO_IMAGE_KHR) {
+			if (vs->y_img && vs->y_img != EGL_NO_IMAGE_KHR) destroy_image(g.dpy, vs->y_img);
+			if (vs->uv_img && vs->uv_img != EGL_NO_IMAGE_KHR) destroy_image(g.dpy, vs->uv_img);
+			vs->y_img = vs->uv_img = EGL_NO_IMAGE_KHR;
+			return -ENOSYS;
+		}
+		if (!vs->y_tex) {
+			vs->y_tex = texture();
+			vs->uv_tex = texture();
+		}
+		glGetError();
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, vs->y_tex);
+		image_texture(GL_TEXTURE_2D, vs->y_img);
+		glBindTexture(GL_TEXTURE_2D, vs->uv_tex);
+		image_texture(GL_TEXTURE_2D, vs->uv_img);
+		if (glGetError() != GL_NO_ERROR) {
+			if (vs->y_img && vs->y_img != EGL_NO_IMAGE_KHR) destroy_image(g.dpy, vs->y_img);
+			if (vs->uv_img && vs->uv_img != EGL_NO_IMAGE_KHR) destroy_image(g.dpy, vs->uv_img);
+			vs->y_img = vs->uv_img = EGL_NO_IMAGE_KHR;
+			set_err(ERR_CLASS_PROTO, 0);
+			return -ENOSYS;
+		}
+		vs->w = w, vs->h = h;
+	}
+	GLint f = nearest ? GL_NEAREST : GL_LINEAR;
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, vs->y_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+	glBindTexture(GL_TEXTURE_2D, vs->uv_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+	return 0;
+}
+
+static int present_video_common(const struct mm21 *m, const float *d, uint32_t ox0, uint32_t oy0,
+				uint32_t ox1, uint32_t oy1, int skip_over, struct video_slot *dmabuf_slot)
+{
+	if (panel()) {
+		set_err(ERR_CLASS_DEVICE, 0);
 		return -EIO;
-	if ((err = mm21_load(&m)))
-		return err;
-	GLuint prog = mm21_program(&m, (g.gain > 1 ? V_LIFT : 0) | (g.ctm_on ? V_TONE : 0) | (m.flags & MM_NEAREST ? 4 : 0));
-	if (!prog)
+	}
+	int err = 0;
+	int use_dmabuf = dmabuf_slot && dmabuf_slot->is_dmabuf;
+	if (use_dmabuf) {
+		if (!m->nv12) {
+			set_err(ERR_CLASS_PROTO, 0);
+			return -ENOSYS;
+		}
+		err = video_slot_import_dmabuf(dmabuf_slot, m->bw, m->bh, m->flags & MM_NEAREST);
+		if (err) {
+			set_err(ERR_CLASS_PROTO, 0);
+			return err;
+		}
+	} else {
+		err = mm21_load(m);
+		if (err)
+			return err;
+	}
+	int pv = (g.gain > 1 ? V_LIFT : 0) | (g.ctm_on ? V_TONE : 0) | (m->flags & MM_NEAREST ? 4 : 0);
+	GLuint prog;
+	if (use_dmabuf) {
+		int clamp = m->cx || m->cy || m->cw != m->bw || m->ch != m->bh;
+		prog = nv12_program((pv & 3) | (clamp ? 8 : 0) | 16);
+	} else {
+		prog = mm21_program(m, pv);
+	}
+	if (!prog) {
+		set_err(ERR_CLASS_SHADER, 0);
 		return -EINVAL;
+	}
+	// Clear panel once to black only when the video destination does not cover the full canvas.
+	if (m->nv12 && (d[0] > 0 || d[1] > 0 || d[2] < g.cw || d[3] < g.ch)) {
+		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+	}
 	glUseProgram(prog);
 	panel_uniforms(prog);
 	glUniform1f(glGetUniformLocation(prog, "rotated"), g.rotated);
@@ -1702,20 +2509,110 @@ static int present_mm21(struct req *r, int *fd, int nv12)
 	g.fx_shown = 0;
 	g.fx_nasked = 0;
 	g.fx_niasked = 0;
-	mm21_draw(prog, &m, d);
-	uint32_t x0 = r->a[5] & 0xffff, y0 = r->a[5] >> 16, x1 = r->a[6] & 0xffff, y1 = r->a[6] >> 16;
-	if (x1 > x0 && y1 > y0) {
-		// The controls: the canvas's rectangle, premultiplied, over the frame.
-		if (!(r->a[1] & (1u << 30)))
-			canvas_take();
+	if (use_dmabuf)
+		nv12_draw_tex(prog, dmabuf_slot->y_tex, dmabuf_slot->uv_tex, m->bw, m, d);
+	else
+		mm21_draw(prog, m, d);
+	if (ox1 > ox0 && oy1 > oy0) {
+		if (!skip_over) {
+			int cerr = canvas_take();
+			if (cerr)
+				return cerr;
+		}
 		glEnable(GL_BLEND);
 		glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-		int drawn = draw_canvas(1, x0, y0, x1, y1);
+		int drawn = draw_canvas(1, ox0, oy0, ox1, oy1);
 		glDisable(GL_BLEND);
 		if (!drawn)
 			return -EINVAL;
 	}
 	return show();
+}
+
+static int present_mm21(struct req *r, int *fd, int nv12)
+{
+	if (!g.open) {
+		set_err(ERR_CLASS_DEVICE, 0);
+		return -ENODEV;
+	}
+	struct mm21 m;
+	int err = mm21_args(r->a, &m, nv12);
+	if (err) {
+		set_err(ERR_CLASS_PROTO, 0);
+		return err;
+	}
+	m.flags = (r->a[0] >> 30 & 1 ? MM_709 : 0) | (r->a[0] >> 31 ? MM_FULL : 0) | (r->a[1] >> 31 ? MM_NEAREST : 0);
+	float d[4] = { r->a[3] & 0xffff, r->a[3] >> 16, r->a[4] & 0xffff, r->a[4] >> 16 };
+	if (d[2] <= d[0] || d[3] <= d[1] || d[2] > g.cw || d[3] > g.ch) {
+		set_err(ERR_CLASS_PROTO, 0);
+		return -EINVAL;
+	}
+	if ((err = shm_take(&g.mm, fd, (uint64_t)m.bw * m.bh * 3 / 2))) {
+		set_err(ERR_CLASS_PROTO, 0);
+		return err;
+	}
+	m.src = g.mm.p;
+	uint32_t x0 = r->a[5] & 0xffff, y0 = r->a[5] >> 16, x1 = r->a[6] & 0xffff, y1 = r->a[6] >> 16;
+	return present_video_common(&m, d, x0, y0, x1, y1, (r->a[1] & (1u << 30)) != 0, NULL);
+}
+
+static int present_video_slot(struct req *r)
+{
+	if (!g.open) {
+		set_err(ERR_CLASS_DEVICE, 0);
+		return -ENODEV;
+	}
+	uint32_t bw = r->a[0] & 0x3fffu, bh = (r->a[0] >> 14) & 0x3fffu;
+	uint32_t cx = r->a[1] & 0x3fffu, cy = (r->a[1] >> 14) & 0x3fffu;
+	uint32_t idx = (r->a[1] >> 28) & 0xfu;
+	uint32_t cw = r->a[2] & 0x3fffu, ch = (r->a[2] >> 14) & 0x3fffu;
+	int is_dmabuf = (r->a[2] >> 28) & 1;
+	int nv12 = (r->a[2] >> 29) & 1;
+	float d[4] = {
+		(float)(r->a[3] & 0x3fffu), (float)((r->a[3] >> 14) & 0x3fffu),
+		(float)(r->a[4] & 0x3fffu), (float)((r->a[4] >> 14) & 0x3fffu),
+	};
+	uint32_t gen16 = ((r->a[3] >> 28) & 0xfu) | (((r->a[4] >> 28) & 0xfu) << 4) |
+			 (((r->a[5] >> 28) & 0xfu) << 8) | (((r->a[6] >> 28) & 0xfu) << 12);
+	uint32_t ox0 = r->a[5] & 0x3fffu, oy0 = (r->a[5] >> 14) & 0x3fffu;
+	uint32_t ox1 = r->a[6] & 0x3fffu, oy1 = (r->a[6] >> 14) & 0x3fffu;
+	if (idx >= VIDEO_SLOTS || !g.vslots[idx].active) {
+		set_err(ERR_CLASS_PROTO, idx);
+		return -ESTALE;
+	}
+	struct video_slot *vs = &g.vslots[idx];
+	if ((vs->gen & 0xffffu) != gen16) {
+		set_err(ERR_CLASS_PROTO, idx);
+		return -ESTALE;
+	}
+	if (is_dmabuf != vs->is_dmabuf || (!vs->is_dmabuf && !vs->mem.p)) {
+		set_err(ERR_CLASS_PROTO, idx);
+		return -EINVAL;
+	}
+	if (is_dmabuf && !nv12) {
+		set_err(ERR_CLASS_PROTO, idx);
+		return -ENOSYS;
+	}
+	if (!side_ok(bw) || !side_ok(bh) || (nv12 ? (bw | bh) % 2 : (bw % 16 || bh % 32)) || !cw || !ch ||
+	    cx + cw > bw || cy + ch > bh || d[2] <= d[0] || d[3] <= d[1] || d[2] > g.cw || d[3] > g.ch) {
+		set_err(ERR_CLASS_PROTO, idx);
+		return -EINVAL;
+	}
+	uint64_t need = (uint64_t)bw * bh * 3 / 2;
+	if ((uint64_t)vs->size < need) {
+		set_err(ERR_CLASS_PROTO, idx);
+		return -EINVAL;
+	}
+	struct mm21 m = {
+		.bw = bw, .bh = bh, .cx = cx, .cy = cy, .cw = cw, .ch = ch,
+		.flags = ((r->a[0] >> 28) & 1 ? MM_709 : 0) |
+			 ((r->a[0] >> 29) & 1 ? MM_FULL : 0) |
+			 ((r->a[0] >> 30) & 1 ? MM_NEAREST : 0),
+		.nv12 = nv12,
+		.src = vs->mem.p,
+	};
+	int skip_over = (r->a[0] >> 31) & 1;
+	return present_video_common(&m, d, ox0, oy0, ox1, oy1, skip_over, vs->is_dmabuf ? vs : NULL);
 }
 
 // mm21_render draws the frame in g.mm, crop m, 1:1 into a target of the crop's size and reads it back
@@ -1724,7 +2621,7 @@ static int present_mm21(struct req *r, int *fd, int nv12)
 static int mm21_render(const struct mm21 *m, uint32_t pw, uint32_t ph, int rot, const float *dst,
 		       uint8_t *out, int times, double *load_ms, double *draw_ms)
 {
-	if (!eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx))
+	if (make_offscreen_current())
 		return -EIO;
 	int err = target(&g.mmc_tex, &g.mmc_fbo, pw, ph);
 	if (err)
@@ -1779,7 +2676,7 @@ static int mm21_check(struct req *r, int *fds, int nv12)
 static int nv12_split(const struct mm21 *m, uint32_t dw, uint32_t dh, int rot, const float *d, int iters)
 {
 	uint32_t pw = rot ? dh : dw, ph = rot ? dw : dh;
-	if (!eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx) || target(&g.mmc_tex, &g.mmc_fbo, pw, ph))
+	if (make_offscreen_current() || target(&g.mmc_tex, &g.mmc_fbo, pw, ph))
 		return -EIO;
 	GLuint prog = mm21_program(m, m->flags & MM_NEAREST ? 4 : 0);
 	int err = prog ? mm21_load(m) : -EINVAL;
@@ -1941,13 +2838,22 @@ usage:
 
 static int blank(int off)
 {
-	if (!g.open)
+	if (!g.open) {
+		set_err(ERR_CLASS_DEVICE, 0);
 		return -ENODEV;
+	}
 	if (g.fb >= 0)
 		return -ENOSYS; // the framebuffer's panel is echod's to switch, as it was
+	if (off) {
+		int derr = drm_wait_flip(200);
+		if (derr)
+			return derr;
+	}
 	drmModeConnector *conn = drmModeGetConnector(g.drm, g.conn);
-	if (!conn)
+	if (!conn) {
+		set_err(ERR_CLASS_SCANOUT, 0);
 		return -ENODEV;
+	}
 	int err = -ENOENT;
 	for (int i = 0; i < conn->count_props; i++) {
 		drmModePropertyRes *p = drmModeGetProperty(g.drm, conn->props[i]);
@@ -1957,35 +2863,12 @@ static int blank(int off)
 		drmModeFreeProperty(p);
 	}
 	drmModeFreeConnector(conn);
+	if (err)
+		set_err(ERR_CLASS_SCANOUT, 0);
 	return err;
 }
 
 // ---- effects ----
-//
-// A frame echod has more to than its canvas: a light moving over the page, a card of frosted glass, a
-// page pushed aside. Drawn on the cores those are most of what a moving screen costs (the Rainbow turn
-// screen takes three of the Show 5's four cores); here they are a fragment shader of echod's own, run
-// for every pixel of the panel over the canvas, which then holds the page alone and is copied only
-// when the page changes. This knows nothing of any one effect: echod gives the shader's source, the
-// pictures it reads and its numbers, and the look stays where the screen's code is.
-//
-// A program's source defines
-//
-//	vec3 fx(vec2 c)
-//
-// the color of the canvas's pixel at c (in canvas pixels, x across and y down, a pixel's middle at .5).
-// It has page(c), the canvas there, read smoothly between pixels; csize, the canvas's size; p[], its
-// parameters; and t0 to t7, its textures. Turning the canvas onto the panel, the lift and the color
-// matrix are done round it here, as for a plain canvas.
-//
-// What need not be worked out at every pixel of the panel can be drawn first into a texture at a size
-// of its own, by a pass: a program whose source defines
-//
-//	vec4 pass(vec2 c)
-//
-// the texture's pixel at c (in its pixels, x across and y down from its first row, a pixel's middle
-// at .5), with the same page(c), csize (the canvas's), p[] and textures. A frame's passes are drawn as
-// they are asked for, before its present.
 static const char *fs_fx_head =
 	"precision highp float;\n"
 	"varying highp vec2 uv;\n"
@@ -1995,7 +2878,7 @@ static const char *fs_fx_head =
 	"uniform sampler2D canvas, t0, t1, t2, t3, t4, t5, t6, t7, t8, t9;\n"
 	"uniform vec2 csize;\n"
 	"uniform float panelw, panelh, rotated;\n"
-	"uniform vec4 p[32];\n"
+	"uniform vec4 p[FX_P_N];\n"
 	"uniform float since;\n"
 	LIFT_GLSL
 	TONE_GLSL
@@ -2021,11 +2904,6 @@ static const char *fs_fx_tail =
 	"  gl_FragColor = vec4(v, 1.0);\n"
 	"}\n";
 
-// Items: quads drawn over a frame, each placed by its program's vertex half from its own numbers and
-// `since`, and colored by its fragment half, premultiplied, laid over what is there. One source has
-// both halves, the vertex one under #ifdef VERTEX; it defines void item(), which sets gl_Position (at(c)
-// is where the canvas's pixel c is, for it) and whatever it hands on, and vec4 color(). Each item is four
-// vec4s: corner (0 or 1 each way, the same for the item's four corners otherwise) and a0 to a2, its own.
 static const char *vs_items_head =
 	"precision highp float;\n"
 	"attribute vec2 corner;\n"
@@ -2035,7 +2913,7 @@ static const char *vs_items_head =
 	"#endif\n"
 	"uniform vec2 csize;\n"
 	"uniform float panelw, panelh, rotated, flip, since;\n"
-	"uniform vec4 p[32];\n"
+	"uniform vec4 p[FX_P_N];\n"
 	"vec4 at(vec2 c) {\n"
 	"  vec2 pp = rotated > 0.5 ? vec2(panelw - c.y, c.x) : c;\n"
 	"#ifdef OPAQUE_ITEMS\n"
@@ -2051,8 +2929,6 @@ static const char *vs_items_tail = "\nvoid main() { item(); }\n";
 static const char *fs_items_tail =
 	"\nvoid main() {\n"
 	"  vec4 c = color();\n"
-	// Laid over a lifted frame: opaque items get full 4x4 Bayer dithering (no dark-gradient
-	// banding); alpha-blended overlays scale linearly as fs_canvas's OVER does.
 	"#ifdef LIFT\n"
 	"#ifdef OPAQUE_ITEMS\n"
 	"  c.rgb = lift(c.rgb, fx_pp);\n"
@@ -2066,16 +2942,116 @@ static const char *fs_items_tail =
 	"  gl_FragColor = c;\n"
 	"}\n";
 
-static GLuint items_program(const char *src, int v, int opaque)
+static int is_ident_char(char c)
 {
-	const char *odef = opaque ? "#define OPAQUE_ITEMS\n" : "";
-	size_t nv = strlen(odef) + strlen(vs_items_head) + strlen(src) + strlen(vs_items_tail) + 1;
-	size_t nf = strlen(odef) + strlen("#define LIFT\n#define TONE\n") + strlen(fs_fx_head) + strlen(src) + strlen(fs_items_tail) + 1;
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+// scan_fx_params inspects a shader's p[...] references to declare an exact per-program uniform
+// vec4 p[N] array instead of unconditionally declaring p[32] on minimum-limit ES 2.0 GPUs.
+static uint8_t scan_fx_params(const char *src, int *dynamic_out)
+{
+	int found = 0, dynamic = 0, max_idx = -1;
+	const char *s = src;
+	while (*s) {
+		if (s[0] == '/' && s[1] == '/') {
+			while (*s && *s != '\n')
+				s++;
+			continue;
+		}
+		if (s[0] == '/' && s[1] == '*') {
+			s += 2;
+			while (*s && !(s[0] == '*' && s[1] == '/'))
+				s++;
+			if (*s)
+				s += 2;
+			continue;
+		}
+		if (*s == 'p' && (s == src || (!is_ident_char(s[-1]) && s[-1] != '.'))) {
+			const char *q = s + 1;
+			while (*q == ' ' || *q == '\t')
+				q++;
+			if (*q == '[') {
+				found = 1;
+				q++;
+				while (*q == ' ' || *q == '\t')
+					q++;
+				if (*q >= '0' && *q <= '9') {
+					int val = 0;
+					while (*q >= '0' && *q <= '9') {
+						val = val * 10 + (*q - '0');
+						q++;
+					}
+					while (*q == ' ' || *q == '\t')
+						q++;
+					if (*q == ']') {
+						if (val > max_idx)
+							max_idx = val;
+					} else {
+						dynamic = 1;
+					}
+				} else {
+					dynamic = 1;
+				}
+			}
+		}
+		s++;
+	}
+	if (dynamic_out)
+		*dynamic_out = dynamic;
+	if (!found)
+		return 1;
+	if (dynamic) {
+		uint32_t max_uni = g.caps.max_frag_uniforms ? g.caps.max_frag_uniforms : 16;
+		uint32_t cap = max_uni > 6 ? max_uni - 6 : 1;
+		if (cap > FX_PARAMS)
+			cap = FX_PARAMS;
+		return (uint8_t)cap;
+	}
+	int need = max_idx + 1;
+	if (need < 1)
+		need = 1;
+	if (need > FX_PARAMS)
+		need = FX_PARAMS;
+	return (uint8_t)need;
+}
+
+static void cache_fx_locs(GLuint prog, struct fx_locs *l, uint8_t max_p)
+{
+	memset(l, 0, sizeof(*l));
+	l->max_p = max_p;
+	if (!prog)
+		return;
+	l->u_canvas  = glGetUniformLocation(prog, "canvas");
+	l->u_csize   = glGetUniformLocation(prog, "csize");
+	l->u_panelw  = glGetUniformLocation(prog, "panelw");
+	l->u_panelh  = glGetUniformLocation(prog, "panelh");
+	l->u_rotated = glGetUniformLocation(prog, "rotated");
+	l->u_flip    = glGetUniformLocation(prog, "flip");
+	l->u_gain    = glGetUniformLocation(prog, "gain");
+	l->u_ctm     = glGetUniformLocation(prog, "ctm");
+	l->u_since   = glGetUniformLocation(prog, "since");
+	l->u_p       = glGetUniformLocation(prog, "p");
+	l->uses_canvas = l->u_canvas >= 0 ? 1 : 0;
+	for (uint32_t i = 0; i < FX_TEXTURES; i++) {
+		char name[4] = { 't', (char)('0' + i), 0 };
+		l->u_tex[i] = glGetUniformLocation(prog, name);
+		if (l->u_tex[i] >= 0)
+			l->sampler_mask |= (uint16_t)(1u << i);
+	}
+}
+
+static GLuint items_program(const char *src, int v, int opaque, uint8_t need_p)
+{
+	char pdef[64];
+	snprintf(pdef, sizeof(pdef), "#define FX_P_N %u\n%s", (unsigned)need_p, opaque ? "#define OPAQUE_ITEMS\n" : "");
+	size_t nv = strlen(pdef) + strlen(vs_items_head) + strlen(src) + strlen(vs_items_tail) + 1;
+	size_t nf = strlen(pdef) + strlen("#define LIFT\n#define TONE\n") + strlen(fs_fx_head) + strlen(src) + strlen(fs_items_tail) + 1;
 	char *vs = malloc(nv), *fs = malloc(nf);
 	GLuint p = 0;
 	if (vs && fs) {
-		snprintf(vs, nv, "%s%s%s%s", odef, vs_items_head, src, vs_items_tail);
-		snprintf(fs, nf, "%s%s%s%s%s%s", odef, v & V_LIFT ? "#define LIFT\n" : "", v & V_TONE ? "#define TONE\n" : "",
+		snprintf(vs, nv, "%s%s%s%s", pdef, vs_items_head, src, vs_items_tail);
+		snprintf(fs, nf, "%s%s%s%s%s%s", pdef, v & V_LIFT ? "#define LIFT\n" : "", v & V_TONE ? "#define TONE\n" : "",
 			 fs_fx_head, src, fs_items_tail);
 		GLuint a = shader(GL_VERTEX_SHADER, vs), b = shader(GL_FRAGMENT_SHADER, fs);
 		if (a && b) {
@@ -2104,16 +3080,34 @@ static GLuint items_program(const char *src, int v, int opaque)
 	return p;
 }
 
-// fx_program_variant compiles (if needed) and returns slot's program for variant v (0..3).
+static int fx_uniforms_fit(uint32_t slot, int v)
+{
+	uint32_t max_uni = g.caps.max_frag_uniforms ? g.caps.max_frag_uniforms : 16;
+	uint32_t overhead = 4 + ((v & V_LIFT) ? 1u : 0u) + ((v & V_TONE) ? 3u : 0u);
+	return (uint32_t)g.fx_need_p[slot] + overhead <= max_uni;
+}
+
+// fx_program_variant compiles (if needed), caches uniform locations, and returns slot's program.
 static GLuint fx_program_variant(uint32_t slot, int v)
 {
 	if (!g.fx_src[slot] || v < 0 || v >= 4)
 		return 0;
+	if (!(g.caps.flags & CAP_HIGHP_FRAG)) {
+		snprintf(gl_log, sizeof(gl_log), "fragment highp unavailable");
+		return 0;
+	}
 	if (g.fx_pass[slot] == 1)
 		v = 0;
+	if (!fx_uniforms_fit(slot, v)) {
+		snprintf(gl_log, sizeof(gl_log), "fragment uniform budget (%u vec4) exceeded", g.caps.max_frag_uniforms);
+		return 0;
+	}
+	uint8_t need_p = g.fx_need_p[slot] ? g.fx_need_p[slot] : 1;
 	if (g.fx_pass[slot] == 2 || g.fx_pass[slot] == 3) {
-		if (!g.fx_prog[slot][v])
-			g.fx_prog[slot][v] = items_program(g.fx_src[slot], v, g.fx_pass[slot] == 3);
+		if (!g.fx_prog[slot][v]) {
+			g.fx_prog[slot][v] = items_program(g.fx_src[slot], v, g.fx_pass[slot] == 3, need_p);
+			cache_fx_locs(g.fx_prog[slot][v], &g.fx_locs[slot][v], need_p);
+		}
 		return g.fx_prog[slot][v];
 	}
 	if (!g.fx_prog[slot][v]) {
@@ -2123,19 +3117,24 @@ static GLuint fx_program_variant(uint32_t slot, int v)
 		if (!src)
 			return 0;
 		snprintf(src, n, "%s%s%s", fs_fx_head, g.fx_src[slot], tail);
-		g.fx_prog[slot][v] = program(vs_quad, v & V_LIFT ? (v & V_TONE ? "#define LIFT\n#define TONE\n" : "#define LIFT\n")
-								 : (v & V_TONE ? "#define TONE\n" : ""), src);
+		char defs[96];
+		snprintf(defs, sizeof(defs), "#define FX_P_N %u\n%s%s", (unsigned)need_p,
+			 v & V_LIFT ? "#define LIFT\n" : "", v & V_TONE ? "#define TONE\n" : "");
+		g.fx_prog[slot][v] = program(vs_quad, defs, src);
+		cache_fx_locs(g.fx_prog[slot][v], &g.fx_locs[slot][v], need_p);
 		free(src);
 	}
 	return g.fx_prog[slot][v];
 }
 
-// fx_program is slot's program for the lift and the color matrix as they are now, compiled the first
-// time each is needed; 0 when it cannot be.
+static int fx_variant_idx(uint32_t slot)
+{
+	return g.fx_pass[slot] == 1 ? 0 : (g.gain > 1 ? V_LIFT : 0) | (g.ctm_on ? V_TONE : 0);
+}
+
 static GLuint fx_program(uint32_t slot)
 {
-	int v = g.fx_pass[slot] == 1 ? 0 : (g.gain > 1 ? V_LIFT : 0) | (g.ctm_on ? V_TONE : 0);
-	return fx_program_variant(slot, v);
+	return fx_program_variant(slot, fx_variant_idx(slot));
 }
 
 // fx_current makes GL's context current for work that draws nothing on the panel.
@@ -2143,17 +3142,26 @@ static int fx_current(void)
 {
 	if (g.open)
 		return panel();
-	return eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx) ? 0 : -EIO;
+	return make_offscreen_current();
 }
 
 static int fx_set_program(struct req *r, int *fd, struct rep *out)
 {
 	uint32_t slot = r->a[0];
-	if (slot >= FX_PROGRAMS || *fd < 0)
+	if (slot >= FX_PROGRAMS || *fd < 0) {
+		set_err(ERR_CLASS_PROTO, slot);
 		return -EINVAL;
+	}
+	if (!(g.caps.flags & CAP_HIGHP_FRAG)) {
+		snprintf(out->text, sizeof(out->text), "fragment highp unavailable");
+		set_err(ERR_CLASS_SHADER, slot);
+		return -EINVAL;
+	}
 	off_t size = lseek(*fd, 0, SEEK_END);
-	if (size <= 0 || size > 1 << 20)
+	if (size <= 0 || size > 1 << 20) {
+		set_err(ERR_CLASS_PROTO, slot);
 		return -EINVAL;
+	}
 	char *src = malloc(size + 1);
 	if (!src)
 		return -ENOMEM;
@@ -2165,144 +3173,308 @@ static int fx_set_program(struct req *r, int *fd, struct rep *out)
 	src[size] = 0;
 	if (fx_current()) {
 		free(src);
+		set_err(ERR_CLASS_DEVICE, slot);
 		return -EIO;
 	}
-	for (int v = 0; v < 4; v++)
+	for (int v = 0; v < 4; v++) {
 		if (g.fx_prog[slot][v]) {
 			glDeleteProgram(g.fx_prog[slot][v]);
 			g.fx_prog[slot][v] = 0;
 		}
+		memset(&g.fx_locs[slot][v], 0, sizeof(g.fx_locs[slot][v]));
+	}
 	free(g.fx_src[slot]);
 	g.fx_src[slot] = src;
 	g.fx_pass[slot] = r->a[1] <= 3 ? r->a[1] : 0;
-	// Compiled now, so that a shader this GPU's compiler will not take is refused here, with what
-	// the compiler said, and not at the first frame it is wanted for.
+	int dyn = 0;
+	g.fx_need_p[slot] = scan_fx_params(src, &dyn);
 	gl_log[0] = 0;
 	if (!fx_program(slot)) {
 		snprintf(out->text, sizeof(out->text), "%s", gl_log);
 		free(g.fx_src[slot]);
 		g.fx_src[slot] = NULL;
+		g.fx_need_p[slot] = 0;
+		set_err(ERR_CLASS_SHADER, slot);
 		return -EINVAL;
 	}
 	if ((r->a[2] & 1) && g.fx_pass[slot] != 1) {
-		// Optional idle precompile of all LIFT/TONE variants so first-frame lift/tint never hitches.
 		for (int v = 0; v < 4; v++)
 			fx_program_variant(slot, v);
 	}
 	return 0;
 }
 
+static int fx_alloc_texture(struct req *r)
+{
+	uint32_t slot = r->a[0], w = r->a[1], h = r->a[2], flags = r->a[3];
+	if (slot >= FX_TEXTURES || !side_ok(w) || !side_ok(h)) {
+		set_err(ERR_CLASS_PROTO, slot);
+		return -EINVAL;
+	}
+	if (g.caps.max_tex_size && (w > g.caps.max_tex_size || h > g.caps.max_tex_size)) {
+		set_err(ERR_CLASS_PROTO, slot);
+		return -EINVAL;
+	}
+	if (fx_current()) {
+		set_err(ERR_CLASS_DEVICE, slot);
+		return -EIO;
+	}
+	if (!g.fx_tex[slot])
+		g.fx_tex[slot] = texture();
+	glGetError();
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, g.fx_tex[slot]);
+	GLint filter = flags & FX_ALLOC_LINEAR ? GL_LINEAR : GL_NEAREST;
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+	if (w != g.fx_w[slot] || h != g.fx_h[slot])
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	if (glGetError() != GL_NO_ERROR) {
+		set_err(ERR_CLASS_GL, slot);
+		return -ENOMEM;
+	}
+	g.fx_w[slot] = w, g.fx_h[slot] = h;
+	// Drop any old staging memfd previously held for this slot (including 1x1 release) so resident
+	// pages and FDs are reclaimed immediately when Go closes its side.
+	shm_drop(&g.fx_mem[slot]);
+	if (flags & FX_ALLOC_CLEAR) {
+		if (!g.fx_fbo)
+			glGenFramebuffers(1, &g.fx_fbo);
+		glBindFramebuffer(GL_FRAMEBUFFER, g.fx_fbo);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.fx_tex[slot], 0);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+			set_err(ERR_CLASS_GL, slot);
+			return -EIO;
+		}
+		glViewport(0, 0, w, h);
+		glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+	}
+	update_gl_est_bytes();
+	return glGetError() == GL_NO_ERROR ? 0 : -EIO;
+}
+
 static int fx_set_texture(struct req *r, int *fd)
 {
 	uint32_t slot = r->a[0], w = r->a[1], h = r->a[2], flags = r->a[3], y0 = r->a[4], y1 = r->a[5];
-	if (slot >= FX_TEXTURES || !side_ok(w) || !side_ok(h) || y0 > y1 || y1 > h)
+	if (slot >= FX_TEXTURES || !side_ok(w) || !side_ok(h) || y0 > y1 || y1 > h) {
+		set_err(ERR_CLASS_PROTO, slot);
 		return -EINVAL;
-	if (g.caps.max_tex_size && (w > g.caps.max_tex_size || h > g.caps.max_tex_size))
+	}
+	if ((flags & FX_TEX_ROWS_ONLY) && y1 <= y0) {
+		set_err(ERR_CLASS_PROTO, slot);
 		return -EINVAL;
+	}
+	if (g.caps.max_tex_size && (w > g.caps.max_tex_size || h > g.caps.max_tex_size)) {
+		set_err(ERR_CLASS_PROTO, slot);
+		return -EINVAL;
+	}
 	int err = shm_take(&g.fx_mem[slot], fd, (uint64_t)w * h * 4);
-	if (err)
+	if (err) {
+		set_err(ERR_CLASS_PROTO, slot);
 		return err;
-	if (fx_current())
+	}
+	if (fx_current()) {
+		set_err(ERR_CLASS_DEVICE, slot);
 		return -EIO;
+	}
 	int fresh = !g.fx_tex[slot] || w != g.fx_w[slot] || h != g.fx_h[slot];
-	if ((flags & FX_TEX_ROWS_ONLY) && fresh)
+	if ((flags & FX_TEX_ROWS_ONLY) && fresh) {
+		set_err(ERR_CLASS_PROTO, slot);
 		return -ESTALE;
+	}
 	if (!g.fx_tex[slot])
 		g.fx_tex[slot] = texture();
-	glGetError(); // clear any stale error before upload
+	glGetError();
+	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, g.fx_tex[slot]);
 	GLint filter = flags & FX_TEX_LINEAR ? GL_LINEAR : GL_NEAREST;
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
 	const uint8_t *px = g.fx_mem[slot].p;
-	if (fresh)
+	if (fresh) {
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
-	else if (y1 == 0)
+		g.metrics.upload_bytes += (uint64_t)w * h * 4;
+	} else if (y1 == 0) {
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-	else if (y1 > y0)
+		g.metrics.upload_bytes += (uint64_t)w * h * 4;
+	} else if (y1 > y0) {
 		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, w, y1 - y0, GL_RGBA, GL_UNSIGNED_BYTE, px + (size_t)y0 * w * 4);
-	if (glGetError() != GL_NO_ERROR)
+		g.metrics.upload_bytes += (uint64_t)w * (y1 - y0) * 4;
+	}
+	if (glGetError() != GL_NO_ERROR) {
+		set_err(ERR_CLASS_GL, slot);
 		return -EIO;
+	}
 	g.fx_w[slot] = w, g.fx_h[slot] = h;
+	update_gl_est_bytes();
 	return 0;
 }
 
-// fx_bind_reads binds only the active texture slots in reads onto compact texture units 1..N
-// (unit 0 is canvas), so t7..t9 remain usable on ES 2.0 GPUs with only 8 texture image units.
-static int fx_bind_reads(GLuint prog, uint32_t reads)
+static void fx_panel_uniforms(const struct fx_locs *l)
+{
+	if (l->u_panelw >= 0) glUniform1f(l->u_panelw, (float)g.pw);
+	if (l->u_panelh >= 0) glUniform1f(l->u_panelh, (float)g.ph);
+	if (l->u_gain >= 0)   glUniform1f(l->u_gain, g.gain);
+	if (l->u_flip >= 0)   glUniform1f(l->u_flip, g.fb >= 0 ? 1.0f : 0.0f);
+	if (l->u_ctm >= 0)    glUniformMatrix3fv(l->u_ctm, 1, GL_FALSE, g.ctm);
+}
+
+// fx_bind_reads binds only the active texture slots in reads onto compact texture units 0..N
+// using cached uniform locations (zero per-frame glGetUniformLocation calls), always restoring
+// GL_TEXTURE0 on exit so subsequent single-texture paths (present_frame, canvas_take) never
+// bind onto a stale unit.
+static int fx_bind_reads(const struct fx_locs *l, uint32_t reads, uint32_t prog_slot)
 {
 	uint32_t max_units = g.caps.max_tex_units ? g.caps.max_tex_units : 8;
-	uint32_t unit = 1;
+	uint32_t unit = l->uses_canvas ? 1u : 0u;
+	uint32_t mask = reads & l->sampler_mask;
 	for (uint32_t i = 0; i < FX_TEXTURES; i++) {
-		if (!(reads >> i & 1))
+		if (!(mask >> i & 1))
+			continue;
+		if (l->u_tex[i] < 0)
 			continue;
 		if (unit >= max_units) {
 			glActiveTexture(GL_TEXTURE0);
+			set_err(ERR_CLASS_SHADER, prog_slot);
 			return -EINVAL;
 		}
-		char name[4] = { 't', '0' + i, 0 };
 		glActiveTexture(GL_TEXTURE0 + unit);
 		glBindTexture(GL_TEXTURE_2D, g.fx_tex[i]);
-		glUniform1i(glGetUniformLocation(prog, name), (GLint)unit);
+		glUniform1i(l->u_tex[i], (GLint)unit);
 		unit++;
 	}
+	glActiveTexture(GL_TEXTURE0);
 	return 0;
 }
 
-// fx_draw_with draws prog over the viewport as it is set, with the textures in reads, the canvas and
-// n parameters.
-static int fx_draw_with(GLuint prog, uint32_t reads, uint32_t n, const float *params)
+static int ensure_fx_ebo(void)
+{
+	if (g.fx_ebo)
+		return 0;
+	uint16_t *idx = malloc((size_t)FX_ITEMS * 6 * sizeof(uint16_t));
+	if (!idx)
+		return -ENOMEM;
+	for (uint32_t i = 0; i < FX_ITEMS; i++) {
+		uint16_t b = (uint16_t)(i * 4);
+		idx[i * 6 + 0] = b + 0;
+		idx[i * 6 + 1] = b + 1;
+		idx[i * 6 + 2] = b + 2;
+		idx[i * 6 + 3] = b + 1;
+		idx[i * 6 + 4] = b + 3;
+		idx[i * 6 + 5] = b + 2;
+	}
+	glGenBuffers(1, &g.fx_ebo);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.fx_ebo);
+	glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(FX_ITEMS * 6 * sizeof(uint16_t)), idx, GL_STATIC_DRAW);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+	free(idx);
+	return glGetError() == GL_NO_ERROR ? 0 : -EIO;
+}
+
+static int upload_fx_vbo(uint32_t set, const float *src, uint32_t count)
+{
+	if (!count) {
+		g.fx_vbo_count[set] = 0;
+		return 0;
+	}
+	size_t need_floats = (size_t)count * 4 * 14;
+	if (need_floats > g.fx_vscratch_cap) {
+		float *nv = realloc(g.fx_vscratch, need_floats * sizeof(float));
+		if (!nv)
+			return -ENOMEM;
+		g.fx_vscratch = nv;
+		g.fx_vscratch_cap = need_floats;
+	}
+	static const float corners[4][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } };
+	float *v = g.fx_vscratch;
+	for (uint32_t i = 0; i < count; i++) {
+		const float *in = src + (size_t)i * 12;
+		for (int c = 0; c < 4; c++) {
+			float *o = v + ((size_t)i * 4 + c) * 14;
+			o[0] = corners[c][0], o[1] = corners[c][1];
+			memcpy(o + 2, in, 12 * sizeof(float));
+		}
+	}
+	if (!g.fx_vbo[set])
+		glGenBuffers(1, &g.fx_vbo[set]);
+	glGetError();
+	glBindBuffer(GL_ARRAY_BUFFER, g.fx_vbo[set]);
+	GLsizeiptr bytes = (GLsizeiptr)(need_floats * sizeof(float));
+	int grew = count > g.fx_vbo_cap[set];
+	if (!grew) {
+		glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, v);
+	} else {
+		glBufferData(GL_ARRAY_BUFFER, bytes, v, GL_DYNAMIC_DRAW);
+	}
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
+	if (glGetError() != GL_NO_ERROR)
+		return -EIO;
+	if (grew)
+		g.fx_vbo_cap[set] = count;
+	g.fx_vbo_count[set] = count;
+	return 0;
+}
+
+// fx_draw_with draws prog using cached uniform locations and a shared frame timestamp `since`.
+static int fx_draw_with(GLuint prog, uint32_t prog_slot, const struct fx_locs *l, uint32_t reads, uint32_t n, const float *params, float since)
 {
 	glUseProgram(prog);
-	int err = fx_bind_reads(prog, reads);
+	int err = fx_bind_reads(l, reads, prog_slot);
 	if (err)
 		return err;
-	glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, g.canvas_tex);
-	// Smoothly between the canvas's pixels, for an effect that moves the page; at a pixel's middle
-	// that is the pixel itself. A plain present reads it as it is, and says so again (draw_canvas).
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	glUniform1i(glGetUniformLocation(prog, "canvas"), 0);
-	glUniform2f(glGetUniformLocation(prog, "csize"), g.cw, g.ch);
-	glUniform1f(glGetUniformLocation(prog, "since"), (float)((now_ms() - g.fx_t0) / 1000));
-	if (n)
-		glUniform4fv(glGetUniformLocation(prog, "p"), n, params);
+	if (l->uses_canvas) {
+		canvas_set_filter(1);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, g.canvas_tex);
+		glUniform1i(l->u_canvas, 0);
+	}
+	if (l->u_csize >= 0) glUniform2f(l->u_csize, (float)g.cw, (float)g.ch);
+	if (l->u_since >= 0) glUniform1f(l->u_since, since);
+	if (n && l->u_p >= 0) {
+		uint32_t cnt = n > l->max_p ? l->max_p : n;
+		glUniform4fv(l->u_p, (GLsizei)cnt, params);
+	}
 	quad();
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	return 0;
 }
 
-// fx_items_draw_to lays a set of items over either the panel (to_tex == 0) or an FBO pass texture
-// (to_tex != 0, rendered unrotated in top-down canvas coordinates with no lift/tone).
-static int fx_items_draw_to(const struct fx_items *it, int to_tex)
+// fx_items_draw_to lays a set of items over the panel (to_tex == 0) or an FBO pass texture
+// (to_tex != 0), sharing the single frame timestamp `since` and 4-vertex static EBO.
+static int fx_items_draw_to(const struct fx_items *it, int to_tex, float since)
 {
-	GLuint prog = to_tex ? fx_program_variant(it->slot, 0) : fx_program(it->slot);
-	if (!prog || it->set >= FX_ITEMSETS || !g.fx_vbo[it->set])
+	int v = to_tex ? 0 : fx_variant_idx(it->slot);
+	GLuint prog = fx_program_variant(it->slot, v);
+	if (!prog || it->set >= FX_ITEMSETS || (!g.fx_vbo[it->set] && it->count > 0)) {
+		set_err(ERR_CLASS_SHADER, it->slot);
 		return -EINVAL;
-	// A later fx_items_take for the same set may have put fewer items in its buffer than this set
-	// was drawn with: never draw past what the buffer holds.
+	}
 	uint32_t count = it->count < g.fx_vbo_count[it->set] ? it->count : g.fx_vbo_count[it->set];
 	if (!count)
 		return 0;
+	if (ensure_fx_ebo()) {
+		set_err(ERR_CLASS_GL, it->slot);
+		return -EIO;
+	}
+	const struct fx_locs *l = &g.fx_locs[it->slot][v];
 	glUseProgram(prog);
 	if (to_tex) {
-		glUniform1f(glGetUniformLocation(prog, "rotated"), 0.0f);
-		glUniform1f(glGetUniformLocation(prog, "panelw"), (float)g.cw);
-		glUniform1f(glGetUniformLocation(prog, "panelh"), (float)g.ch);
-		glUniform1f(glGetUniformLocation(prog, "flip"), 1.0f);
-		glUniform1f(glGetUniformLocation(prog, "gain"), 1.0f);
+		if (l->u_rotated >= 0) glUniform1f(l->u_rotated, 0.0f);
+		if (l->u_panelw >= 0)  glUniform1f(l->u_panelw, (float)g.cw);
+		if (l->u_panelh >= 0)  glUniform1f(l->u_panelh, (float)g.ch);
+		if (l->u_flip >= 0)    glUniform1f(l->u_flip, 1.0f);
+		if (l->u_gain >= 0)    glUniform1f(l->u_gain, 1.0f);
 	} else {
-		glUniform1f(glGetUniformLocation(prog, "rotated"), g.rotated);
-		panel_uniforms(prog);
+		if (l->u_rotated >= 0) glUniform1f(l->u_rotated, (float)g.rotated);
+		fx_panel_uniforms(l);
 	}
-	int berr = fx_bind_reads(prog, it->reads);
+	int berr = fx_bind_reads(l, it->reads, it->slot);
 	if (berr)
 		return berr;
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 	glBindBuffer(GL_ARRAY_BUFFER, g.fx_vbo[it->set]);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.fx_ebo);
 	const GLsizei stride = 14 * sizeof(float);
 	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, (void *)0);
 	for (int a = 1; a <= 3; a++) {
@@ -2310,119 +3482,179 @@ static int fx_items_draw_to(const struct fx_items *it, int to_tex)
 		glEnableVertexAttribArray(a);
 	}
 	glEnableVertexAttribArray(0);
-	glActiveTexture(GL_TEXTURE0);
-	glBindTexture(GL_TEXTURE_2D, g.canvas_tex);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-	glUniform1i(glGetUniformLocation(prog, "canvas"), 0);
-	glUniform2f(glGetUniformLocation(prog, "csize"), g.cw, g.ch);
-	glUniform1f(glGetUniformLocation(prog, "since"), (float)((now_ms() - g.fx_t0) / 1000));
-	if (it->n)
-		glUniform4fv(glGetUniformLocation(prog, "p"), it->n, it->p);
-	glDrawArrays(GL_TRIANGLES, 0, count * 6);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	if (l->uses_canvas) {
+		canvas_set_filter(1);
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, g.canvas_tex);
+		glUniform1i(l->u_canvas, 0);
+	}
+	if (l->u_csize >= 0) glUniform2f(l->u_csize, (float)g.cw, (float)g.ch);
+	if (l->u_since >= 0) glUniform1f(l->u_since, since);
+	if (it->n && l->u_p >= 0) {
+		uint32_t cnt = it->n > l->max_p ? l->max_p : it->n;
+		glUniform4fv(l->u_p, (GLsizei)cnt, it->p);
+	}
+	glDrawElements(GL_TRIANGLES, (GLsizei)(count * 6), GL_UNSIGNED_SHORT, 0);
 	for (int a = 1; a <= 3; a++)
 		glDisableVertexAttribArray(a);
-	glBindBuffer(GL_ARRAY_BUFFER, 0); // quad() draws from memory of this process's again
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+	glBindBuffer(GL_ARRAY_BUFFER, 0);
 	glDisable(GL_BLEND);
-	return glGetError() == GL_NO_ERROR ? 0 : -EIO;
+	if (glGetError() != GL_NO_ERROR) {
+		set_err(ERR_CLASS_GL, it->slot);
+		return -EIO;
+	}
+	return 0;
 }
 
 static int fx_items_take(struct req *r, int *fds)
 {
 	uint32_t slot = r->a[0], count = r->a[1], n = r->a[2], reads = r->a[3], set = r->a[4], has = r->a[5];
-	if (!g.open)
+	if (!g.open) {
+		set_err(ERR_CLASS_DEVICE, slot);
 		return -ENODEV;
+	}
 	if (slot >= FX_PROGRAMS || !g.fx_src[slot] || (g.fx_pass[slot] != 2 && g.fx_pass[slot] != 3) ||
-	    count > FX_ITEMS || n > FX_PARAMS || reads >> FX_TEXTURES || set >= FX_ITEMSETS)
+	    count > FX_ITEMS || n > FX_PARAMS || reads >> FX_TEXTURES || set >= FX_ITEMSETS) {
+		set_err(ERR_CLASS_PROTO, slot);
 		return -EINVAL;
-	for (uint32_t i = 0; i < FX_TEXTURES; i++)
-		if ((reads >> i & 1) && !g.fx_tex[i])
+	}
+	if (g.fx_niasked >= FX_ITEMSETS) {
+		set_err(ERR_CLASS_PROTO, slot);
+		return -ENOSPC;
+	}
+	for (int i = 0; i < g.fx_niasked; i++) {
+		if (g.fx_iasked[i].set == set) {
+			set_err(ERR_CLASS_PROTO, slot);
 			return -EINVAL;
+		}
+	}
+	for (uint32_t i = 0; i < FX_TEXTURES; i++)
+		if ((reads >> i & 1) && !g.fx_tex[i]) {
+			set_err(ERR_CLASS_PROTO, slot);
+			return -EINVAL;
+		}
 	int k = 0, err = 0;
 	int none = -1;
 	int *items = has & 1 ? &fds[k++] : &none;
-	if (count && (err = shm_take(&g.fx_imem[set], items, (uint64_t)count * 12 * sizeof(float))))
+	if (count && (err = shm_take(&g.fx_imem[set], items, (uint64_t)count * 12 * sizeof(float)))) {
+		set_err(ERR_CLASS_PROTO, slot);
 		return err;
+	}
 	int *params = has & 2 ? &fds[k] : &none;
-	if (n && (err = shm_take(&g.fx_params, params, (uint64_t)n * 4 * sizeof(float))))
+	if (n && (err = shm_take(&g.fx_params, params, (uint64_t)n * 4 * sizeof(float)))) {
+		set_err(ERR_CLASS_PROTO, slot);
 		return err;
-	if (fx_current())
+	}
+	if (fx_current()) {
+		set_err(ERR_CLASS_DEVICE, slot);
 		return -EIO;
-	// Six corners an item, two triangles, each corner with the item's numbers.
-	float *v = count ? malloc((size_t)count * 6 * 14 * sizeof(float)) : NULL;
-	if (count && !v)
-		return -ENOMEM;
-	static const float corners[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
-	const float *src = g.fx_imem[set].p;
-	for (uint32_t i = 0; i < count; i++)
-		for (int c = 0; c < 6; c++) {
-			float *o = v + ((size_t)i * 6 + c) * 14;
-			o[0] = corners[c][0], o[1] = corners[c][1];
-			memcpy(o + 2, src + (size_t)i * 12, 12 * sizeof(float));
-		}
-	if (!g.fx_vbo[set])
-		glGenBuffers(1, &g.fx_vbo[set]);
-	glBindBuffer(GL_ARRAY_BUFFER, g.fx_vbo[set]);
-	glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)count * 6 * 14 * sizeof(float), v, GL_STATIC_DRAW);
-	g.fx_vbo_count[set] = count;
-	glBindBuffer(GL_ARRAY_BUFFER, 0);
-	free(v);
+	}
+	if ((err = upload_fx_vbo(set, g.fx_imem[set].p, count))) {
+		set_err(ERR_CLASS_GL, slot);
+		return err;
+	}
 	struct fx_items it = { .slot = slot, .n = n, .reads = reads, .set = set, .count = count };
 	if (n)
 		memcpy(it.p, g.fx_params.p, (size_t)n * 4 * sizeof(float));
-	if (g.fx_niasked < FX_ITEMSETS)
-		g.fx_iasked[g.fx_niasked++] = it;
-	return glGetError() == GL_NO_ERROR ? 0 : -EIO;
+	g.fx_iasked[g.fx_niasked++] = it;
+	return 0;
 }
 
-// fx_draw draws the frame in hand and shows it.
-static int fx_draw(void)
+static int fx_draw_at(float since, int sync_wait)
 {
-	if (panel())
+	double t0 = now_ms();
+	if (panel()) {
+		set_err(ERR_CLASS_DEVICE, g.fx_slot);
 		return -EIO;
-	GLuint prog = fx_program(g.fx_slot);
-	if (!prog || g.fx_pass[g.fx_slot])
+	}
+	int v = fx_variant_idx(g.fx_slot);
+	GLuint prog = fx_program_variant(g.fx_slot, v);
+	if (!prog || g.fx_pass[g.fx_slot]) {
+		set_err(ERR_CLASS_SHADER, g.fx_slot);
 		return -EINVAL;
+	}
+	glGetError();
+	const struct fx_locs *l = &g.fx_locs[g.fx_slot][v];
 	glUseProgram(prog);
-	glUniform1f(glGetUniformLocation(prog, "rotated"), g.rotated);
-	panel_uniforms(prog);
-	int err = fx_draw_with(prog, g.fx_reads, g.fx_n, g.fx_p);
+	if (l->u_rotated >= 0) glUniform1f(l->u_rotated, (float)g.rotated);
+	fx_panel_uniforms(l);
+	int err = fx_draw_with(prog, g.fx_slot, l, g.fx_reads, g.fx_n, g.fx_p, since);
 	if (err)
 		return err;
+	if (glGetError() != GL_NO_ERROR) {
+		set_err(ERR_CLASS_GL, g.fx_slot);
+		return -EIO;
+	}
 	for (int i = 0; i < g.fx_nitems; i++) {
-		err = fx_items_draw_to(&g.fx_items[i], 0);
+		err = fx_items_draw_to(&g.fx_items[i], 0, since);
 		if (err)
 			return err;
 	}
-	return show();
+	err = show_ex(sync_wait);
+	double done = now_ms();
+	double dt = done - t0;
+	g.fx_last_done_ms = done;
+	g.fx_last_dur_ms = dt;
+	double period = 1000.0 / (g.caps.refresh_hz ? g.caps.refresh_hz : 60);
+	if (dt > 0 && dt < period * 0.5)
+		g.fx_lead_ms = g.fx_lead_ms > 0 ? g.fx_lead_ms * 0.7 + dt * 0.3 : dt;
+	return err;
 }
 
-// fx_pass_again draws a pass as it was asked for, its `since` from the frame's start.
-static int fx_pass_again(const struct fx_pass *ps)
+// fx_draw draws the frame in hand with a single shared timestamp and shows it.
+static int fx_draw_ex(int sync_wait)
 {
-	GLuint prog = fx_program(ps->slot);
-	if (!prog || !g.fx_tex[ps->to])
+	float since = (float)((now_ms() - g.fx_t0) / 1000.0);
+	return fx_draw_at(since, sync_wait);
+}
+
+static int fx_draw_later(void)
+{
+	return fx_draw_ex(1);
+}
+
+// fx_pass_again draws a pass using cached locations, skipping scissor on full-target passes.
+static int fx_pass_again(const struct fx_pass *ps, float since)
+{
+	GLuint prog = fx_program_variant(ps->slot, 0);
+	if (!prog || !g.fx_tex[ps->to]) {
+		set_err(ERR_CLASS_SHADER, ps->slot);
 		return -EINVAL;
+	}
 	if (!g.fx_fbo)
 		glGenFramebuffers(1, &g.fx_fbo);
 	glBindFramebuffer(GL_FRAMEBUFFER, g.fx_fbo);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.fx_tex[ps->to], 0);
-	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+		set_err(ERR_CLASS_GL, ps->slot);
 		return -EIO;
-	glViewport(0, 0, g.fx_w[ps->to], g.fx_h[ps->to]);
+	}
+	uint32_t tw = g.fx_w[ps->to], th = g.fx_h[ps->to];
+	glViewport(0, 0, tw, th);
 	glDisable(GL_BLEND);
-	// Explicit flip = 0 so varying uv matches row-0-first FBO coordinates cleanly across backends.
+	const struct fx_locs *l = &g.fx_locs[ps->slot][0];
 	glUseProgram(prog);
-	glUniform1f(glGetUniformLocation(prog, "flip"), 0.0f);
-	glEnable(GL_SCISSOR_TEST);
-	glScissor(ps->x0, ps->y0, ps->x1 - ps->x0, ps->y1 - ps->y0);
-	int err = fx_draw_with(prog, ps->reads, ps->n, ps->p);
-	glDisable(GL_SCISSOR_TEST);
+	if (l->u_flip >= 0) glUniform1f(l->u_flip, 0.0f);
+	int full = ps->x0 == 0 && ps->y0 == 0 && ps->x1 == tw && ps->y1 == th;
+	if (full) {
+		glDisable(GL_SCISSOR_TEST);
+		glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+	} else {
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(ps->x0, ps->y0, ps->x1 - ps->x0, ps->y1 - ps->y0);
+	}
+	int err = fx_draw_with(prog, ps->slot, l, ps->reads, ps->n, ps->p, since);
+	if (!full)
+		glDisable(GL_SCISSOR_TEST);
 	if (err)
 		return err;
-	return glGetError() == GL_NO_ERROR ? 0 : -EIO;
+	if (glGetError() != GL_NO_ERROR) {
+		set_err(ERR_CLASS_GL, ps->slot);
+		return -EIO;
+	}
+	return 0;
 }
 
 static int fx_pass_draw(struct req *r, int *fd)
@@ -2435,29 +3667,34 @@ static int fx_pass_draw(struct req *r, int *fd)
 	if (!g.open) {
 		if (with_items)
 			g.fx_niasked = 0;
+		set_err(ERR_CLASS_DEVICE, slot);
 		return -ENODEV;
 	}
 	if (to >= FX_TEXTURES || !g.fx_tex[to] || (reads >> to & 1) || n > FX_PARAMS || reads >> FX_TEXTURES) {
 		if (with_items)
 			g.fx_niasked = 0;
+		set_err(ERR_CLASS_PROTO, slot);
 		return -EINVAL;
 	}
 	if (!no_base && (slot >= FX_PROGRAMS || !g.fx_src[slot] || g.fx_pass[slot] != 1)) {
 		if (with_items)
 			g.fx_niasked = 0;
+		set_err(ERR_CLASS_SHADER, slot);
 		return -EINVAL;
 	}
 	if (with_items) {
 		for (int i = 0; i < g.fx_niasked; i++)
 			if ((g.fx_iasked[i].reads >> to) & 1) {
 				g.fx_niasked = 0;
-				return -EINVAL; // forbid reading target texture while flattening items into it
+				set_err(ERR_CLASS_PROTO, slot);
+				return -EINVAL;
 			}
 	}
 	for (uint32_t i = 0; i < FX_TEXTURES; i++)
 		if ((reads >> i & 1) && !g.fx_tex[i]) {
 			if (with_items)
 				g.fx_niasked = 0;
+			set_err(ERR_CLASS_PROTO, slot);
 			return -EINVAL;
 		}
 	uint32_t w = g.fx_w[to], h = g.fx_h[to];
@@ -2467,21 +3704,26 @@ static int fx_pass_draw(struct req *r, int *fd)
 	if (x0 >= x1 || y0 >= y1 || x1 > w || y1 > h) {
 		if (with_items)
 			g.fx_niasked = 0;
+		set_err(ERR_CLASS_PROTO, slot);
 		return -EINVAL;
 	}
 	int err = n ? shm_take(&g.fx_params, fd, (uint64_t)n * 4 * sizeof(float)) : 0;
 	if (err) {
 		if (with_items)
 			g.fx_niasked = 0;
+		set_err(ERR_CLASS_PROTO, slot);
 		return err;
 	}
 	if (fx_current()) {
 		if (with_items)
 			g.fx_niasked = 0;
+		set_err(ERR_CLASS_DEVICE, slot);
 		return -EIO;
 	}
 	if (!g.fx_nasked)
-		g.fx_t0 = now_ms(); // the frame's clock starts with its first pass
+		g.fx_t0 = now_ms();
+	float since = (float)((now_ms() - g.fx_t0) / 1000.0);
+	int full = x0 == 0 && y0 == 0 && x1 == w && y1 == h;
 	if (!no_base) {
 		struct fx_pass ps = { .slot = slot, .to = to, .n = n, .reads = reads, .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1 };
 		if (n)
@@ -2491,7 +3733,7 @@ static int fx_pass_draw(struct req *r, int *fd)
 				g.fx_asked[g.fx_nasked] = ps;
 			g.fx_nasked++;
 		}
-		err = fx_pass_again(&ps);
+		err = fx_pass_again(&ps, since);
 		if (err) {
 			if (with_items)
 				g.fx_niasked = 0;
@@ -2505,55 +3747,81 @@ static int fx_pass_draw(struct req *r, int *fd)
 		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
 			if (with_items)
 				g.fx_niasked = 0;
+			set_err(ERR_CLASS_GL, to);
 			return -EIO;
 		}
 		glViewport(0, 0, w, h);
-		glEnable(GL_SCISSOR_TEST);
-		glScissor(x0, y0, x1 - x0, y1 - y0);
+		if (!full) {
+			glEnable(GL_SCISSOR_TEST);
+			glScissor(x0, y0, x1 - x0, y1 - y0);
+		}
 		glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
 		glClear(GL_COLOR_BUFFER_BIT);
-		glDisable(GL_SCISSOR_TEST);
+		if (!full)
+			glDisable(GL_SCISSOR_TEST);
 	}
 	if (with_items) {
-		// One-shot flatten of queued item sets into target texture (e.g. t3 snapshot).
 		glBindFramebuffer(GL_FRAMEBUFFER, g.fx_fbo);
 		glViewport(0, 0, w, h);
-		glEnable(GL_SCISSOR_TEST);
-		glScissor(x0, y0, x1 - x0, y1 - y0);
+		if (!full) {
+			glEnable(GL_SCISSOR_TEST);
+			glScissor(x0, y0, x1 - x0, y1 - y0);
+		}
 		for (int i = 0; i < g.fx_niasked && !err; i++)
-			err = fx_items_draw_to(&g.fx_iasked[i], 1);
-		glDisable(GL_SCISSOR_TEST);
+			err = fx_items_draw_to(&g.fx_iasked[i], 1, since);
+		if (!full)
+			glDisable(GL_SCISSOR_TEST);
 		g.fx_niasked = 0;
 		if (err)
 			return err;
 	}
-	return glGetError() == GL_NO_ERROR ? 0 : -EIO;
+	if (glGetError() != GL_NO_ERROR) {
+		set_err(ERR_CLASS_GL, to);
+		return -EIO;
+	}
+	return 0;
 }
 
 static int fx_present(struct req *r, int *fd)
 {
 	uint32_t flags = r->a[0], slot = r->a[1], n = r->a[2], reads = r->a[3];
-	if (!g.open)
+	if (!g.open) {
+		set_err(ERR_CLASS_DEVICE, slot);
 		return -ENODEV;
-	if (slot >= FX_PROGRAMS || !g.fx_src[slot] || g.fx_pass[slot] || n > FX_PARAMS || reads >> FX_TEXTURES)
+	}
+	if (n > FX_PARAMS || reads >> FX_TEXTURES) {
+		set_err(ERR_CLASS_PROTO, slot);
 		return -EINVAL;
+	}
+	if (slot >= FX_PROGRAMS || !g.fx_src[slot] || g.fx_pass[slot]) {
+		set_err(ERR_CLASS_SHADER, slot);
+		return -EINVAL;
+	}
 	for (uint32_t i = 0; i < FX_TEXTURES; i++)
-		if ((reads >> i & 1) && !g.fx_tex[i])
+		if ((reads >> i & 1) && !g.fx_tex[i]) {
+			set_err(ERR_CLASS_PROTO, slot);
 			return -EINVAL;
+		}
 	int err = n ? shm_take(&g.fx_params, fd, (uint64_t)n * 4 * sizeof(float)) : 0;
-	if (err)
+	if (err) {
+		set_err(ERR_CLASS_PROTO, slot);
 		return err;
-	if (panel())
+	}
+	if (panel()) {
+		set_err(ERR_CLASS_DEVICE, slot);
 		return -EIO;
-	if (!(flags & 1))
-		canvas_take();
-	// The numbers as they are now: echod writes the next frame's while this one is drawn.
+	}
+	if (!(flags & 1)) {
+		if ((err = canvas_take()))
+			return err;
+	}
 	if (n)
 		memcpy(g.fx_p, g.fx_params.p, (size_t)n * 4 * sizeof(float));
 	g.fx_slot = slot, g.fx_n = n, g.fx_reads = reads;
+	g.fx_op = OP_FX_PRESENT;
+	g.fx_serial = g.cur_serial;
 	g.canvas_shown = 0;
 	g.fx_shown = 1;
-	// The frame's passes, for drawing it again; a frame that moves by itself starts its clock here.
 	g.fx_npasses = g.fx_nasked <= FX_PASSES ? g.fx_nasked : 0;
 	memcpy(g.fx_passes, g.fx_asked, sizeof(g.fx_asked[0]) * g.fx_npasses);
 	int moves = r->a[4] && g.fx_nasked <= FX_PASSES;
@@ -2565,34 +3833,200 @@ static int fx_present(struct req *r, int *fd)
 		g.fx_t0 = now_ms();
 	g.fx_every = moves ? r->a[4] : 0;
 	g.fx_until = g.fx_t0 + r->a[5];
+	g.fx_next_ms = g.fx_t0 + g.fx_every;
 	if (g.fb >= 0 && (flags & 2)) {
-		later = fx_draw;
+		later = fx_draw_later;
+		g.later_op = OP_FX_PRESENT;
+		g.later_serial = g.fx_serial;
 		return 0;
 	}
-	err = fx_draw();
+	err = fx_draw_ex((flags & 2) == 0);
 	if (err) {
-		g.fx_every = 0; // refused: it is not drawn again by itself either
+		g.fx_every = 0;
 		g.fx_shown = 0;
 	}
 	return err;
 }
 
-// fx_again draws the frame in hand again, its passes first, as it is at `since` now: a frame that moves
-// by itself, between requests.
-static int fx_again(void)
+// fx_frame_submit atomically validates and presents a complete FX frame (base + 0..4 item sets +
+// optional dirty-band canvas upload) from one shared memfd, leaving helper state untouched if
+// validation fails.
+static int fx_frame_submit(struct req *r, int *fd, struct rep *out)
 {
-	if (fx_current())
+	uint32_t serial = r->a[0], frame_bytes = r->a[1];
+	g.cur_serial = serial;
+	if (!g.open) {
+		set_err(ERR_CLASS_DEVICE, 0);
+		return -ENODEV;
+	}
+	if (frame_bytes < sizeof(struct fx_frame_wire)) {
+		set_err(ERR_CLASS_PROTO, 0);
+		return -EINVAL;
+	}
+	int err = shm_take(&g.fx_frame_mem, fd, frame_bytes);
+	if (err) {
+		set_err(ERR_CLASS_PROTO, 0);
+		return err;
+	}
+	const struct fx_frame_wire *fw = (const struct fx_frame_wire *)g.fx_frame_mem.p;
+	if (fw->magic != FX_FRAME_MAGIC || fw->serial != serial || fw->num_sets > FX_ITEMSETS ||
+	    fw->base_nparams > FX_PARAMS || (fw->base_reads >> FX_TEXTURES)) {
+		set_err(ERR_CLASS_PROTO, fw->base_slot);
+		return -EINVAL;
+	}
+	if (fw->base_slot >= FX_PROGRAMS || !g.fx_src[fw->base_slot] || g.fx_pass[fw->base_slot]) {
+		set_err(ERR_CLASS_SHADER, fw->base_slot);
+		return -EINVAL;
+	}
+	for (uint32_t i = 0; i < FX_TEXTURES; i++)
+		if ((fw->base_reads >> i & 1) && !g.fx_tex[i]) {
+			set_err(ERR_CLASS_PROTO, fw->base_slot);
+			return -EINVAL;
+		}
+	uint32_t seen_sets = 0;
+	uint32_t resolved_count[FX_ITEMSETS] = { 0 };
+	for (uint32_t s = 0; s < fw->num_sets; s++) {
+		const struct fx_frame_set_wire *sw = &fw->sets[s];
+		if (sw->count > FX_ITEMS || sw->nparams > FX_PARAMS || (sw->reads >> FX_TEXTURES) || sw->set_idx >= FX_ITEMSETS) {
+			set_err(ERR_CLASS_PROTO, sw->slot);
+			return -EINVAL;
+		}
+		if (sw->slot >= FX_PROGRAMS || !g.fx_src[sw->slot] || (g.fx_pass[sw->slot] != 2 && g.fx_pass[sw->slot] != 3)) {
+			set_err(ERR_CLASS_SHADER, sw->slot);
+			return -EINVAL;
+		}
+		if (seen_sets & (1u << sw->set_idx)) {
+			set_err(ERR_CLASS_PROTO, sw->slot);
+			return -EINVAL;
+		}
+		seen_sets |= 1u << sw->set_idx;
+		for (uint32_t i = 0; i < FX_TEXTURES; i++)
+			if ((sw->reads >> i & 1) && !g.fx_tex[i]) {
+				set_err(ERR_CLASS_PROTO, sw->slot);
+				return -EINVAL;
+			}
+		if (sw->flags & FX_FRAME_SET_UPLOAD) {
+			if (sw->count > 0) {
+				uint64_t end = (uint64_t)sw->items_off + (uint64_t)sw->count * 12 * sizeof(float);
+				if (sw->items_off < sizeof(struct fx_frame_wire) || end > frame_bytes || (sw->items_off & 3)) {
+					set_err(ERR_CLASS_PROTO, sw->slot);
+					return -EINVAL;
+				}
+			}
+			resolved_count[s] = sw->count;
+		} else {
+			// ReuseVBO: require an already-populated VBO for this set; count==0 reuses full stored count.
+			if (!g.fx_vbo[sw->set_idx] || g.fx_vbo_count[sw->set_idx] == 0) {
+				set_err(ERR_CLASS_PROTO, sw->slot);
+				return -ESTALE;
+			}
+			uint32_t cnt = sw->count ? sw->count : g.fx_vbo_count[sw->set_idx];
+			if (cnt > g.fx_vbo_count[sw->set_idx])
+				cnt = g.fx_vbo_count[sw->set_idx];
+			resolved_count[s] = cnt;
+		}
+	}
+	if (panel()) {
+		set_err(ERR_CLASS_DEVICE, fw->base_slot);
 		return -EIO;
-	for (int i = 0; i < g.fx_npasses; i++) {
-		int err = fx_pass_again(&g.fx_passes[i]);
+	}
+	// Upload all VBOs before mutating live frame state.
+	for (uint32_t s = 0; s < fw->num_sets; s++) {
+		const struct fx_frame_set_wire *sw = &fw->sets[s];
+		if (sw->flags & FX_FRAME_SET_UPLOAD) {
+			const float *src = sw->count ? (const float *)((const uint8_t *)g.fx_frame_mem.p + sw->items_off) : NULL;
+			if ((err = upload_fx_vbo(sw->set_idx, src, sw->count))) {
+				set_err(ERR_CLASS_GL, sw->slot);
+				return err;
+			}
+		}
+	}
+	if (!(fw->flags & FX_FRAME_SKIP_CANVAS)) {
+		if (fw->flags & FX_FRAME_CANVAS_BAND)
+			err = canvas_take_rows(fw->dirty_y0, fw->dirty_y1);
+		else
+			err = canvas_take();
 		if (err)
 			return err;
 	}
-	return fx_draw();
+	if (fw->base_nparams)
+		memcpy(g.fx_p, fw->base_params, (size_t)fw->base_nparams * 4 * sizeof(float));
+	g.fx_slot = fw->base_slot;
+	g.fx_n = fw->base_nparams;
+	g.fx_reads = fw->base_reads;
+	g.fx_op = OP_FX_FRAME;
+	g.fx_serial = serial;
+	g.canvas_shown = 0;
+	g.fx_shown = 1;
+	g.fx_npasses = g.fx_nasked <= FX_PASSES ? g.fx_nasked : 0;
+	memcpy(g.fx_passes, g.fx_asked, sizeof(g.fx_asked[0]) * g.fx_npasses);
+	g.fx_nasked = 0;
+	g.fx_niasked = 0;
+	g.fx_nitems = (int)fw->num_sets;
+	for (uint32_t s = 0; s < fw->num_sets; s++) {
+		const struct fx_frame_set_wire *sw = &fw->sets[s];
+		struct fx_items it = { .slot = sw->slot, .n = sw->nparams, .reads = sw->reads, .set = sw->set_idx, .count = resolved_count[s] };
+		if (sw->nparams)
+			memcpy(it.p, sw->params, (size_t)sw->nparams * 4 * sizeof(float));
+		g.fx_items[s] = it;
+	}
+	if (!g.fx_npasses)
+		g.fx_t0 = now_ms();
+	g.fx_every = fw->every_ms;
+	g.fx_until = g.fx_t0 + fw->until_ms;
+	g.fx_next_ms = g.fx_t0 + g.fx_every;
+	if (g.fb >= 0 && (fw->flags & FX_FRAME_AHEAD)) {
+		later = fx_draw_later;
+		g.later_op = OP_FX_FRAME;
+		g.later_serial = serial;
+		out->a[0] = serial;
+		out->a[1] = (uint32_t)g.metrics.flip_seq;
+		out->a[2] = g.metrics.flip_interval_us;
+		return 0;
+	}
+	err = fx_draw_ex((fw->flags & FX_FRAME_AHEAD) == 0);
+	if (err) {
+		g.fx_every = 0;
+		g.fx_shown = 0;
+		return err;
+	}
+	out->a[0] = serial;
+	out->a[1] = (uint32_t)g.metrics.flip_seq;
+	out->a[2] = g.metrics.flip_interval_us;
+	return 0;
 }
 
-// fx_wait is how long to wait for a request before the frame in hand is drawn again, in ms; -1: for
-// as long as it takes, nothing moving.
+// fx_again_ex draws the frame in hand again with one shared timestamp across passes and items.
+static int fx_again_ex(int sync_wait)
+{
+	if (fx_current()) {
+		set_err(ERR_CLASS_DEVICE, g.fx_slot);
+		return -EIO;
+	}
+	float since = (float)((now_ms() - g.fx_t0) / 1000.0);
+	for (int i = 0; i < g.fx_npasses; i++) {
+		int err = fx_pass_again(&g.fx_passes[i], since);
+		if (err)
+			return err;
+	}
+	int err = fx_draw_at(since, sync_wait);
+	if (!err && g.fx_every > 0) {
+		// Always advance past now_ms() + fx_lead_ms so an early sub-refresh completion cannot
+		// leave the same deadline immediately due again.
+		double target = now_ms() + g.fx_lead_ms;
+		if (g.fx_next_ms <= target) {
+			double steps = floor((target - g.fx_next_ms) / g.fx_every) + 1.0;
+			g.fx_next_ms += steps * g.fx_every;
+		}
+	}
+	return err;
+}
+
+// Refresh-aware self-timing scheduler:
+// - Panel-rate animations (fx_every <= period + 1 ms): on DRM wait for flip completion; on fbdev
+//   spin-guard ONLY when the previous draw completed faster than half a refresh (non-blocking
+//   fbdev), so blocking vblank fb_show() stays at full 60 Hz instead of halving to 30 Hz.
+// - Sub-refresh animations: target absolute deadline minus smoothed render lead.
 static int fx_wait(void)
 {
 	if (!g.fx_every)
@@ -2602,8 +4036,26 @@ static int fx_wait(void)
 		g.fx_every = 0;
 		return -1;
 	}
-	double next = g.fx_t0 + g.fx_every * (double)(int64_t)((t - g.fx_t0) / g.fx_every + 1);
-	return next > t ? (int)(next - t + 0.999) : 0;
+	if (g.drm >= 0 && g.flip_pending) {
+		// Never re-trigger self-redraw while a DRM flip is pending (or timed out).
+		if (g.flip_timed_out)
+			return -1;
+		double left = g.flip_deadline_ms - t;
+		return left > 0 ? (int)(left + 0.999) : 1;
+	}
+	double period = 1000.0 / (g.caps.refresh_hz ? g.caps.refresh_hz : 60);
+	if (!g.fb_test && g.fx_every <= period + 1.0) {
+		if (g.fb >= 0 && g.fx_last_dur_ms > 0 && g.fx_last_dur_ms < period * 0.5) {
+			double since_last = t - g.fx_last_done_ms;
+			if (since_last >= 0 && since_last < period - g.fx_last_dur_ms)
+				return (int)(period - g.fx_last_dur_ms - since_last + 0.999);
+		}
+		return 0;
+	}
+	double wake = g.fx_next_ms - g.fx_lead_ms;
+	if (wake <= t)
+		return 0;
+	return (int)(wake - t + 0.999);
 }
 
 // ---- the framebuffer's panel ----
@@ -2792,7 +4244,7 @@ static int fb_open(void)
 		return -ENOMEM;
 	}
 	g.page.fd = fd, g.page.p = p, g.page.size = size;
-	if (!eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx))
+	if (make_offscreen_current())
 		return -EIO;
 	g.page_tex = texture();
 	g.page_img = image_of(fd, g.pw, g.ph, g.fb_bgra);
@@ -2806,6 +4258,10 @@ static int fb_open(void)
 	if (g.page_img == EGL_NO_IMAGE_KHR) {
 		say("the GPU cannot draw into shared memory here: every frame is read back");
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g.pw, g.ph, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		if (!g.fb_test)
+			g.caps.scanout_kind = g.fb_bgra ? SCANOUT_FBDEV_READBACK_SWAP : SCANOUT_FBDEV_READBACK;
+	} else if (!g.fb_test) {
+		g.caps.scanout_kind = SCANOUT_FBDEV_IMPORT;
 	}
 	glGenFramebuffers(1, &g.page_fbo);
 	glBindFramebuffer(GL_FRAMEBUFFER, g.page_fbo);
@@ -2816,7 +4272,7 @@ static int fb_open(void)
 // fb_show puts the drawn picture on the page not on show, and pans to it.
 static int fb_show(void)
 {
-	double t0 = debug ? now_ms() : 0;
+	double t0 = now_ms();
 	if (g.page_img != EGL_NO_IMAGE_KHR) {
 		glFinish(); // the picture is whole in its memory once the GPU is done
 	} else {
@@ -2827,8 +4283,10 @@ static int fb_show(void)
 				q[0] = q[2], q[2] = t;
 			}
 	}
-	if (glGetError() != GL_NO_ERROR)
+	if (glGetError() != GL_NO_ERROR) {
+		set_err(ERR_CLASS_GL, 0);
 		return -EIO;
+	}
 	double t1 = debug ? now_ms() : 0;
 	uint32_t next = g.fb_pages > 1 ? (g.fb_page + 1) % g.fb_pages : 0;
 	uint8_t *dst = g.fb_mem + (size_t)next * g.ph * g.fb_line;
@@ -2841,11 +4299,15 @@ static int fb_show(void)
 	double t2 = debug ? now_ms() : 0;
 	struct fb_var_screeninfo v = g.fb_var;
 	v.xoffset = 0, v.yoffset = next * g.ph;
-	if (!g.fb_test && ioctl(g.fb, FBIOPAN_DISPLAY, &v))
+	if (!g.fb_test && ioctl(g.fb, FBIOPAN_DISPLAY, &v)) {
+		set_err(ERR_CLASS_SCANOUT, 0);
 		return -errno;
+	}
 	g.fb_page = next;
+	double t3 = now_ms();
+	record_flip_metric(now_ns(), 0, (uint32_t)((t3 - t0) * 1000.0));
 	if (debug)
-		say("show: the GPU %.2f ms, copy to page %u %.2f ms, pan %.2f ms", t1 - t0, next, t2 - t1, now_ms() - t2);
+		say("show: the GPU %.2f ms, copy to page %u %.2f ms, pan %.2f ms", t1 - t0, next, t2 - t1, t3 - t2);
 	return 0;
 }
 
@@ -2960,7 +4422,7 @@ static int color(struct req *r, int *fd, struct rep *out)
 		if (g.canvas_shown)
 			return redraw();
 		if (g.fx_shown && !g.fx_nasked && !g.fx_niasked)
-			return fx_again();
+			return fx_again_ex(1);
 		return 0;
 	}
 	err = set_color(flags, g.color.p);
@@ -3044,6 +4506,10 @@ static int dma_target(uint32_t w, uint32_t h, int *fd, uint32_t *stride)
 
 static int develop(struct req *r, int fds[3], struct rep *out, int *out_fd)
 {
+	if (!(g.caps.flags & CAP_CAMERA_GL)) {
+		set_err(ERR_CLASS_SHADER, 0);
+		return -ENOSYS;
+	}
 	uint32_t w = r->a[0], h = r->a[1], bpl = r->a[2], bluefirst = r->a[3], mode = r->a[4];
 	int err;
 	if (mode > 3 || !side_ok(w) || !side_ok(h) || bpl == 0 || bpl > 2 * MAX_SIDE ||
@@ -3055,7 +4521,7 @@ static int develop(struct req *r, int fds[3], struct rep *out, int *out_fd)
 	// The out buffer is taken whenever it is passed, used or not, so a later read-back finds it mapped.
 	if ((fds[2] >= 0 || mode != 2) && (err = shm_take(&g.out, &fds[2], mode == 2 ? 1 : need)))
 		return err;
-	if (!eglMakeCurrent(g.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g.ctx))
+	if (make_offscreen_current())
 		return -EIO;
 	if (!g.raw_tex) {
 		g.raw_tex = texture();
@@ -3207,11 +4673,8 @@ static int reset_color(void)
 		return 1;
 	for (int c = 0; c < res->count_connectors && !g.crtc; c++) {
 		drmModeConnector *conn = drmModeGetConnector(g.drm, res->connectors[c]);
-		if (conn && conn->connection == DRM_MODE_CONNECTED && conn->count_modes) {
-			drmModeEncoder *enc = conn->encoder_id ? drmModeGetEncoder(g.drm, conn->encoder_id) : NULL;
-			g.crtc = enc && enc->crtc_id ? enc->crtc_id : res->count_crtcs > 0 ? res->crtcs[0] : 0;
-			drmModeFreeEncoder(enc);
-		}
+		if (conn && conn->connection == DRM_MODE_CONNECTED && conn->count_modes)
+			g.crtc = pick_crtc(g.drm, res, conn);
 		drmModeFreeConnector(conn);
 	}
 	drmModeFreeResources(res);
@@ -3227,22 +4690,25 @@ static int reset_color(void)
 }
 
 // op_stops_fx reports whether request r must stop an active self-timed FX animation. Only
-// non-mutating requests (or texture uploads to slots not referenced by the live FX frame) allow
-// self-timing to keep running smoothly without frame corruption.
+// non-mutating requests (or texture uploads/allocs to slots not referenced by the live FX frame)
+// allow self-timing to keep running smoothly without frame corruption.
 static int op_stops_fx(const struct req *r)
 {
 	switch (r->op) {
 	case OP_HELLO:
 	case OP_CAPS:
+	case OP_METRICS:
 	case OP_SYNC:
 	case OP_COLOR:
 	case OP_DEVELOP:
+	case OP_FX_ABORT:
 		return 0;
 	case OP_LIFT:
 		// Non-redraw OP_LIFT precedes a present + backlight write: stop self-timing so a mid-gap
 		// tick cannot redraw the old frame with the new gain against the old backlight.
 		return (r->a[1] & 1) ? 0 : 1;
-	case OP_FX_TEXTURE: {
+	case OP_FX_TEXTURE:
+	case OP_FX_ALLOC: {
 		uint32_t slot = r->a[0];
 		if (slot >= FX_TEXTURES)
 			return 0;
@@ -3271,23 +4737,103 @@ int main(int argc, char **argv)
 		return mm21_cli(argc, argv, 1);
 	int sock = 3;
 	debug = getenv("TECHO5_GPU_DEBUG") != NULL;
-	// On kbase (the MT8163 boards), a context the driver ended would otherwise leave this presenting
-	// the same picture for good: the Mesa patch then ends the process (tools/linux/patches/mesa/0004),
-	// echod sees it go, draws on the cores, and starts a helper again later.
 	setenv("PAN_KBASE_EXIT_ON_LOSS", "1", 0);
 	int err = gl_start(), deferred = 0;
 	struct req r;
 	int fds[3];
 	for (;;) {
-		// A frame that moves by itself is drawn again on its clock until a request comes.
 		int wait = fx_wait();
-		if (wait >= 0) {
-			struct pollfd pf = { sock, POLLIN, 0 };
-			int ready = poll(&pf, 1, wait);
-			if (ready == 0) {
-				// Stopped by a failure, which the next request is told of.
-				if (err || deferred || (deferred = fx_again()))
-					g.fx_every = 0;
+		int poll_drm = (g.drm >= 0 && g.flip_pending && !g.drm_dead);
+		if (wait >= 0 || poll_drm) {
+			struct pollfd pf[2];
+			nfds_t nfds = 1;
+			pf[0] = (struct pollfd){ .fd = sock, .events = POLLIN };
+			if (poll_drm) {
+				pf[1] = (struct pollfd){ .fd = g.drm, .events = POLLIN };
+				nfds = 2;
+				// Only bound poll by flip_deadline_ms BEFORE timeout is latched; once timed out,
+				// keep polling sock + late g.drm events without busy-spinning on wait=0!
+				if (!g.flip_timed_out) {
+					double left = g.flip_deadline_ms - now_ms();
+					int dwait = left > 0 ? (int)(left + 0.999) : 0;
+					if (wait < 0 || dwait < wait)
+						wait = dwait;
+				}
+			}
+			int ready = poll(pf, nfds, wait);
+			if (ready < 0) {
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			if (pf[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+				break;
+			if (poll_drm && (pf[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+				if (!deferred) {
+					deferred = -EIO;
+					g.def_class = ERR_CLASS_SCANOUT;
+					g.def_op = g.flip_op ? g.flip_op : OP_PRESENT;
+					g.def_slot = 0;
+					g.def_serial = g.flip_serial;
+				}
+				g.drm_dead = 1;
+				g.flip_timed_out = 1;
+				g.fx_every = 0;
+			} else if (poll_drm && (pf[1].revents & POLLIN)) {
+				drmEventContext ev = { .version = 2, .page_flip_handler = flip_done };
+				if (drmHandleEvent(g.drm, &ev) != 0) {
+					int e = errno ? -errno : -EIO;
+					if (e != -EINTR && e != -EAGAIN) {
+						if (!deferred) {
+							deferred = e;
+							g.def_class = ERR_CLASS_SCANOUT;
+							g.def_op = g.flip_op ? g.flip_op : OP_PRESENT;
+							g.def_slot = 0;
+							g.def_serial = g.flip_serial;
+						}
+						g.drm_dead = 1;
+						g.flip_timed_out = 1;
+						g.fx_every = 0;
+					}
+				}
+			}
+			if (poll_drm && g.flip_pending && !g.drm_dead && !g.flip_timed_out && now_ms() >= g.flip_deadline_ms) {
+				g.flip_timed_out = 1;
+				g.metrics.drm_timeouts++;
+				if (!deferred) {
+					deferred = -ETIMEDOUT;
+					g.def_class = ERR_CLASS_SCANOUT;
+					g.def_op = g.flip_op ? g.flip_op : OP_PRESENT;
+					g.def_slot = 0;
+					g.def_serial = g.flip_serial;
+				}
+				g.fx_every = 0;
+			}
+			// Always give queued client socket requests priority over self-timed redraws.
+			if (!(pf[0].revents & POLLIN)) {
+				if (g.fx_every && !g.flip_pending && fx_wait() == 0) {
+					if (err || deferred) {
+						g.fx_every = 0;
+					} else {
+						g.err_class = ERR_CLASS_NONE;
+						g.err_op = 0;
+						g.err_slot = 0;
+						g.err_serial = 0;
+						g.cur_op = g.fx_op ? g.fx_op : OP_FX_PRESENT;
+						g.cur_serial = g.fx_serial;
+						int e = fx_again_ex(0);
+						if (e) {
+							deferred = e;
+							g.def_class = g.err_class ? g.err_class : ERR_CLASS_GL;
+							g.def_op = g.err_op ? g.err_op : g.cur_op;
+							g.def_slot = g.err_slot;
+							g.def_serial = g.err_serial ? g.err_serial : g.fx_serial;
+							g.fx_every = 0;
+						} else {
+							g.metrics.self_redraws++;
+						}
+					}
+				}
 				continue;
 			}
 		}
@@ -3298,15 +4844,24 @@ int main(int argc, char **argv)
 			g.fx_every = 0;
 		struct rep out = { 0 };
 		int out_fd = -1;
-		if (err)
+		g.err_class = ERR_CLASS_NONE;
+		g.err_op = r.op;
+		g.err_slot = 0;
+		g.err_serial = 0;
+		g.cur_op = r.op;
+		g.cur_serial = (r.op == OP_FX_FRAME) ? r.a[0] : 0;
+		int screen_op = (r.op == OP_SYNC || r.op == OP_PRESENT || r.op == OP_PRESENT_FRAME ||
+				 r.op == OP_PRESENT_MM21 || r.op == OP_PRESENT_NV12 || r.op == OP_PRESENT_VIDEO_SLOT ||
+				 r.op == OP_FX_PRESENT || r.op == OP_FX_FRAME);
+		if (err) {
 			out.status = err;
-		else if (deferred && (r.op == OP_SYNC || r.op == OP_PRESENT || r.op == OP_PRESENT_FRAME ||
-					r.op == OP_PRESENT_MM21 || r.op == OP_PRESENT_NV12 || r.op == OP_FX_PRESENT))
-			// The frame presented early did not reach the panel: said to the screen's own next
-			// request (a sync or the next frame), with nothing of it done. Any other request (the
-			// lift, the color) goes on as asked, and the failure waits for the screen.
-			out.status = deferred, deferred = 0;
-		else
+			fill_err_reply(&out, ERR_CLASS_DEVICE, r.op, 0, 0);
+		} else if (deferred && screen_op) {
+			out.status = deferred;
+			fill_err_reply(&out, g.def_class, g.def_op, g.def_slot, g.def_serial);
+			deferred = 0;
+			g.def_class = ERR_CLASS_NONE;
+		} else {
 			switch (r.op) {
 			case OP_HELLO:
 				snprintf(out.text, sizeof(out.text), "%s", g.gpu);
@@ -3315,6 +4870,13 @@ int main(int argc, char **argv)
 				out.a[0] = (uint32_t)sizeof(g.caps);
 				memcpy(out.text, &g.caps, sizeof(g.caps));
 				break;
+			case OP_METRICS: {
+				struct gpu_metrics m;
+				compute_metrics_percentiles(&m);
+				out.a[0] = (uint32_t)sizeof(m);
+				memcpy(out.text, &m, sizeof(m));
+				break;
+			}
 			case OP_DISPLAY_OPEN:
 				out.status = display_open(&r, &fds[0], &out);
 				break;
@@ -3329,6 +4891,12 @@ int main(int argc, char **argv)
 				break;
 			case OP_PRESENT_NV12:
 				out.status = present_mm21(&r, &fds[0], 1);
+				break;
+			case OP_VIDEO_SLOT:
+				out.status = video_slot_set(&r, &fds[0]);
+				break;
+			case OP_PRESENT_VIDEO_SLOT:
+				out.status = present_video_slot(&r);
 				break;
 			case OP_NV12_CHECK:
 				out.status = mm21_check(&r, fds, 1);
@@ -3349,6 +4917,8 @@ int main(int argc, char **argv)
 				out.status = lift(&r);
 				break;
 			case OP_SYNC:
+				if (g.drm >= 0 && g.flip_pending)
+					out.status = drm_wait_flip(200);
 				break;
 			case OP_FX_PROGRAM:
 				out.status = fx_set_program(&r, &fds[0], &out);
@@ -3356,8 +4926,18 @@ int main(int argc, char **argv)
 			case OP_FX_TEXTURE:
 				out.status = fx_set_texture(&r, &fds[0]);
 				break;
+			case OP_FX_ALLOC:
+				out.status = fx_alloc_texture(&r);
+				break;
+			case OP_FX_ABORT:
+				g.fx_nasked = 0;
+				g.fx_niasked = 0;
+				break;
 			case OP_FX_PRESENT:
 				out.status = fx_present(&r, &fds[0]);
+				break;
+			case OP_FX_FRAME:
+				out.status = fx_frame_submit(&r, &fds[0], &out);
 				break;
 			case OP_FX_PASS:
 				out.status = fx_pass_draw(&r, &fds[0]);
@@ -3367,9 +4947,11 @@ int main(int argc, char **argv)
 				break;
 			default:
 				out.status = -ENOSYS;
+				set_err(ERR_CLASS_PROTO, 0);
 			}
-		// Whatever was passed and not taken (shm_take sets what it takes to -1) is closed: a request
-		// that uses no buffer, or was refused, must not leave descriptors behind.
+			if (out.status < 0 && g.err_class != ERR_CLASS_NONE)
+				fill_err_reply(&out, g.err_class, g.err_op, g.err_slot, g.err_serial);
+		}
 		for (int i = 0; i < 3; i++)
 			if (fds[i] >= 0)
 				close(fds[i]);
@@ -3387,14 +4969,31 @@ int main(int argc, char **argv)
 			close(out_fd);
 		if (sent != sizeof(out))
 			break;
-		// A failure already waiting for the screen is kept: a later one does not hide it.
 		if (later) {
+			g.err_class = ERR_CLASS_NONE;
+			g.err_op = 0;
+			g.err_slot = 0;
+			g.err_serial = 0;
+			g.cur_op = g.later_op ? g.later_op : (g.fx_shown ? (g.fx_op ? g.fx_op : OP_FX_PRESENT) : OP_PRESENT);
+			g.cur_serial = g.later_serial;
 			int e = later();
-			if (!deferred)
+			if (e && !deferred) {
 				deferred = e;
+				g.def_class = g.err_class ? g.err_class : ERR_CLASS_SCANOUT;
+				g.def_op = g.err_op ? g.err_op : g.cur_op;
+				g.def_slot = g.err_slot;
+				g.def_serial = g.err_serial ? g.err_serial : g.cur_serial;
+			}
 			later = NULL;
+			g.later_op = 0;
+			g.later_serial = 0;
 		}
 	}
+	if (g.drm >= 0 && g.flip_pending && !g.drm_dead && !g.flip_timed_out)
+		drm_wait_flip(200);
+	for (uint32_t i = 0; i < VIDEO_SLOTS; i++)
+		video_slot_clear(&g.vslots[i]);
+	free(g.fx_vscratch);
 	clock_down();
 	return 0;
 }

@@ -66,6 +66,18 @@ func PresentsAhead() bool {
 	return kbaseGPU
 }
 
+// FXAsync reports whether the active GPU helper supports asynchronous FX presentation
+// (either fbdev early-ack PresentsAhead or DRM non-blocking page flips via CapAsyncDRM).
+func FXAsync() bool {
+	mu.Lock()
+	h := running
+	mu.Unlock()
+	if h != nil {
+		return h.caps.PresentsAhead() || h.caps.AsyncDRM()
+	}
+	return kbaseGPU
+}
+
 // helperPath is where the root filesystem puts the helper; the 2nd gen Show 8's carries it and Mesa.
 var helperPath = "/usr/local/bin/techo5-gpu"
 
@@ -152,7 +164,13 @@ var RetryAfter = time.Minute
 // StatusError is the helper's own answer to a request it could not do, the negative errno it replied
 // with: the helper is fine, and goes on serving. Any other error from a call is the transport's (the
 // socket, or a process that died or went silent), and the helper is dropped for it.
-type StatusError struct{ Errno syscall.Errno }
+type StatusError struct {
+	Errno     syscall.Errno
+	ErrClass  uint8
+	ErrOp     uint8
+	ErrSlot   uint16
+	ErrSerial uint32
+}
 
 func (e *StatusError) Error() string { return "gpu: the helper refused: " + e.Errno.Error() }
 func (e *StatusError) Unwrap() error { return e.Errno }
@@ -352,7 +370,14 @@ func (h *helper) callWait(req request, fds []int, wait time.Duration) (reply, er
 			unix.Close(r.fd)
 			r.fd = -1
 		}
-		return r, &StatusError{Errno: syscall.Errno(-r.wire.status)}
+		se := &StatusError{Errno: syscall.Errno(-r.wire.status)}
+		if r.wire.a[2] == errMagic {
+			se.ErrClass = uint8(r.wire.a[0] >> 24)
+			se.ErrOp = uint8(r.wire.a[0] >> 16)
+			se.ErrSlot = uint16(r.wire.a[0] & 0xffff)
+			se.ErrSerial = r.wire.a[1]
+		}
+		return r, se
 	}
 	return r, nil
 }
@@ -782,6 +807,24 @@ func (d *Display) Lost() bool {
 	}
 }
 
+// LostCh returns a channel that closes as soon as the helper backing d exits or is stopped,
+// or nil if d has no backing helper. Callers can select on it to wake immediately on helper
+// crash without polling or interrupting healthy self-timed GPU animations.
+func (d *Display) LostCh() <-chan struct{} {
+	if d == nil {
+		return nil
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if d.shown != nil && d.shown.sent != nil {
+		return d.shown.sent.done
+	}
+	if running != nil {
+		return running.done
+	}
+	return nil
+}
+
 // Present shows src, the canvas or the staging picture (or a picture of the canvas's size, copied into
 // the staging one), returning once the page flip is done. A helper that was restarted since is given
 // the display again first.
@@ -1085,6 +1128,7 @@ func (d *Display) PresentMM21(frame []byte, f MM21, over image.Rectangle) error 
 	if err == nil {
 		mu.Lock()
 		d.mm.given()
+		d.recordVideoGLBytesLocked(f.Linear, f.BufW, f.BufH)
 		mu.Unlock()
 	}
 	return err

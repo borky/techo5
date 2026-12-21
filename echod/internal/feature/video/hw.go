@@ -246,6 +246,8 @@ func (s *session) decodeHW(d Decoding) (dec *decoder, readErr error, ok bool) {
 func (s *session) resetSW() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	closeSWSlots(s.ready)
+	closeSWSlots(s.free)
 	s.hw, s.newFrame = false, nil
 	s.most = max(queueBytes/max(FrameBytes(s.panelW, s.panelH), 1), 3)
 	s.made, s.free, s.ready = 0, nil, nil
@@ -293,10 +295,11 @@ func (r *hwRun) configure() error {
 	size := mm.BufW * mm.BufH * 3 / 2
 	s.mu.Lock()
 	gen := s.gen
+	regGen := nextVideoSlotGen()
 	frames := make([]*Frame, len(slots))
 	for i, sl := range slots {
 		m := mm
-		frames[i] = &Frame{Pix: sl.Mem[:size], NV12: &m, slot: sl, gen: gen}
+		frames[i] = &Frame{Pix: sl.Mem[:size], NV12: &m, slot: sl, slotGen: regGen, gen: gen}
 	}
 	next := 0
 	s.hw, s.most, s.made, s.free = true, len(frames), 0, nil
@@ -553,6 +556,7 @@ func (r *hwRun) publish(fr *Frame, pts time.Duration) {
 	fr.PTS, fr.HasPTS = pts-s.hwBase, true
 	fr.N = s.read
 	s.read++
+	wasEmpty := len(s.ready) == 0
 	s.ready = append(s.ready, fr)
 	s.playing = true
 	var src *soundSource
@@ -573,6 +577,9 @@ func (r *hwRun) publish(fr *Frame, pts time.Duration) {
 	}
 	s.mu.Unlock()
 	r.published++
+	if wasEmpty {
+		signalFrameReady()
+	}
 	if first {
 		r.first.Store(true)
 		if src != nil {

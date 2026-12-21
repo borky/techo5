@@ -353,6 +353,7 @@ type Picture struct {
 type Slot struct {
 	Index int
 	Mem   []byte // the whole slot; a frame is OutW*OutH*3/2 bytes at its start
+	fdMu  sync.Mutex
 	fd    int
 	gone  bool // release has run
 }
@@ -651,13 +652,17 @@ func (s *Stream) release() {
 }
 
 func (sl *Slot) release() {
+	sl.fdMu.Lock()
 	if sl.gone {
+		sl.fdMu.Unlock()
 		return
 	}
 	sl.gone = true
-	if sl.fd != 0 {
-		unix.Close(sl.fd)
-		sl.fd = 0
+	fd := sl.fd
+	sl.fd = 0
+	sl.fdMu.Unlock()
+	if fd != 0 {
+		unix.Close(fd)
 	}
 	if sl.Mem != nil {
 		runtimeUnmapLater(sl, sl.Mem)

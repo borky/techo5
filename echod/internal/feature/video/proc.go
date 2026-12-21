@@ -244,9 +244,26 @@ func start(ctx context.Context, args []string, decode, sound bool) (*decoder, er
 	return d, nil
 }
 
-// startPipe runs ffmpeg for a pipe-fed stream (videostream1): stdin is the container byte pipe
-// (pipe:0), fd 3 is the Matroska output pipe, and network access is stripped (no aidInet group, and
-// an empty network namespace when running as root).
+// hasNetNS reports whether the running kernel exposes network namespaces (/proc/self/ns/net).
+// Android-based Echo Show 4.9 kernels disable CONFIG_NAMESPACES (making CLONE_NEWNET fail with
+// EINVAL) while enforcing CONFIG_ANDROID_PARANOID_NETWORK, where dropping aidInet (Groups: [])
+// already blocks AF_INET/AF_INET6 sockets in-kernel.
+var (
+	netNSOnce sync.Once
+	netNSOK   bool
+)
+
+func hasNetNS() bool {
+	netNSOnce.Do(func() {
+		_, err := os.Stat("/proc/self/ns/net")
+		netNSOK = err == nil
+	})
+	return netNSOK
+}
+
+// startPipe runs ffmpeg for a pipe-fed stream (videostream1 and WebRTC cameras): stdin is the
+// container byte pipe (pipe:0), fd 3 is the output pipe, and network access is stripped (no
+// aidInet group, plus an empty network namespace when running as root on a kernel with NET_NS).
 func startPipe(ctx context.Context, args []string, stdin *os.File) (*decoder, error) {
 	cred, err := decoderCred()
 	if err != nil {
@@ -261,30 +278,42 @@ func startPipe(ctx context.Context, args []string, stdin *os.File) (*decoder, er
 	}
 	d := &decoder{stderr: &tail{}, done: make(chan struct{})}
 	name, argv := wrap(decoderPath(), args)
-	cmd := exec.CommandContext(ctx, name, argv...)
-	cmd.Dir = "/"
-	cmd.Env = decoderEnv
-	cmd.Stdin = stdin
-	cmd.Stderr = d.stderr
-	attr := &syscall.SysProcAttr{Credential: pipeCred, Setpgid: true, Pdeathsig: syscall.SIGKILL}
-	if pipeCred != nil && os.Geteuid() == 0 {
-		// Isolate in an empty network namespace on the device so ffmpeg cannot open any socket.
-		attr.Cloneflags = syscall.CLONE_NEWNET
-	}
-	cmd.SysProcAttr = attr
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 2 * time.Second
 	vr, vw, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
 	growPipe(vr)
 	d.video = vr
-	cmd.ExtraFiles = []*os.File{vw}
+
+	buildCmd := func(useNetNS bool) *exec.Cmd {
+		cmd := exec.CommandContext(ctx, name, argv...)
+		cmd.Dir = "/"
+		cmd.Env = decoderEnv
+		cmd.Stdin = stdin
+		cmd.Stderr = d.stderr
+		attr := &syscall.SysProcAttr{Credential: pipeCred, Setpgid: true, Pdeathsig: syscall.SIGKILL}
+		if useNetNS {
+			attr.Cloneflags = syscall.CLONE_NEWNET
+		}
+		cmd.SysProcAttr = attr
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		cmd.WaitDelay = 2 * time.Second
+		cmd.ExtraFiles = []*os.File{vw}
+		return cmd
+	}
+
+	tryNetNS := pipeCred != nil && os.Geteuid() == 0 && hasNetNS()
+	cmd := buildCmd(tryNetNS)
 	if err := cmd.Start(); err != nil {
-		vw.Close()
-		vr.Close()
-		return nil, err
+		if tryNetNS && (errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EPERM)) {
+			cmd = buildCmd(false)
+			err = cmd.Start()
+		}
+		if err != nil {
+			vw.Close()
+			vr.Close()
+			return nil, err
+		}
 	}
 	vw.Close() // the child's now
 	d.cmd = cmd
@@ -369,14 +398,33 @@ func caFileIf() string {
 }
 
 // tail keeps what ffmpeg says on its standard error: all of it up to a bound, for a probe, and the last
-// line worth saying, for why a run failed.
+// line worth saying, for why a run failed. Lines are accumulated across Write calls into cur (up to
+// tailRawMost) so a URL or credential split across writes is always redacted whole before clipping;
+// any single line exceeding tailRawMost is discarded rather than truncated mid-secret.
 type tail struct {
-	mu   sync.Mutex
-	buf  []byte
-	line string
+	mu          sync.Mutex
+	buf         []byte
+	line        string
+	rawLine     string
+	cur         []byte
+	curOverflow bool
 }
 
-const tailMost = 64 << 10
+const (
+	tailMost    = 64 << 10
+	tailRawMost = 4 << 10
+)
+
+func (t *tail) commitLineLocked() {
+	if !t.curOverflow {
+		if l := strings.TrimSpace(string(t.cur)); l != "" {
+			t.rawLine = l
+			t.line = clip(l, 200)
+		}
+	}
+	t.cur = t.cur[:0]
+	t.curOverflow = false
+}
 
 func (t *tail) Write(p []byte) (int, error) {
 	t.mu.Lock()
@@ -384,10 +432,20 @@ func (t *tail) Write(p []byte) (int, error) {
 	if len(t.buf) < tailMost {
 		t.buf = append(t.buf, p[:min(len(p), tailMost-len(t.buf))]...)
 	}
-	for _, l := range strings.Split(string(p), "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			t.line = clip(l, 200)
+	for _, b := range p {
+		if b == '\n' || b == '\r' {
+			t.commitLineLocked()
+			continue
 		}
+		if t.curOverflow {
+			continue
+		}
+		if len(t.cur) >= tailRawMost {
+			t.cur = t.cur[:0]
+			t.curOverflow = true
+			continue
+		}
+		t.cur = append(t.cur, b)
 	}
 	return len(p), nil
 }
@@ -401,5 +459,29 @@ func (t *tail) all() string {
 func (t *tail) last() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !t.curOverflow {
+		if l := strings.TrimSpace(string(t.cur)); l != "" {
+			return clip(l, 200)
+		}
+	}
 	return t.line
+}
+
+func (t *tail) lastRaw() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.rawLine
+}
+
+// lastRawFinal is lastRaw after stderr has reached EOF (the decoder process has exited): it also
+// returns a non-overflow trailing line without a newline, which callers still pass through hideTokens.
+func (t *tail) lastRawFinal() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.curOverflow {
+		if l := strings.TrimSpace(string(t.cur)); l != "" {
+			return l
+		}
+	}
+	return t.rawLine
 }

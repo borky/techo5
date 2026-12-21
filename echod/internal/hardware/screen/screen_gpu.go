@@ -183,9 +183,13 @@ func samePix(a, b *image.RGBA) bool {
 	return a != nil && b != nil && len(a.Pix) > 0 && len(b.Pix) > 0 && &a.Pix[0] == &b.Pix[0]
 }
 
-// gpuPresentsAhead reports whether the active GPU helper answers PresentAhead early (the kbase
-// framebuffer path). Variable for tests.
+// gpuPresentsAhead reports whether the active GPU helper answers PresentAhead early (the fbdev
+// scanout path). Variable for tests.
 var gpuPresentsAhead = gpu.PresentsAhead
+
+// gpuFXAsync reports whether the active GPU helper supports asynchronous FX presentation
+// (either fbdev early-ack or DRM non-blocking double/triple-buffered page flips).
+var gpuFXAsync = gpu.FXAsync
 
 // brightestRGB returns the highest red, green or blue byte in src (0..255), exiting early at 255.
 func brightestRGB(src *image.RGBA) int {
@@ -253,25 +257,34 @@ func (d *Device) presentGPU() bool {
 	err := lit.present(true, func(measure bool) (int, error) {
 		// Any call on the display waits for a frame given ahead before it, and fails if that frame
 		// did: once this one is presented, only a frame given ahead now is left for settleGPU.
-		d.gpuPath.ahead = false
-		d.gpuPath.aheadWasFX = false
-		if measure && (lit.stepping || !gpuPresentsAhead()) {
-			// Either a backlight step follows this frame (must stay synchronous), or the helper
-			// does not answer PresentAhead early (DRM boards, where the helper's NEON brightest()
-			// is faster than scanning in Go).
-			return d.gpu.PresentMeasured(src)
+		// If a deferred FX shader/protocol error from an earlier frame arrives, charge the FX slot
+		// once and immediately retry this skipped canvas presentation under the same lift lock.
+		doPresent := func() (int, error) {
+			d.gpuPath.ahead = false
+			d.gpuPath.aheadWasFX = false
+			if measure && (lit.stepping || !gpuPresentsAhead()) {
+				// Either a backlight step follows this frame (must stay synchronous), or the helper
+				// does not answer PresentAhead early (DRM boards, where the helper's NEON brightest()
+				// is faster than scanning in Go).
+				return d.gpu.PresentMeasured(src)
+			}
+			if lit.stepping {
+				return -1, d.gpu.Present(src)
+			}
+			// Steady gain on a helper that answers PresentAhead early: measure in Go when Adaptive
+			// Backlight wants it so the next frame draws while the GPU renders and flips this one.
+			top := -1
+			if measure {
+				top = brightestRGB(src)
+			}
+			d.gpuPath.ahead = true
+			return top, d.gpu.PresentAhead(src)
 		}
-		if lit.stepping {
-			return -1, d.gpu.Present(src)
+		top, err := doPresent()
+		if err != nil && d.handleDeferredFXError(err) {
+			return doPresent()
 		}
-		// Steady gain on a helper that answers PresentAhead early: measure in Go when Adaptive
-		// Backlight wants it so the next frame draws while the GPU renders and flips this one.
-		top := -1
-		if measure {
-			top = brightestRGB(src)
-		}
-		d.gpuPath.ahead = true
-		return top, d.gpu.PresentAhead(src)
+		return top, err
 	})
 	if err != nil {
 		d.leaveGPU(err)
@@ -282,14 +295,19 @@ func (d *Device) presentGPU() bool {
 }
 
 // settleGPU waits for a frame the GPU was given ahead (presentGPU) to be on the panel. One that did not
-// get there takes the screen back to the cores, and is the error.
+// get there takes the screen back to the cores (unless it was a recoverable deferred FX shader/protocol
+// failure, which keeps the helper alive while still returning the failed sync error).
 func (d *Device) settleGPU() error {
 	if d.gpu == nil || !d.gpuPath.ahead {
 		return nil
 	}
 	d.gpuPath.ahead = false
+	d.gpuPath.aheadWasFX = false
 	err := d.gpu.Sync()
 	if err != nil {
+		if d.handleDeferredFXError(err) {
+			return err
+		}
 		d.leaveGPU(err)
 	}
 	return err
@@ -308,7 +326,12 @@ func (d *Device) presentFrameGPU(frame []byte, over image.Rectangle) bool {
 	}
 	if err := lit.present(false, func(bool) (int, error) {
 		d.gpuPath.ahead = false // this frame waits for one given ahead, as presentGPU's do
-		return -1, d.gpu.PresentFrame(frame, d.panelW, d.panelH, layout, over)
+		d.gpuPath.aheadWasFX = false
+		err := d.gpu.PresentFrame(frame, d.panelW, d.panelH, layout, over)
+		if err != nil && d.handleDeferredFXError(err) {
+			err = d.gpu.PresentFrame(frame, d.panelW, d.panelH, layout, over)
+		}
+		return -1, err
 	}); err != nil {
 		d.leaveGPU(err)
 		return false
@@ -326,7 +349,12 @@ func (d *Device) presentMM21GPU(frame []byte, f gpu.MM21, over image.Rectangle) 
 	}
 	err := lit.present(false, func(bool) (int, error) {
 		d.gpuPath.ahead = false
-		return -1, d.gpu.PresentMM21(frame, f, over)
+		d.gpuPath.aheadWasFX = false
+		err := d.gpu.PresentMM21(frame, f, over)
+		if err != nil && d.handleDeferredFXError(err) {
+			err = d.gpu.PresentMM21(frame, f, over)
+		}
+		return -1, err
 	})
 	if err != nil {
 		d.leaveGPU(err)

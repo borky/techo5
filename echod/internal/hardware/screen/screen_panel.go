@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"fmt"
 	"image"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -249,6 +250,17 @@ func SetBacklight(level int) error {
 	light = level
 	lightMu.Unlock()
 	return nil
+}
+
+// SetBacklightFloat rounds level to the panel app's 0..BacklightMax scale.
+func SetBacklightFloat(level float64) error {
+	if math.IsNaN(level) || level <= 0 {
+		return SetBacklight(0)
+	}
+	if level > BacklightMax {
+		level = BacklightMax
+	}
+	return SetBacklight(int(math.Round(level)))
 }
 
 // Backlight is the level last asked for; the app does not report one of its own.

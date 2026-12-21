@@ -523,3 +523,48 @@ func TestCapsOnlyHelperIsEnded(t *testing.T) {
 	}
 	idleDone(t)
 }
+
+// TestSlotDupFDAndReleaseSynchronization verifies M1: Slot.DupFD safely duplicates an open
+// CLOEXEC memfd under fdMu, returns false once release() closes the slot, and never races with
+// concurrent release().
+func TestSlotDupFDAndReleaseSynchronization(t *testing.T) {
+	fd, err := unix.MemfdCreate("vdec-dup-test", unix.MFD_CLOEXEC)
+	if err != nil {
+		t.Fatalf("MemfdCreate: %v", err)
+	}
+	if err := unix.Ftruncate(fd, 4096); err != nil {
+		unix.Close(fd)
+		t.Fatalf("Ftruncate: %v", err)
+	}
+	mem, err := unix.Mmap(fd, 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	if err != nil {
+		unix.Close(fd)
+		t.Fatalf("Mmap: %v", err)
+	}
+	sl := &Slot{Index: 0, fd: fd, Mem: mem}
+	dup, ok := sl.DupFD()
+	if !ok || dup < 0 || dup == fd {
+		t.Fatalf("DupFD before release = (%d, %v), want distinct open fd", dup, ok)
+	}
+	// Duplicate must stay readable even after original slot releases its fd!
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 64; i++ {
+			if d, ok := sl.DupFD(); ok {
+				_ = syscall.Close(d)
+			}
+		}
+	}()
+	sl.release()
+	wg.Wait()
+	if d, ok := sl.DupFD(); ok {
+		_ = syscall.Close(d)
+		t.Fatal("DupFD succeeded after Slot.release()")
+	}
+	if _, err := syscall.Seek(dup, 0, 1); err != nil {
+		t.Fatalf("previously duplicated fd became invalid after release: %v", err)
+	}
+	_ = syscall.Close(dup)
+}

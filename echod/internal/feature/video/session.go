@@ -49,9 +49,11 @@ type Frame struct {
 	PTS    time.Duration
 	HasPTS bool
 
-	slot  *vdec.Slot // keeps the slot's memory mapped for as long as the frame is used
-	gen   int        // the decoder's generation the frame belongs to (reopened after a change of picture)
-	owner *session
+	slot    *vdec.Slot  // keeps the slot's memory mapped for as long as the frame is used
+	swSlot  *swNV12Slot // persistent shared memfd for zero-copy software NV12 video slots
+	slotGen uint32      // process-wide unique GPU video-slot registration generation
+	gen     int         // the decoder's generation the frame belongs to (reopened after a change of picture)
+	owner   *session
 }
 
 // session is one video, from the request to its end.
@@ -99,17 +101,20 @@ type session struct {
 	// aspect is how the picture takes the screen (PlaceIn): AspectFit for a new video, and what the
 	// session before had for one a seek or a change of the way started in its place (Feature.Refit).
 	// Fixed with the decoder's command line, as req.Start is.
-	aspect  Aspect
-	dec     *decoder
-	ready   []*Frame // decoded, oldest first
-	free    []*Frame
-	made    int  // frames there are buffers for
-	most    int  // frames there may be
-	read    int  // frames read off the pipe
-	videoIn bool // the picture's pipe has ended
-	shown   int
-	dropped int
-	playing bool // started (the first frame has arrived)
+	aspect      Aspect
+	dec         *decoder
+	ready       []*Frame // decoded, oldest first
+	free        []*Frame
+	made        int // frames there are buffers for
+	most        int // frames there may be
+	read        int // frames read off the pipe
+	videoIn     bool
+	shown       int
+	presented   int
+	darkDropped int
+	dropped     int
+	lastAVErr   time.Duration
+	playing     bool // started (the first frame has arrived)
 	// The hardware decoder's frames: gen counts the decoder's openings, newFrame makes the next frame for
 	// a slot not made one yet, and hw says the session decodes on it.
 	gen           int
@@ -310,8 +315,10 @@ func (s *session) run(insecure bool) {
 	s.mu.Lock()
 	dec := s.dec
 	s.videoIn = true
-	// The frames go with the session: some 22 MB, which nothing reads again. A frame the screen still
-	// has comes back to a list nobody takes from, and goes with it.
+	// The frames go with the session: some 22 MB, which nothing reads again. Explicitly release
+	// pooled software NV12 memfds immediately (painter-held frames close when Done() recycles them).
+	closeSWSlots(s.ready)
+	closeSWSlots(s.free)
 	s.ready, s.free = nil, nil
 	s.cond.Broadcast()
 	s.mu.Unlock()
@@ -501,6 +508,7 @@ func (s *session) readFrames(r *os.File) error {
 		s.mu.Lock()
 		fr.N = s.read
 		s.read++
+		wasEmpty := len(s.ready) == 0
 		s.ready = append(s.ready, fr)
 		first := !s.playing
 		s.playing = true
@@ -511,6 +519,9 @@ func (s *session) readFrames(r *os.File) error {
 			}
 		}
 		s.mu.Unlock()
+		if wasEmpty {
+			signalFrameReady()
+		}
 		if first {
 			s.changed()
 		}
@@ -546,10 +557,17 @@ func (s *session) buffer() *Frame {
 		// size every few frames would otherwise stack a new set of buffers on them each time.
 		if s.made < s.most && len(s.ready) < s.most {
 			s.made++
+			var fr *Frame
 			if s.newFrame != nil {
-				return s.newFrame()
+				fr = s.newFrame()
+			} else {
+				fr = &Frame{Pix: make([]byte, FrameBytes(s.panelW, s.panelH))}
 			}
-			return &Frame{Pix: make([]byte, FrameBytes(s.panelW, s.panelH))}
+			// Always stamp the live session generation so software fallback frames (NV12 or BGRA)
+			// created after resetSW() increments s.gen are recycled properly instead of exhausting
+			// the pool.
+			fr.gen = s.gen
+			return fr
 		}
 		// Full. Waiting is right while the clock moves or the video is paused; full with the clock
 		// standing still, the decoder is waiting on these frames to make the sound that would move
@@ -591,8 +609,14 @@ func (s *session) due(fr *Frame) time.Duration {
 
 // recycleLocked takes a frame back for reuse, unless it belongs to a decoder that has been closed since.
 func (s *session) recycleLocked(fr *Frame) {
-	if fr.gen == s.gen {
+	if fr.gen == s.gen && s.ctx.Err() == nil {
 		s.free = append(s.free, fr)
+		return
+	}
+	if fr.swSlot != nil {
+		fr.Pix = nil
+		fr.swSlot.close()
+		fr.swSlot = nil
 	}
 }
 

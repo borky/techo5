@@ -29,6 +29,7 @@ const (
 	envRefuse = "TECHO5_FAKE_GPU_REFUSE"
 	envNoDev  = "TECHO5_FAKE_GPU_REFUSE_DEVELOP"
 	envLate   = "TECHO5_FAKE_GPU_LATE"
+	envLateFX = "TECHO5_FAKE_GPU_LATE_FX_SLOT"
 )
 
 // Main runs the fake helper when the test binary was started as one, and does not return then. Call
@@ -61,6 +62,9 @@ type Config struct {
 	// Late, when not 0, has a frame presented ahead fail with that errno after its present was
 	// answered: the screen's next sync or present is answered with it, as the helper does.
 	Late syscall.Errno
+	// LateFXSlot, when not 0, arms a structured deferred ErrClassShader (ErrOp=OpFXPresent,
+	// ErrSlot=LateFXSlot) whenever an ahead OP_FX_PRESENT (op=13) is accepted.
+	LateFXSlot uint16
 }
 
 // Log is what the helpers wrote.
@@ -84,6 +88,7 @@ func Use(t testing.TB, cfg Config) *Log {
 	t.Setenv(envRefuse, strconv.Itoa(int(cfg.Refuse)))
 	t.Setenv(envNoDev, strconv.Itoa(int(cfg.RefuseDevelop)))
 	t.Setenv(envLate, strconv.Itoa(int(cfg.Late)))
+	t.Setenv(envLateFX, strconv.Itoa(int(cfg.LateFXSlot)))
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +160,9 @@ func serve() {
 	refuse, _ := strconv.Atoi(os.Getenv(envRefuse))
 	refuseDevelop, _ := strconv.Atoi(os.Getenv(envNoDev))
 	late, _ := strconv.Atoi(os.Getenv(envLate))
+	lateFXSlot, _ := strconv.Atoi(os.Getenv(envLateFX))
 	deferred := 0 // the failure of the frame presented ahead, for the next request
+	deferredFX := false
 	dieAt := 0
 	if b, err := os.ReadFile(os.Getenv(envDie)); err == nil {
 		dieAt, _ = strconv.Atoi(strings.TrimSpace(string(b)))
@@ -184,8 +191,14 @@ func serve() {
 		var rep reply
 		replyFD := -1
 		op := req.op
-		if deferred != 0 && (op == 3 || op == 4 || op == 10 || op == 16 || op == 18) {
+		if deferred != 0 && (op == 3 || op == 4 || op == 10 || op == 13 || op == 16 || op == 18) {
 			rep.status, deferred, op = -int32(deferred), 0, 0
+			if deferredFX {
+				deferredFX = false
+				rep.a[0] = (uint32(gpu.ErrClassShader) << 24) | (uint32(gpu.OpFXPresent) << 16) | uint32(lateFXSlot&0xffff)
+				rep.a[1] = 1
+				rep.a[2] = 0x54354552 // errMagic ("T5ER")
+			}
 			say("late")
 		}
 		switch op {
@@ -254,6 +267,16 @@ func serve() {
 			say("color %d", req.a[0])
 		case 9: // lift
 			say("lift %d", req.a[0])
+		case 13: // fx_present
+			ahead := ""
+			if req.a[0]&2 != 0 {
+				ahead = " ahead"
+				if lateFXSlot > 0 {
+					deferred = int(syscall.EINVAL)
+					deferredFX = true
+				}
+			}
+			say("fx_present slot=%d%s", req.a[1], ahead)
 		case 16, 18: // present an MM21 or a linear NV12 frame
 			name := "mm21"
 			if op == 18 {
