@@ -166,75 +166,151 @@ files it touches, so it can be carried across upstream updates.
     and `locale/text_fork.go`.
 
 - **GPU UI acceleration & display rendering speedups** (on `develop`). Uses `techo5-gpu`'s
-  `OP_FX_*` shader engine for 60 fps list scrolling, tab/section switching, drawer slide-in, drawn
-  dashboard scrolling, voice-turn Cue light, Glow/Flip clocks and 30 fps weather animations,
-  alongside live mid-gesture edge swipes and shared CPU/caching optimizations that benefit every
-  Show, Spot and Panel target.
+  `OP_FX_*` shader engine (`OP_CAPS` v2/v3, `abi=2`) for 60 fps list scrolling, tab/section
+  switching, frosted drawer/modal transitions, drawn dashboard scrolling, Echo Spot GPU UI,
+  voice-turn visualizers, Glow/Flip/Sunrise clocks, linear NV12 video/cameras, and 30/60 fps
+  weather animations, alongside live mid-gesture edge swipes and shared CPU/caching optimizations
+  that benefit every Show, Spot and Panel target.
   - *How:*
-    - *GPU FX bridge (`OP_FX_PROGRAM`, `OP_FX_TEXTURE`, `OP_FX_PASS`, `OP_FX_ITEMS`,
-      `OP_FX_PRESENT`):* exposes `SetFXProgram`, `SetFXTexture`, `AllocFXTexture`,
-      `ReleaseFXTexture` (closes oversized memfds and replaces with 1×1 when menus/clocks close),
-      `SetFXPass`, `SetFXItems`, `PresentFX`, `CanvasSeq` and `LiftBusy`, with per-slot texture
-      ownership (`texOwner`) preventing cross-feature slot collisions and idle shader pre-warming
-      (`prewarmStep`) eliminating cold Panfrost compile hitches.
-    - *Settings & unified Drawer compositor:* keeps a stable 512 px bucketed row strip (`t1`) with
-      viewport-first lazy row rendering and partial `y0..y1` `glTexSubImage2D` uploads covering
-      scrollable, short and empty-note tabs/sections. Settings section switches incrementally
-      update only the cached left rail strip and card header band in `t0`. The Drawer caches its
-      premultiplied panel shell across opens, slides in over `canvas_tex` in 100 ms (resuming
-      smoothly on mid-slide wakes, falling back to `t2` once the clock backdrop expires), and
-      partial-uploads only the ~64 px tab bar on tab switches. Note: drawer slide-in runs over a
-      clean CPU/weather-presented `canvas_tex`, not over GPU Glow or GPU Dashboard frames.
-    - *Live edge-swipe opener/closer:* observes `touch.Contacts` to open the drawer from the right
-      edge, close an open drawer with a right swipe, or open the dashboard from the left edge
-      mid-gesture (~60 px travel) without waiting for finger lift, swallowing all remaining
-      gestures (including follow-mode `Hold`/`Drag`/`Release`) from that contact until a fresh
-      first-finger contact down.
-    - *GPU Dashboard, Cue/EQ/Orb/Face/Rainbow, Camera, Pickers/Library, Volume, Controls, Media,
-      Glow/Flip clocks & Weather:* 60 fps Drawn Dashboard scrolling with tile press feedback
-      (`dashVisMode` layout without mutating `r.h`, `onBackdrop` for `card.glow` skins, live
-      dimmers kept on CPU + `card_keep`, bounded handle/header `t2` sampling); 60 fps voice-turn
-      Cue band, 32-band EQ & Orb (`gpu_turn_fork.go`), SDF Face visualizer (`gpu_face_fork.go`)
-      and settled Rainbow perimeter aura (`lib/rainbow/gpu_fork.go`, CPU entry/exit wave);
-      direct-frame GPU Live Camera view (`gpu_camera_fork.go`, 1-fps cached premultiplied chrome
-      overlay); 60 fps Settings/Drawer dropdown pickers & Music Library scrolling over the real
-      dimmed dashboard (`gpu_picker_fork.go`); 60 fps Volume HUD/slider (`gpu_volume_fork.go`),
-      Light Color / Fan speed sheets and Now Playing seekbar drags (`gpu_controls_fork.go`);
-      60 fps Slideshow photo crossfades, 30 fps weather-art screensaver particles and ping-pong
-      GPU Radar loop (`gpu_media_fork.go`, `home/slideshow_fork.go`); GPU Glow clock (exact
-      float64-modulo-2π phases, per-minute foreground cache, alert badge preserved) and 60 fps
-      Flip clock (blocked under all overlays/drawers/style-name-tags, atlas reclaimed after flip);
-      30 fps weather particles and glass droplets via `OP_FX_ITEMS`; toggleable live frame
-      profiler (`gpu_prof_fork.go`, off unless `/tmp/techo5-gpu-prof` exists).
-      `PresentFX` skips redundant pre-present `OP_SYNC`, and drawer/settings/dashboard shaders
-      skip background texture reads behind opaque pixels (`alpha >= 0.996`) with `GL_NEAREST`
-      for 1:1 panel overlays.
-    - *Pipelined Adaptive Backlight:* on `kbase`+`fbdev` GPU helpers (`PresentsAhead()`), steady
-      backlight-lift frames measure brightness in Go (`brightestRGB`) and use `PresentAhead`, while
-      stepping frames remain synchronous before writing the backlight and DRM helpers keep
-      `PresentMeasured`.
-    - *Shared CPU & tab-swap speedups:* fixed-point `blendAt`/`blendSpan`, card-matching
-      `scrollHintsOver`/`blendSpanFrom`, `blendSpan`-accelerated `roundShadowIn`, `roundBlendSkip`
-      and integer `cardTextureOverlay`, 4-pixel unrolled `dimAll` and `blurUnder` (`skin_frost.go`),
-      `rowMetrics` layout cache, `drawerShell`/`drawerBase` and `railStrips` tab-swap caches, and
-      clock edge-swipe `pressRefused` skipping wasted clock redraws outside real controls.
-  - *Why fork-only:* uses fork-isolated `*_fork.go` GPU FX paths tuned for the Echo Show's GPU
-    helper while keeping upstream files lightly touched so merges remain straightforward.
+    - *GPU v3 (`abi=2`) compositor & Go bridge (`tools/gpu/techo5-gpu.c`, `hardware/gpu/`,
+      `hardware/screen/`):* GPU-agnostic `OP_CAPS` capability negotiation with a C-side declarative
+      quirk table, compact 8-unit texture binding, 32 program slots, persistent video & layer
+      slots, memfd surface pool with hole-punching (`surface_fork.go`, `budget_fork.go`),
+      `FX_TEX_ROWS_ONLY`, one-shot items-to-texture flatten, video `SkipOverlay`, DRM page-flip
+      timeout/dead latching, per-slot `PresentFX` refusal blacklisting (preserving `leaveGPU` on
+      deferred canvas `PresentAhead` and `ENODEV`/`ErrClassGL`), helper-exit wake notification,
+      idle shader pre-warming (`prewarmStep`), and Mesa `llvmpipe` CI gates
+      (`gpu_gates_fork_test.go`).
+    - *Unified layer runtime, Mode B overlays & Kawase blur freeze (`gpu_runtime_fork.go`,
+      `gpu_overlay_fork.go`, `gpu_blur_fork.go`, `gpu_anim_touch_fork.go`):* premultiplied-alpha
+      Mode B transparent overlay compositor (`fxProgOverlay`) covering headers, call bar, strips,
+      notification/reminder/popup cards, update dialog and privacy/streaming dots across Settings,
+      Drawer, YouTube, Dashboard, Pickers and Music Library; v2/v3 live-page freeze (`t3`) +
+      1/4-res Kawase blur (`t8`) for zero-CPU frosted Drawer, Thermostat sheet (`dashClimate`) and
+      YouTube Options modal with capture-time static eligibility (`canvasStatic`, `canvasMin`) and
+      crisp `forceHeader` privacy pills; atomic tap-zone + slide-animation publishing.
+    - *Settings, Drawer, Echo Spot & Live edge-swipe opener/closer:* stable 512 px bucketed row
+      strip (`t1`) with viewport-first lazy rendering and partial `y0..y1` `glTexSubImage2D`
+      uploads, incremental rail/header updates in `t0`, Drawer slide-in/slide-out, and Echo Spot
+      (`-tags spot`, `gpu_spot_fork.go`) Settings & Drawn Dashboard GPU scroll with circular arc
+      scrollbar, press-only texture retention, CPU/GPU zone parity, and shader-animated Spot turn
+      rims; `touch.Contacts` edge swipes open/close Drawer and Dashboard mid-gesture without
+      waiting for finger lift.
+    - *Dashboard, Turn Visualizers, Linear NV12 Video/Cameras, Pickers, Controls, Clocks &
+      Weather:* 60 fps Drawn Dashboard, Pickers & Music Library; 60 fps Cue/EQ/Orb/Wave/Face,
+      full-lifecycle Rainbow aura (`lib/rainbow/gpu_fork.go`), Sunrise halo and `notifyPulse`;
+      linear NV12 software video (`video/nv12_sw_fork.go`) and zero-copy NV12 camera ring
+      (`video/camera_nv12_fork.go`, 64-byte width alignment, dual-stream HW `vdec`, automatic BGRA
+      fallback); 60 fps Volume HUD/slider, Light Color / Fan / Seekbar controls; 60 fps Slideshow
+      crossfades, direct hole-punched GPU Radar loop and continuous weather particles without
+      4-second stutter resets; Glow & 60 fps Flip clocks; opt-in live profiler (`gpu_prof_fork.go`,
+      enabled by `/tmp/techo5-gpu-prof`, writing to bounded `0600` RAM log
+      `/run/techo5/gpu-prof.log`, never `slog`/`techo5.log`).
+    - *Pipelined Adaptive Backlight & shared CPU speedups:* steady backlight-lift frames on
+      `fbdev` helpers use `PresentAhead` with Go brightness measurement while stepping frames stay
+      synchronous; fixed-point blend/shadow helpers, 4-pixel unrolled `dimAll`/`blurUnder`, row
+      and rail strip caches, and `pressRefused` skip wasted CPU redraws.
+  - *Why fork-only:* uses fork-isolated `*_fork.go` GPU FX paths and `techo5-gpu` v3 protocol
+    extensions while keeping upstream files lightly touched so merges remain straightforward.
   - *Turn it on:* automatic whenever `techo5-gpu` is active and supports `OP_FX_*`; older helpers,
-    CPU-only boards, Spot, Dot and Panel fall back cleanly to the shared CPU path.
-  - *Files:* new `echod/internal/hardware/gpu/fx_fork.go`,
-    `echod/internal/hardware/screen/fx_fork.go`, `fx_other_fork.go`,
-    `echod/internal/feature/display/gpu_ui_fork.go`, `gpu_turn_fork.go`, `gpu_dash_fork.go`,
-    `gpu_clock_fork.go`, `gpu_edge_fork.go`, `gpu_picker_fork.go`, `gpu_volume_fork.go`,
-    `gpu_media_fork.go`, `gpu_controls_fork.go`, `gpu_camera_fork.go`, `gpu_face_fork.go`,
-    `gpu_prof_fork.go`, `perf_drawer_test.go`, `echod/internal/feature/home/slideshow_fork.go`,
-    `echod/internal/lib/rainbow/gpu_fork.go`, `gpu_fork_test.go`; minimal hooks and rendering
-    speedups in `gpu.go`, `lift.go`, `screen_gpu.go`, `screen_gpu_test.go`, `display.go`,
-    `drawn_cards.go`, `glass_fill.go`, `press.go`, `press_draw.go`, `press_page.go`, `render.go`,
-    `render_camera.go`, `render_drawer.go`, `render_faces.go`, `render_night.go`,
-    `render_rainbow.go`, `render_sheet.go`, `render_slideshow.go`, `sheet_widgets.go`,
-    `skin_cards.go`, `skin_frost.go`, `under_drawer.go`. Reviewed across every round; all
-    must-fix findings addressed. Tried on an Echo Show 8 1st gen.
+    CPU-only boards, Dot and Panel fall back cleanly to the shared CPU path.
+  - *Files:* `tools/gpu/techo5-gpu.c`; `echod/internal/hardware/gpu/` (`fx_fork.go`,
+    `surface_fork.go`, `budget_fork.go`, `caps_fork_test.go`, `surface_fork_test.go`, `gpu.go`);
+    `echod/internal/hardware/screen/` (`fx_fork.go`, `fx_other_fork.go`, `fx_fork_test.go`,
+    `screen_gpu.go`, `screen_panel.go`); `echod/internal/hardware/vdec/vdec_fd_fork.go`;
+    `echod/internal/feature/video/` (`nv12_sw_fork.go`, `nv12_sw_other_fork.go`,
+    `nv12_sw_fork_test.go`, `camera_nv12_fork.go`, `camera_nv12_other_fork.go`,
+    `camera_nv12_fork_test.go`, `camera_pipe_fork.go`, `camera_pipe_other_fork.go`,
+    `hw_dual_audio_fork_test.go`); `echod/internal/feature/display/` (`gpu_*_fork.go`,
+    `gpu_*_fork_test.go`, `perf_drawer_test.go`, plus minimal hooks across display/render files);
+    `echod/internal/feature/home/slideshow_fork.go`; `echod/internal/lib/rainbow/gpu_fork.go` and
+    `gpu_fork_test.go`. Reviewed across multi-round audits; tried on an Echo Show 8 1st gen.
+
+- **Smooth 30 Hz perceptual auto-brightness & fractional PWM backlight** (on `develop`). Replaces
+  coarse ambient-brightness steps with 30 Hz perceptual luminance easing and fractional PWM
+  backlight stepping so automatic room-brightness adjustments glide smoothly without visible stair
+  steps.
+  - *Why fork-only:* committed directly on `develop` alongside the display responsiveness work
+    (candidate to extract to an upstream PR branch later).
+  - *Turn it on:* automatic whenever auto-brightness is enabled.
+  - *Files:* `echod/internal/feature/display/autobright.go`, `autobright_test.go`,
+    `echod/internal/hardware/screen/screen.go`, `backlight_top_test.go`.
+
+- **Layered radar map & rain caching** (on `develop`). Splits radar background maps (`Ground`)
+  from animated rain overlay frames with atomic generation/dimension capture across resizes and
+  location changes, avoiding repeated full-frame re-compositing on both CPU and GPU radar views.
+  - *Why fork-only:* committed on `develop` to pair with the GPU hole-punched radar compositor
+    (candidate to extract upstream later).
+  - *Turn it on:* automatic on the Weather Radar screen.
+  - *Files:* `echod/internal/feature/home/radar.go`, `radar_look.go`, `radar_test.go`,
+    `radar_look_test.go`, `size.go`, and `echod/internal/feature/display/gpu_media_fork.go`.
+
+- **Native Home Assistant WebRTC live cameras** (on `develop`). Streams Home Assistant cameras
+  directly over native WebRTC (Pion) with in-band audio and a zero-copy NV12 memfd ring for fast
+  startup and smooth live playback, falling back automatically to legacy HLS/MJPEG with
+  independent cooldowns.
+  - *How:* negotiates WebRTC offer/answer and trickle ICE over the Home Assistant WebSocket API
+    (`lib/hass/camera_webrtc_fork.go`, with bounded candidate metadata and sanitized error codes);
+    receives RTP H.264 with a 2 MiB UDP socket receive buffer (`SO_RCVBUFFORCE`), aggressive NACK
+    (15 ms / 1024 log), 512-packet / 150 ms reorder window, batch-ordered IDR loss recovery, and
+    automatic Wi-Fi UDP IDR burst-loss detection with active ICE-TCP retry (cached 30 min); parses
+    H.264 SPS dimensions and VUI color flags (BT.709/BT.601, full/limited) for resolution-adaptive
+    ffmpeg decoding (up to DCI 4K full-screen / 1080p multi-tile, native NV12 output up to
+    1280×800) into generation-checked `TryRLock` NV12 display leases; routes in-band audio through
+    per-view-generation ownership in `camera_sound.go` and buffers complete stderr lines in
+    `video/proc.go` so fragmented URLs cannot leak credentials.
+  - *Why fork-only:* adds the Pion WebRTC dependency and fork-isolated NV12 camera ring on
+    `develop`.
+  - *Turn it on:* automatic for Home Assistant cameras supporting native WebRTC on Show/Spot
+    builds (compiled out on Dot/Panel via build tags); falls back to HLS/MJPEG if unavailable.
+  - *Files:* `echod/go.mod`, `echod/go.sum`, `echod/internal/lib/hass/camera_webrtc_fork.go`,
+    `camera_webrtc_fork_test.go`, `browse.go`; `echod/internal/feature/home/camera_webrtc_fork.go`,
+    `camera_webrtc_other_fork.go`, `camera_webrtc_fork_test.go`, `camera_webrtc_nv12_fork_test.go`,
+    `webrtc_h264_fork.go`, `webrtc_ts_fork.go`, `webrtc_udpbuf_fork.go`,
+    `webrtc_udpbuf_linux_fork.go`, `webrtc_udpbuf_other_fork.go`, `camera.go`, `camera_sound.go`,
+    `camera_stream.go`, `camera_stream_test.go`, `home.go`; `echod/internal/feature/video/camera.go`,
+    `camera_nv12_fork.go`, `camera_pipe_fork.go`, `proc.go`; `echod/internal/feature/media/overlay.go`,
+    `overlay_discard_fork_test.go`. Reviewed across 4 rounds; tried on an Echo Show 8 1st gen (2K
+    streams smooth; 4K software decode still skips occasional frames).
+
+- **eMMC flash-life wear reduction** (on `develop`). Cuts avoidable daily flash writes across
+  logging, Home Assistant OAuth, Sendspin, config saves, and idle alarm heartbeats to prolong
+  internal eMMC life.
+  - *How:*
+    - Selective `logd` fallback filtering keeps routine high-frequency info lines (touch except
+      update dismissals, echo cancellation running/idle, mic leveler ended, per-minute presence
+      pass-over) in the live RAM log, Home Assistant stream, recent buffer and logcat without
+      writing to persistent `techo5.log`; `presence` rolls worth-logging pass-over minutes into a
+      15-minute persistent summary; `ytcast` deduplicates unchanged `loungeStatus`; opt-in
+      `gpu-prof` writes to bounded `0600` RAM `/run/techo5/gpu-prof.log`.
+    - Home Assistant OAuth renews short-lived access tokens in RAM and persists `hass.json` only on
+      refresh-token rotation (with failed-save retry, parent-dir `fsync`, `Close()` serialization,
+      and preserved admin status).
+    - Sendspin coalesces `used()` and timestamp-only `SpokeEncrypted()` updates into a single
+      store-wide transaction capped at once per 24 h (`seenRefresh`), retrying failed security
+      saves immediately and guarding against unset 1970 clocks.
+    - `config.Store` verifies serialized bytes against the regular `0600` `state.json` on disk
+      before skipping no-op rewrites and adds `UpdateImmediate` bypassing `HoldWrites()`;
+      `metrics/flash.go` emits a bounded lock-free warning if persisting `/run/techo5/flash-trimmed`
+      fails.
+    - Alarm `alive` 10-minute heartbeats are suppressed only when idle (no enabled local alarms,
+      reminders, snoozes, or configured HA helpers); `KeepAlive` adds parent-dir `fsync`; durable
+      atomic `ArmedAt`/`ArmedSince`/`HelperArmedSince` bounds in `state.json` plus
+      `processedAt`-capped checkpoints and timezone/clock-step-safe `due()`/`overdue()`/`away()`
+      preserve power-cut recovery accuracy without changing `config.Alarm`'s struct layout.
+  - *Why fork-only:* committed on `develop` as an integrated wear-reduction pass (individual parts
+    can be extracted into upstream PR branches later).
+  - *Turn it on:* always active.
+  - *Files:* `echod/internal/android/logd/logd.go`, `logd_test.go`;
+    `echod/internal/feature/presence/passover.go`, `presence.go`, `passover_test.go`;
+    `echod/internal/feature/ytcast/play.go`, `lounge.go`, `lounge_dedup_test.go`;
+    `echod/internal/feature/display/gpu_prof_fork.go`, `gpu_prof_open_unix_fork.go`,
+    `gpu_prof_open_other_fork.go`, `gpu_prof_fork_test.go`; `echod/internal/lib/hass/signin.go`,
+    `hass.go`, `signin_test.go`; `echod/internal/feature/sendspin/secure/store.go`,
+    `encrypted_test.go`; `echod/internal/config/store.go`, `alive.go`, `alarms.go`,
+    `config_test.go`; `echod/internal/hardware/metrics/flash.go`, `flash_test.go`;
+    `echod/internal/feature/alarm/alarm.go`, `away.go`, `schedule.go`, `skip.go`, `away_test.go`.
+    Reviewed across 4 rounds; tried on an Echo Show 8 1st gen.
 
 ## Planned
 
