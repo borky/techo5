@@ -119,10 +119,6 @@ type Alarms struct {
 	// Changed fires when anything the screen shows changes; listeners must not block.
 	Changed hook.Hook[struct{}]
 
-	// backOn is Alarms on turned back on since Run last looked: what came due while every alarm was
-	// off is not rung on the next look, which would otherwise reach back over it.
-	backOn atomic.Bool
-
 	next   *esphome.TextSensor
 	stop   *esphome.Button
 	snooze *esphome.Button
@@ -165,10 +161,21 @@ type Alarms struct {
 
 	wake chan struct{}
 
-	// aliveAt is when the device last wrote down that it was running, and since the moment before
-	// this start that it last had; both the scheduler's alone.
-	aliveAt time.Time
-	since   time.Time
+	// aliveMu serializes alive-file writes between Run and synchronous alarm mutations; aliveAt is
+	// when the device last wrote alive, processedAt is the latest moment Run finished checking due
+	// occurrences through, wasArmed tracks whether the last durable write covered an armed state,
+	// aliveFailedAt/aliveWarned bound retry intervals and warnings on write errors, looked reports
+	// whether startup away() recovery has finished, and edited marks an unsynced wake for Run to
+	// persist alive if armed. since is the scheduler's alone.
+	aliveMu       sync.Mutex
+	aliveAt       time.Time
+	processedAt   time.Time
+	aliveFailedAt time.Time
+	aliveWarned   bool
+	wasArmed      bool
+	looked        atomic.Bool
+	edited        atomic.Bool
+	since         time.Time
 
 	mu sync.Mutex
 	// editMu serializes the scheduler's look — and what it rings — with leaving an occurrence out and
@@ -452,16 +459,17 @@ func (a *Alarms) SetAllOn(on bool) {
 		return
 	}
 	a.allOn.Set(on)
-	if on {
-		a.backOn.Store(true)
-	}
 	if !on {
 		a.CancelSnoozes()
 		a.dropBridge()
 		a.dropGlow()
 	}
 	slog.Info("alarms on", "on", on)
-	a.poke()
+	if on && a.touchAliveIfArmed() {
+		a.pokeSynced()
+	} else {
+		a.poke()
+	}
 	a.Changed.Emit(struct{}{})
 }
 
@@ -476,6 +484,11 @@ func scheduledText(sources []source, now time.Time) string {
 }
 
 func (a *Alarms) poke() {
+	a.edited.Store(true)
+	a.pokeSynced()
+}
+
+func (a *Alarms) pokeSynced() {
 	select {
 	case a.wake <- struct{}{}:
 	default:
@@ -489,22 +502,32 @@ func (a *Alarms) Run(ctx context.Context) error {
 	// sensor as unknown on a device with no alarms set.
 	published, sent := "", false
 	scheduled, schedSent := "", false
-	looked, started, edited := false, time.Now(), false
+	looked, started, awayActed := false, time.Now(), false
+	pendingForce, pendingIdleFlush := false, false
 	for {
 		now := time.Now()
 		rang := false
+		justLooked := false
 		if clockSet(now) && !looked {
 			// Once, and only with a clock worth trusting: what fell due while the device was off.
 			// A clock still behind the last record after an hour is not going to catch up, and
 			// the record is what is wrong: give up on it rather than never record again.
-			looked = a.away(now) || time.Since(started) > time.Hour
+			ok, acted := a.away(now)
+			awayActed = acted
+			looked = ok || time.Since(started) > time.Hour
+			if looked {
+				justLooked = true
+				a.noteProcessed(now)
+				a.looked.Store(true)
+			}
 		}
-		if a.backOn.Swap(false) {
-			last = now
-		}
-		if clockSet(now) && clockSet(last) {
+		// Only run live scheduling once startup recovery has completed (avoiding rings on a
+		// plausible-but-wrong pre-NTP clock), and skip the exact iteration where away() already
+		// processed through now so an occurrence is never delivered twice.
+		if looked && !justLooked && clockSet(now) && clockSet(last) {
 			for _, m := range overdue(a.sources(now), last, a.since, now) {
 				a.missed(m)
+				awayActed = true
 			}
 			if a.ringDue(last, now) {
 				rang = true
@@ -516,14 +539,36 @@ func (a *Alarms) Run(ctx context.Context) error {
 			// good, with the settings sheet drawing "Snoozed until" and a time in the past — an
 			// alarm promised to somebody that was never coming.
 			a.pruneSnoozes(now)
-			// Not before the look: written from a clock still behind, the record would move back
-			// and make the look call rings missed that sounded.
-			if looked {
-				// An edited alarm is recorded too, or a one-off set just behind the last record
-				// would read as missed after a restart.
-				a.keepAlive(now, rang || edited)
-				edited = false
+			a.noteProcessed(now)
+		}
+		// Not before the look: written from a clock still behind, the record would move back
+		// and make the look call rings missed that sounded. While nothing is armed, periodic
+		// heartbeats are skipped to avoid idle flash wear; armed coverage stays at aliveEvery.
+		// Pending forced checkpoints are only cleared once KeepAlive succeeds.
+		if clockSet(now) && looked {
+			edited := a.edited.Swap(false)
+			if a.needsAlive() {
+				pendingIdleFlush = false
+				if rang || awayActed || edited {
+					pendingForce = true
+				}
+				if a.keepAlive(now, pendingForce, true) {
+					pendingForce = false
+				}
+			} else {
+				pendingForce = false
+				if rang || awayActed {
+					pendingIdleFlush = true
+				}
+				if pendingIdleFlush {
+					if a.keepAlive(now, true, false) {
+						pendingIdleFlush = false
+					}
+				} else {
+					a.clearArmed()
+				}
 			}
+			awayActed = false
 		}
 		last = now
 
@@ -557,9 +602,11 @@ func (a *Alarms) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			a.Stop()
+			// Checkpoint only up to processedAt (never time.Now()), so an alarm that became due
+			// after the last scheduler pass is recovered on the next start instead of suppressed.
+			a.checkpointProcessed()
 			return nil
 		case <-a.wake:
-			edited = true
 		case <-time.After(wait):
 		}
 	}
@@ -581,6 +628,11 @@ func (a *Alarms) sources(now time.Time) []source {
 		if s, ok := a.helperSource(f.Entity, now); ok {
 			s.label = f.Label
 			s.sunrise = max(c.SunriseMinutes, 0)
+			armedAt := c.HelperArmedSince[f.Entity]
+			if c.ArmedAt.After(armedAt) {
+				armedAt = c.ArmedAt
+			}
+			s.armedAt = armedAt
 			out = append(out, s)
 		}
 	}
@@ -593,9 +645,14 @@ func (a *Alarms) sources(now time.Time) []source {
 // localSource is an alarm set on the device as a source, with the occurrences left out attached so
 // next steps over them. A source built for a helper has none: only device alarms can be left out.
 func localSource(c config.Alarms, al config.Alarm) source {
+	armedAt := c.ArmedSince[al.ID]
+	if !al.Remind && c.ArmedAt.After(armedAt) {
+		armedAt = c.ArmedAt
+	}
 	src := source{key: al.ID, label: al.Label, hour: al.Hour, min: al.Minute, days: al.Days, local: true,
 		remind: al.Remind, ringOn: al.RingOn, sunrise: c.SunriseFor(al), silent: al.Silent,
-		lightOnly: al.LightOnly && !al.Remind && !al.Silent, skips: skipMoments(c.Skipped, al.ID)}
+		lightOnly: al.LightOnly && !al.Remind && !al.Silent, skips: skipMoments(c.Skipped, al.ID),
+		armedAt: armedAt}
 	// A dated one-off is a fixed moment, the way a snooze is.
 	if at, ok := al.OnDate(); ok {
 		src.once = at
@@ -935,7 +992,11 @@ func (a *Alarms) SnoozeFor(minutes int) bool {
 	slog.Info("alarm snoozed", "minutes", minutes)
 	fireEvent("snoozed", r.Key, r.Label, r.At)
 	silence()
-	a.poke()
+	if a.touchAliveIfArmed() {
+		a.pokeSynced()
+	} else {
+		a.poke()
+	}
 	return true
 }
 
@@ -994,25 +1055,14 @@ func (a *Alarms) setOn(hour, minute int, days uint8, label, date string, k *alar
 				}
 				al.Silent, al.LightOnly = k.silent, k.lightOnly
 			}
-			a.allOnFor(al)
-			return al, a.Put(al)
+			return al, a.put(al, true)
 		}
 	}
 	al := config.Alarm{ID: strconv.FormatInt(time.Now().UnixNano(), 36), Hour: hour, Minute: minute, Days: days, Label: label, On: true, Date: date}
 	if k != nil {
 		al.Silent, al.LightOnly = k.silent, k.lightOnly
 	}
-	return al, a.Put(al)
-}
-
-// allOnFor turns Alarms on back on for an alarm asked to ring while every alarm is off: one set by voice,
-// from Home Assistant or the setup page, or switched on, is meant to ring, and would otherwise be kept
-// and confirmed but stay silent. A reminder is not held by Alarms on, so it changes nothing.
-func (a *Alarms) allOnFor(al config.Alarm) {
-	if al.On && !al.Remind && config.Get().Alarms.AllOff {
-		slog.Info("an alarm was set while every alarm was off: alarms are on again", "id", al.ID)
-		a.SetAllOn(true)
-	}
+	return al, a.put(al, true)
 }
 
 // SetReminder adds a reminder, said once at that time on those days, here and on ringOn; or turns on
@@ -1104,14 +1154,19 @@ func devices(s string) []string {
 // snooze pressed by mistake is undone the way a phone's is, by turning the alarm off, and on again if
 // it should ring tomorrow.
 func (a *Alarms) Put(al config.Alarm) error {
+	return a.put(al, false)
+}
+
+func (a *Alarms) put(al config.Alarm, forceEnableAll bool) error {
 	a.editMu.Lock()
 	wasOn := slices.ContainsFunc(config.Get().Alarms.List, func(x config.Alarm) bool { return x.ID == al.ID && x.On })
-	err := config.Set().Alarms().Put(al)
+	enableAll := (forceEnableAll || !wasOn) && al.On && !al.Remind
+	turnedAllOn, err := config.Set().Alarms().PutWithAutoAllOn(al, enableAll)
 	a.editMu.Unlock()
 	if err != nil {
 		return err
 	}
-	a.afterPut(al, wasOn)
+	a.afterPut(al, wasOn, turnedAllOn)
 	return nil
 }
 
@@ -1135,27 +1190,34 @@ func (a *Alarms) Update(id string, f func(*config.Alarm)) error {
 		a.editMu.Unlock()
 		return nil
 	}
-	err := config.Set().Alarms().Put(next)
+	enableAll := !orig.On && next.On && !next.Remind
+	turnedAllOn, err := config.Set().Alarms().PutWithAutoAllOn(next, enableAll)
 	a.editMu.Unlock()
 	if err != nil {
 		return err
 	}
-	a.afterPut(next, orig.On)
+	a.afterPut(next, orig.On, turnedAllOn)
 	return nil
 }
 
-// afterPut is the follow-up after an alarm is saved: turning every alarm back on when one is turned
-// on while AllOff is set, dropping a pending snooze and wake-light hold when one is turned off,
-// waking the scheduler, and notifying listeners.
-func (a *Alarms) afterPut(al config.Alarm, wasOn bool) {
-	if !wasOn {
-		a.allOnFor(al)
+// afterPut is the follow-up after an alarm is saved: updating the Alarms-on switch when an alarm
+// atomically cleared AllOff, dropping a pending snooze and wake-light hold when one is turned off,
+// checkpointing alive, waking the scheduler, and notifying listeners.
+func (a *Alarms) afterPut(al config.Alarm, wasOn, turnedAllOn bool) {
+	if turnedAllOn {
+		a.allOn.Set(true)
+		slog.Info("an alarm was set while every alarm was off: alarms are on again", "id", al.ID)
+		slog.Info("alarms on", "on", true)
 	}
 	if wasOn && !al.On {
 		a.dropSnooze(al.ID)
 		a.dropGlowOf(al.ID)
 	}
-	a.poke()
+	if a.touchAliveIfArmed() {
+		a.pokeSynced()
+	} else {
+		a.poke()
+	}
 	a.Changed.Emit(struct{}{})
 }
 
@@ -1466,7 +1528,11 @@ func (a *Alarms) followHelpers(list []string) {
 		}
 	}
 	hastate.Get().Follow("alarms", keys...)
-	a.poke()
+	if a.touchAliveIfArmed() {
+		a.pokeSynced()
+	} else {
+		a.poke()
+	}
 }
 
 // helperChanged follows a followed helper's state. Its arm switch off in Home Assistant drops its

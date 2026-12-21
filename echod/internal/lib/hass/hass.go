@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,12 @@ type Client struct {
 	// once between them (signin.go); signedOut is Home Assistant having refused to.
 	renew     sync.Mutex
 	signedOut bool
+	// saveMu serializes disk writes in save() with Close(), preventing an in-flight save from
+	// recreating hass.json after Close() + os.Remove(). Lock order: renew -> saveMu -> mu.
+	saveMu sync.Mutex
+	// savePending marks a rotated refresh token whose save failed transiently so subsequent renewals
+	// keep retrying persistence until durable. Protected by mu.
+	savePending bool
 	// refused is the token having been refused by Home Assistant on the last word from it (a REST
 	// 401, a websocket auth_invalid), and cleared by any word it took. A device whose stored token
 	// was revoked otherwise looks the same as one whose Home Assistant has not come up yet (#706).
@@ -130,7 +137,7 @@ func (c *Client) Set(url, token string) error {
 	c.mu.Lock()
 	was := c.acc
 	c.acc = access{URL: url, Token: token}
-	c.signedOut, c.refused = false, false
+	c.signedOut, c.refused, c.savePending = false, false, false
 	c.mu.Unlock()
 	if err := c.save(); err != nil {
 		return err
@@ -139,8 +146,12 @@ func (c *Client) Set(url, token string) error {
 	return nil
 }
 
-// save writes the access as it is now.
+// save writes the access as it is now, serialized against Close() and synced through the parent
+// directory so rotated refresh tokens survive a power cut.
 func (c *Client) save() error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
 	c.mu.Lock()
 	b, _ := json.Marshal(c.acc)
 	closed := c.closed
@@ -148,7 +159,8 @@ func (c *Client) save() error {
 	if closed {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(Path), 0o755); err != nil {
+	dir := filepath.Dir(Path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	// Written beside it and renamed over it, so a power cut mid-write leaves the old file, not half of
@@ -156,6 +168,11 @@ func (c *Client) save() error {
 	tmp := Path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	_, err = f.Write(b)
@@ -169,7 +186,30 @@ func (c *Client) save() error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, Path)
+	c.mu.Lock()
+	closed = c.closed
+	c.mu.Unlock()
+	if closed {
+		_ = os.Remove(tmp)
+		return nil
+	}
+	if err := os.Rename(tmp, Path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // clean takes out what a copy and paste carries along without anyone seeing it: spaces and line ends,

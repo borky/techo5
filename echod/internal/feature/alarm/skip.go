@@ -232,7 +232,11 @@ func (a *Alarms) leaveOut(token SkipToken, now func() time.Time) error {
 	a.editMu.Unlock()
 
 	slog.Info("alarm occurrence left out", "id", token.ID, "at", token.At.Format(time.RFC3339))
-	a.poke()
+	if a.touchAliveIfArmed() {
+		a.pokeSynced()
+	} else {
+		a.poke()
+	}
 	a.Changed.Emit(struct{}{})
 	return nil
 }

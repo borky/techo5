@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,6 +20,8 @@ type signinHA struct {
 	srv                 *httptest.Server
 	mu                  sync.Mutex
 	access              string // the access token it takes now
+	refresh             string // refresh token accepted now
+	rotateTo            string // if non-empty, returned as refresh_token on the next refresh
 	renewals, revokes   atomic.Int32
 	refuse, expireFirst bool
 	revoked             []string
@@ -26,7 +29,7 @@ type signinHA struct {
 }
 
 func newSigninHA(t *testing.T) *signinHA {
-	h := &signinHA{access: "access-1"}
+	h := &signinHA{access: "access-1", refresh: "refresh-1"}
 	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth/token":
@@ -45,10 +48,10 @@ func newSigninHA(t *testing.T) *signinHA {
 				if h.expireFirst {
 					in = 1 // runs out at once, inside renewAhead
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": h.access, "refresh_token": "refresh-1",
+				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": h.access, "refresh_token": h.refresh,
 					"expires_in": in, "token_type": "Bearer"})
 			case "refresh_token":
-				if h.refuse || r.PostFormValue("refresh_token") != "refresh-1" {
+				if h.refuse || r.PostFormValue("refresh_token") != h.refresh {
 					w.WriteHeader(http.StatusBadRequest)
 					_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
 					return
@@ -56,7 +59,13 @@ func newSigninHA(t *testing.T) *signinHA {
 				n := h.renewals.Add(1)
 				time.Sleep(20 * time.Millisecond) // long enough for the other callers to queue behind it
 				h.access = "access-" + string(rune('1'+n))
-				_ = json.NewEncoder(w).Encode(map[string]any{"access_token": h.access, "expires_in": 1800})
+				reply := map[string]any{"access_token": h.access, "expires_in": 1800}
+				if h.rotateTo != "" {
+					h.refresh = h.rotateTo
+					reply["refresh_token"] = h.refresh
+					h.rotateTo = ""
+				}
+				_ = json.NewEncoder(w).Encode(reply)
 			}
 		case "/auth/revoke":
 			_ = r.ParseForm()
@@ -230,5 +239,154 @@ func TestCheckAddress(t *testing.T) {
 		if _, err := CheckAddress(raw); (err == nil) != ok {
 			t.Errorf("%q: accepted %v, want %v", raw, err == nil, ok)
 		}
+	}
+}
+
+// Routine access-token renewals stay in memory without rewriting hass.json; an expired stored access
+// token still reports Ready() and renews after a restart; a rotated refresh_token persists at once.
+func TestSignInRenewalKeepsAccessTokenInRAMAndPersistsRotatedRefresh(t *testing.T) {
+	h := newSigninHA(t)
+	h.expireFirst = true
+	c := signinClient(t)
+	if err := c.SignIn(context.Background(), h.srv.URL, "http://dev:8181/", "the-code"); err != nil {
+		t.Fatal(err)
+	}
+	beforeBytes, err := os.ReadFile(Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(Path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First request triggers an access-token renewal (same refresh token): hass.json must NOT be rewritten.
+	if _, err := c.State("light.x"); err != nil {
+		t.Fatalf("renewed request: %v", err)
+	}
+	if h.renewals.Load() != 1 {
+		t.Fatalf("renewals = %d, want 1", h.renewals.Load())
+	}
+	afterInfo, err := os.Stat(Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterBytes, err := os.ReadFile(Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterInfo.ModTime().Equal(beforeInfo.ModTime()) || string(afterBytes) != string(beforeBytes) {
+		t.Fatalf("routine OAuth renewal rewrote hass.json (mtime %v -> %v)", beforeInfo.ModTime(), afterInfo.ModTime())
+	}
+
+	// Simulate restart with the original expired access token still on disk: Ready() stays true and
+	// the next request renews in memory seamlessly.
+	once, shared = sync.Once{}, nil
+	t.Cleanup(func() { once, shared = sync.Once{}, nil })
+	re := Get()
+	if !re.Ready() || !re.SignedIn() {
+		t.Fatalf("after restart: ready=%v signedIn=%v, want true/true", re.Ready(), re.SignedIn())
+	}
+	if _, err := re.State("light.x"); err != nil {
+		t.Fatalf("request after restart with expired stored access token: %v", err)
+	}
+	if h.renewals.Load() != 2 {
+		t.Fatalf("renewals after restart = %d, want 2", h.renewals.Load())
+	}
+
+	// Now Home Assistant rotates the refresh_token: hass.json MUST be persisted immediately.
+	h.mu.Lock()
+	h.rotateTo = "refresh-2"
+	h.access = "force-401"
+	h.mu.Unlock()
+	if _, err := re.State("light.x"); err != nil {
+		t.Fatalf("request with rotated refresh token: %v", err)
+	}
+	rotatedBytes, err := os.ReadFile(Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rotatedBytes), `"refresh-2"`) {
+		t.Fatalf("rotated refresh token was not persisted to hass.json: %s", rotatedBytes)
+	}
+}
+
+// If saving a rotated refresh token fails transiently, subsequent non-rotating renewals keep
+// retrying persistence until hass.json is updated on disk, non-admin status survives rotation, and
+// Close() serialized with save() never resurrects a deleted credential file.
+func TestSignInRotationRetriesFailedSavePreservesAdminAndRespectsClose(t *testing.T) {
+	h := newSigninHA(t)
+	c := signinClient(t)
+	if err := c.SignIn(context.Background(), h.srv.URL, "http://dev:8181/", "the-code"); err != nil {
+		t.Fatal(err)
+	}
+	// Remember that this signed-in user is not an administrator before rotation.
+	c.mu.Lock()
+	accBefore := c.acc
+	c.mu.Unlock()
+	c.learnAdmin(accBefore, false)
+	if !c.isNotAdmin(accBefore) {
+		t.Fatal("expected non-admin status to be remembered before rotation")
+	}
+
+	// Block save() by placing a directory at Path+".tmp", then trigger a rotating renewal.
+	tmpBlocker := Path + ".tmp"
+	if err := os.Mkdir(tmpBlocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.rotateTo = "refresh-2"
+	h.access = "force-401-a"
+	h.mu.Unlock()
+	if _, err := c.State("light.x"); err != nil {
+		t.Fatalf("request during transient save failure: %v", err)
+	}
+	// On disk still has refresh-1 because save failed, while memory has refresh-2 and savePending=true.
+	bFail, _ := os.ReadFile(Path)
+	if strings.Contains(string(bFail), `"refresh-2"`) {
+		t.Fatalf("expected save failure to leave refresh-1 on disk, got %s", bFail)
+	}
+	// Non-admin status must carry over to the rotated refresh token.
+	c.mu.Lock()
+	accRotated := c.acc
+	c.mu.Unlock()
+	if !c.isNotAdmin(accRotated) {
+		t.Fatal("non-admin status was lost across refresh-token rotation")
+	}
+
+	// Unblock save() and perform an ordinary (non-rotating) renewal: pending rotation MUST now persist.
+	if err := os.Remove(tmpBlocker); err != nil {
+		t.Fatal(err)
+	}
+	h.mu.Lock()
+	h.access = "force-401-b"
+	h.mu.Unlock()
+	if _, err := c.State("light.x"); err != nil {
+		t.Fatalf("ordinary renewal after transient failure: %v", err)
+	}
+	once, shared = sync.Once{}, nil
+	t.Cleanup(func() { once, shared = sync.Once{}, nil })
+	re := Get()
+	re.mu.Lock()
+	gotRefresh := re.acc.Refresh
+	re.mu.Unlock()
+	if gotRefresh != "refresh-2" {
+		t.Fatalf("reloaded refresh = %q, want refresh-2 after retry persistence", gotRefresh)
+	}
+
+	// Close() followed by removing hass.json must never let a subsequent save() recreate the file.
+	re.Close()
+	if err := os.Remove(Path); err != nil {
+		t.Fatal(err)
+	}
+	if err := re.save(); err != nil {
+		t.Fatalf("save after Close returned error: %v", err)
+	}
+	if _, err := os.Stat(Path); !os.IsNotExist(err) {
+		t.Fatalf("save() resurrected removed hass.json after Close() (err=%v)", err)
 	}
 }

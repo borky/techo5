@@ -75,8 +75,9 @@ type Feature struct {
 	cover     coverDetector
 	lastRoom  time.Time // when the room detector last took a frame: it wants about two a second
 	skip      int       // frames still to pass over: the camera's first ones, after a start
-	hushUntil time.Time // the device's own light changing (Hush): frames until then are not compared
-	passed    passStats // the looks passed over while nobody is near, for the log (passover.go)
+	hushUntil    time.Time  // the device's own light changing (Hush): frames until then are not compared
+	passed       passStats  // the looks passed over while nobody is near, for the log (passover.go)
+	passedRollup passRollup // 15-minute persistent rollup of worth-logging minutes (passover.go)
 }
 
 var (
@@ -349,6 +350,7 @@ func (f *Feature) watchFor(ctx context.Context, release func()) {
 	f.cover, f.lastRoom = coverDetector{}, time.Time{}
 	f.skip = startFrames
 	f.passed.reset()
+	f.passedRollup.reset()
 	f.mu.Unlock()
 	slog.Info("presence: watching")
 	defer func() {
@@ -428,6 +430,7 @@ func (f *Feature) take(g []uint8, at time.Time) {
 	switch {
 	case moved && !was:
 		f.passed.reset() // seen: nothing passed over to explain
+		f.passedRollup.reset()
 	case !was:
 		l := f.det.last
 		f.passed.add(at, l, l.kind == lookCounted && l.patch >= f.det.need())
@@ -450,15 +453,22 @@ func (f *Feature) expire(now time.Time) {
 	}
 	need := f.det.need()
 	p, worth := f.passed.due(now, need)
+	if worth {
+		f.passedRollup.add(now, p)
+	}
+	rollup, rollupDue := f.passedRollup.due(now)
 	var raised int
 	var bar, top float64
-	if worth {
+	if worth || rollupDue {
 		bar = f.det.bar()
 		raised, top = f.det.raised()
 	}
 	f.mu.Unlock()
 	if worth {
 		logPassed(p, need, bar, raised, top)
+	}
+	if rollupDue {
+		logPassedSummary(rollup, need, bar, raised, top)
 	}
 	if gone {
 		slog.Info("presence: nobody near")

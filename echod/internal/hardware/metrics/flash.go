@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -103,6 +104,7 @@ var (
 var (
 	flashTrimMu     sync.Mutex
 	flashTrimLoaded bool
+	flashTrimWarned bool
 	flashTrimming   int // trims running (WithFlashTrim), whose bytes are not in flashTrimmed yet
 	flashTrimmed    uint64
 	flashFloor      = map[string]uint64{}
@@ -145,27 +147,30 @@ func loadFlashTrimLocked() {
 }
 
 // saveFlashTrimLocked writes the current boot ID and flashTrimmed to flashTrimPath so a daemon
-// restart within the same boot keeps the offset. Errors are ignored because /run may be unavailable
-// or read-only in tests and non-Linux environments. Caller holds flashTrimMu.
-func saveFlashTrimLocked() {
+// restart within the same boot keeps the offset. Returns the failing step name and error so the
+// caller can emit a bounded warning without holding flashTrimMu. Caller holds flashTrimMu.
+func saveFlashTrimLocked() (string, error) {
 	if flashTrimPath == "" {
-		return
+		return "", nil
 	}
 	bootID := currentBootID()
 	if bootID == "" {
-		return
+		return "boot_id", nil
 	}
 	if err := os.MkdirAll(filepath.Dir(flashTrimPath), 0o755); err != nil {
-		return
+		return "mkdir", err
 	}
 	tmp := flashTrimPath + ".tmp"
 	body := []byte(bootID + " " + strconv.FormatUint(flashTrimmed, 10) + "\n")
 	if err := os.WriteFile(tmp, body, 0o644); err != nil {
-		return
+		return "write", err
 	}
 	if err := os.Rename(tmp, flashTrimPath); err != nil {
 		_ = os.Remove(tmp)
+		return "rename", err
 	}
+	flashTrimWarned = false
+	return "", nil
 }
 
 // WithFlashTrim runs fn, a trim, and adds the bytes it reports to the trimmed-since-boot offset.
@@ -179,12 +184,27 @@ func WithFlashTrim(fn func() (uint64, error)) (uint64, error) {
 	flashTrimming++
 	flashTrimMu.Unlock()
 	n, err := fn()
+	var (
+		warnStep string
+		warnErr  error
+		warnPath string
+	)
 	flashTrimMu.Lock()
-	defer flashTrimMu.Unlock()
 	flashTrimming--
 	if err == nil && n > 0 {
 		flashTrimmed += n
-		saveFlashTrimLocked()
+		if step, serr := saveFlashTrimLocked(); step != "" && !flashTrimWarned {
+			flashTrimWarned = true
+			warnStep, warnErr, warnPath = step, serr, flashTrimPath
+		}
+	}
+	flashTrimMu.Unlock()
+	if warnStep != "" {
+		if warnErr != nil {
+			slog.Warn("metrics: saving flash trim offset failed", "step", warnStep, "path", warnPath, "err", warnErr)
+		} else {
+			slog.Warn("metrics: saving flash trim offset failed", "step", warnStep, "path", warnPath)
+		}
 	}
 	return n, err
 }

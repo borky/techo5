@@ -400,3 +400,123 @@ func TestMaintenanceLastTrimRoundTrips(t *testing.T) {
 		t.Errorf("LastTrim = %v (%v), want %v UTC", got, got.Location(), at.UTC())
 	}
 }
+
+// No-op updates whose serialized bytes match what is durably on disk skip rewriting state.json,
+// while real changes, missing files, and files with unsafe permissions still rewrite cleanly.
+func TestUnchangedUpdateSkipsDiskWriteAndRecoversMissingOrBadMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	st, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Set().Speaker().Volume(6); err != nil {
+		t.Fatal(err)
+	}
+	markPast := func() time.Time {
+		past := time.Now().Add(-time.Hour).Truncate(time.Second)
+		if err := os.Chtimes(path, past, past); err != nil {
+			t.Fatal(err)
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.ModTime()
+	}
+
+	// Same value via Set and via HoldWrites (change then revert): must skip rewriting disk.
+	before := markPast()
+	if err := st.Set().Speaker().Volume(6); err != nil {
+		t.Fatal(err)
+	}
+	release := st.HoldWrites()
+	if err := st.Set().Speaker().Volume(9); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Set().Speaker().Volume(6); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if fi, err := os.Stat(path); err != nil || !fi.ModTime().Equal(before) {
+		t.Fatalf("no-op update rewrote state.json (err=%v mtime=%v vs %v)", err, fi.ModTime(), before)
+	}
+
+	// Reload and save once so the file is in withUnknown's canonical map-sorted key order, then
+	// verify a subsequent fresh Load skips immediate no-op writes too.
+	canonical, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := canonical.Set().Speaker().Volume(6); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before = markPast()
+	if err := reloaded.Set().Speaker().Volume(6); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(path); err != nil || !fi.ModTime().Equal(before) {
+		t.Fatalf("reloaded store rewrote state.json on no-op update")
+	}
+
+	// Unsafe permissions (0644) must NOT skip: write re-establishes 0600.
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.Set().Speaker().Volume(6); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("after unsafe-mode rewrite: mode = %v (err %v), want 0600", fi.Mode().Perm(), err)
+	}
+
+	// Missing file must NOT skip: write recreates state.json.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.Set().Speaker().Volume(6); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("missing state.json was not recreated on no-op update: %v", err)
+	}
+
+	// Same-length external replacement with mode 0600 must NOT falsely hit the cache: both Update
+	// and UpdateChecked must detect the on-disk mismatch and rewrite the true serialized config.
+	realBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := make([]byte, len(realBytes))
+	for i := range tampered {
+		tampered[i] = ' '
+	}
+	if err := os.WriteFile(path, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.UpdateChecked(func(c *Config) error { return nil }); err != nil {
+		t.Fatalf("UpdateChecked after same-length external replacement: %v", err)
+	}
+	restored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(restored) != string(realBytes) {
+		t.Fatalf("UpdateChecked accepted tampered same-length 0600 file instead of rewriting it")
+	}
+
+	// Real change rewrites and persists the new value.
+	if err := reloaded.Set().Speaker().Volume(8); err != nil {
+		t.Fatal(err)
+	}
+	check, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := check.Get().Speaker.Volume; got != 8 {
+		t.Fatalf("volume after real update = %d, want 8", got)
+	}
+}

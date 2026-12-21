@@ -43,6 +43,11 @@ type source struct {
 	// deleted, their moment behind them included (skip.go), so a search may have to step over
 	// several.
 	skips []time.Time
+
+	// armedAt is the durable lower bound committed with this alarm or group in state.json: recovery
+	// never treats occurrences at or before armedAt as missed, even if power failed before alive
+	// could be refreshed.
+	armedAt time.Time
 }
 
 // next is the first time at or after from that s rings, and false if it never will again. An
@@ -113,11 +118,22 @@ func skipMoments(skipped []config.Skip, id string) []time.Time {
 // when NTP set it, rings what it missed only if it missed it by this little.
 const stale = 10 * time.Minute
 
-// due is the sources that ring in (last, now]: the window since the scheduler last looked.
+// due is the sources that ring in (last, now]: the window since the scheduler last looked,
+// respecting each source's durable armedAt boundary so an alarm newly armed or re-enabled inside
+// (last, now] (or concurrently right around now) cannot fire for an occurrence from before it was
+// armed. An armedAt far in the future of now (beyond stale) indicates a backward clock correction
+// rather than a same-tick arming event and does not silence future alarms.
 func due(sources []source, last, now time.Time) []source {
 	var out []source
 	for _, s := range sources {
-		at, ok := s.next(last.Add(time.Nanosecond))
+		from := last
+		if !s.armedAt.IsZero() && s.armedAt.After(from) && !s.armedAt.After(now.Add(stale)) {
+			from = s.armedAt
+		}
+		if !from.Before(now) {
+			continue
+		}
+		at, ok := s.next(from.In(now.Location()).Add(time.Nanosecond))
 		if !ok || at.After(now) || now.Sub(at) > stale {
 			continue
 		}

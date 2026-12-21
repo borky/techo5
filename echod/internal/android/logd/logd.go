@@ -165,7 +165,7 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if h.fallback != nil {
+	if h.fallback != nil && persistFallback(h.attrs, r) {
 		fmt.Fprintf(h.fallback, "%s %s\n", Letter(r.Level), line)
 		if r.Level >= slog.LevelWarn {
 			warned()
@@ -175,6 +175,39 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 		return nil
 	}
 	return h.conn.write(Priority(r.Level), line)
+}
+
+// persistFallback reports whether a log record should be written to the persistent fallback file
+// on flash. Warnings and errors are always persisted; routine high-frequency info chatter stays in
+// the live RAM log, Home Assistant stream, and logcat without wearing the eMMC.
+func persistFallback(handlerAttrs []slog.Attr, r slog.Record) bool {
+	if r.Level >= slog.LevelWarn {
+		return true
+	}
+	switch r.Message {
+	case "echo cancellation running",
+		"echo cancellation idle",
+		"mic leveler: echo canceling ended",
+		"presence: passing over looks":
+		return false
+	case "touch":
+		for _, a := range handlerAttrs {
+			if a.Key == "update dismissed" {
+				return true
+			}
+		}
+		keep := false
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == "update dismissed" {
+				keep = true
+				return false
+			}
+			return true
+		})
+		return keep
+	default:
+		return true
+	}
 }
 
 func appendAttr(b *strings.Builder, group string, a slog.Attr) {

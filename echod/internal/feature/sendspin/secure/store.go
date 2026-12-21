@@ -35,6 +35,14 @@ type Store struct {
 
 	// spokeSaved is when an entry for a server that spoke encrypted was last written for its own sake.
 	spokeSaved time.Time
+
+	// tsSaved is the store-wide timestamp of the last disk commit that persisted Used/Seen timestamps,
+	// usedDirty tracks whether any in-memory Record.Used was updated since the last save, and secDirty
+	// tracks whether a security-relevant mutation failed to save so subsequent handshakes retry
+	// persistence immediately instead of hitting timestamp coalescing.
+	tsSaved   time.Time
+	usedDirty bool
+	secDirty  bool
 }
 
 // now is the clock; a variable, for tests.
@@ -107,6 +115,16 @@ func Open(path string) (*Store, error) {
 		}
 		if len(s.file.PrivateKey) != keySize || len(s.file.PairingPSK) != keySize {
 			return nil, errors.New("sendspin keys: a key of the wrong size")
+		}
+		for _, r := range s.file.Records {
+			if r.Used.After(s.tsSaved) {
+				s.tsSaved = r.Used
+			}
+		}
+		for _, e := range s.file.Encrypted {
+			if e.Seen.After(s.tsSaved) {
+				s.tsSaved = e.Seen
+			}
 		}
 	}
 	if s.pub, err = publicKey(s.file.PrivateKey); err != nil {
@@ -207,18 +225,28 @@ func (s *Store) remember(serverID string, psk []byte) error {
 		}
 		s.file.Records = slices.Delete(s.file.Records, oldest, oldest+1)
 	}
-	s.file.Records = append(s.file.Records, record{ServerID: serverID, PSK: psk, Used: time.Now().UTC()})
+	s.file.Records = append(s.file.Records, record{ServerID: serverID, PSK: psk, Used: now().UTC()})
 	return s.save()
 }
 
-// used marks a server's record as just used, for eviction. A failed write costs only the order.
+// used marks a server's record as just used in memory for LRU eviction. Disk persistence is
+// deferred into the accompanying SpokeEncrypted transaction (capped store-wide to seenRefresh for
+// timestamp-only refreshes) so a single handshake never writes twice and reconnect storms stay off
+// flash.
 func (s *Store) used(serverID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.file.Records {
 		if s.file.Records[i].ServerID == serverID {
-			s.file.Records[i].Used = time.Now().UTC()
-			_ = s.save()
+			r := &s.file.Records[i]
+			t := now().UTC()
+			if !clockSet(t) && clockSet(r.Used) {
+				return
+			}
+			r.Used = t
+			if len(s.file.Records) > 1 {
+				s.usedDirty = true
+			}
 			return
 		}
 	}
@@ -249,9 +277,38 @@ func (s *Store) SpokeEncrypted(peer, serverID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := now().UTC()
-	for _, e := range s.file.Encrypted {
-		if e.Peer == peer && e.ServerID == serverID && e.Failing.IsZero() && t.Sub(e.Seen) < seenRefresh {
-			return nil // nothing that matters has changed
+	for i := range s.file.Encrypted {
+		e := &s.file.Encrypted[i]
+		if e.Peer == peer && e.ServerID == serverID && e.Failing.IsZero() {
+			if s.secDirty {
+				// Retry an earlier failed security-relevant save immediately instead of coalescing.
+				if !s.pairedLocked(serverID) && !s.spokeSaved.IsZero() && t.Sub(s.spokeSaved) < spokeEvery {
+					return nil
+				}
+				if t.Sub(e.Seen) >= seenRefresh {
+					e.Seen = t
+				}
+				s.spokeSaved = t
+				return s.save()
+			}
+			// Pure timestamp-only refresh: update Seen in memory when stale, and commit at most
+			// once per seenRefresh store-wide (combining Seen and pending Used eviction updates into
+			// one write).
+			seenStale := t.Sub(e.Seen) >= seenRefresh
+			if seenStale {
+				e.Seen = t
+			}
+			if !seenStale && !s.usedDirty {
+				return nil
+			}
+			if !s.tsSaved.IsZero() && t.Sub(s.tsSaved) < seenRefresh {
+				return nil
+			}
+			if !s.pairedLocked(serverID) && !s.spokeSaved.IsZero() && t.Sub(s.spokeSaved) < spokeEvery {
+				return nil
+			}
+			s.spokeSaved = t
+			return s.save()
 		}
 	}
 	s.file.Encrypted = slices.DeleteFunc(s.file.Encrypted, func(e spoke) bool {
@@ -268,7 +325,11 @@ func (s *Store) SpokeEncrypted(peer, serverID string) error {
 		return nil
 	}
 	s.spokeSaved = t
-	return s.save()
+	if err := s.save(); err != nil {
+		s.secDirty = true
+		return err
+	}
+	return nil
 }
 
 // evict drops the entry seen longest ago that may go: not a paired server's, and, unless anyway, not one
@@ -318,7 +379,9 @@ func (s *Store) HungUp(peer string) (failingSince time.Time, spoken bool) {
 		}
 		if e.Failing.IsZero() || !clockSet(e.Failing) {
 			e.Failing = t
-			_ = s.save() // a failed write only starts the count again after a restart
+			if err := s.save(); err != nil {
+				s.secDirty = true
+			}
 		}
 		return e.Failing, true
 	}
@@ -369,5 +432,11 @@ func (s *Store) save() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), s.path)
+	if err := os.Rename(tmp.Name(), s.path); err != nil {
+		return err
+	}
+	s.tsSaved = now().UTC()
+	s.usedDirty = false
+	s.secDirty = false
+	return nil
 }

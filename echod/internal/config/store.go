@@ -1,10 +1,12 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -198,6 +200,10 @@ type Store struct {
 	// whether it did, for the last release to write.
 	held  int
 	dirty bool
+
+	// savedBytes is the exact serialized file bytes last known to be durably on disk, so no-op
+	// updates skip rewriting and fsyncing state.json.
+	savedBytes []byte
 }
 
 // Load reads the file over the defaults, so a key the file does not mention keeps the value it was
@@ -230,6 +236,7 @@ func Load(path string) (*Store, error) {
 	st.c.migrateSlideshowArt()
 
 	st.readable = true
+	st.savedBytes = bytes.Clone(b)
 	return st, nil
 }
 
@@ -248,6 +255,8 @@ func (st *Store) Get() Config {
 	c.Alarms.Follow = slices.Clone(st.c.Alarms.Follow)
 	c.Alarms.Snoozed = slices.Clone(st.c.Alarms.Snoozed)
 	c.Alarms.Skipped = slices.Clone(st.c.Alarms.Skipped)
+	c.Alarms.ArmedSince = maps.Clone(st.c.Alarms.ArmedSince)
+	c.Alarms.HelperArmedSince = maps.Clone(st.c.Alarms.HelperArmedSince)
 	if h := st.c.Alarms.Held; h != nil {
 		held := *h
 		c.Alarms.Held = &held
@@ -273,6 +282,25 @@ func (st *Store) started(d Device) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.c.Device = d
+}
+
+// UpdateImmediate applies a change and writes the file immediately, bypassing any active
+// HoldWrites (taking held changes along with it). Used for critical mutations such as arming or
+// changing alarms that must not wait on an unrelated UI stepper hold.
+func (st *Store) UpdateImmediate(f func(*Config)) error {
+	var was, now, wasBrain, nowBrain, wasCountry, nowCountry string
+	err := func() error {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		was, wasBrain, wasCountry = st.c.Screen.Language, st.c.Brain.Language, st.c.Home.Place.Country
+		defer func() { now, nowBrain, nowCountry = st.c.Screen.Language, st.c.Brain.Language, st.c.Home.Place.Country }()
+		f(&st.c)
+		return st.write()
+	}()
+	st.languageChanged(was, now)
+	st.brainLanguageChanged(wasBrain, nowBrain)
+	st.placeCountryChanged(wasCountry, nowCountry)
+	return err
 }
 
 // Update applies a change and writes the file. A change the file could not take still holds in
@@ -516,6 +544,16 @@ func (st *Store) write() error {
 	}
 	b = append(b, '\n')
 
+	if st.savedBytes != nil && bytes.Equal(b, st.savedBytes) {
+		if fi, err := os.Lstat(st.path); err == nil && fi.Mode().IsRegular() && fi.Size() == int64(len(b)) &&
+			(runtime.GOOS == "windows" || fi.Mode().Perm() == 0o600) {
+			if disk, err := os.ReadFile(st.path); err == nil && bytes.Equal(disk, b) {
+				st.dirty = false
+				return nil
+			}
+		}
+	}
+
 	dir := filepath.Dir(st.path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -551,15 +589,19 @@ func (st *Store) write() error {
 	st.dirty = false // what HoldWrites held is in the file now too
 
 	if runtime.GOOS == "windows" {
+		st.savedBytes = b
 		return nil // directories cannot be synced there, and the rename is already durable enough
 	}
 	d, err := os.Open(dir)
 	if err != nil {
+		st.savedBytes = nil
 		return afterRename{err}
 	}
 	defer func() { _ = d.Close() }()
 	if err := d.Sync(); err != nil {
+		st.savedBytes = nil
 		return afterRename{err}
 	}
+	st.savedBytes = b
 	return nil
 }

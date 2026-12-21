@@ -1,10 +1,14 @@
 package metrics
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -118,19 +122,19 @@ func TestFlashReadingsWithNothingToRead(t *testing.T) {
 func resetFlashTrim(t *testing.T) {
 	t.Helper()
 	flashTrimMu.Lock()
-	oldLoaded, oldTrimming := flashTrimLoaded, flashTrimming
+	oldLoaded, oldWarned, oldTrimming := flashTrimLoaded, flashTrimWarned, flashTrimming
 	oldTrimmed := flashTrimmed
 	oldFloor := flashFloor
 	oldPath := flashTrimPath
 	oldBootID := flashBootIDPath
-	flashTrimLoaded, flashTrimming = false, 0
+	flashTrimLoaded, flashTrimWarned, flashTrimming = false, false, 0
 	flashTrimmed = 0
 	flashFloor = map[string]uint64{}
 	flashTrimPath = filepath.Join(t.TempDir(), "flash-trimmed")
 	flashTrimMu.Unlock()
 	t.Cleanup(func() {
 		flashTrimMu.Lock()
-		flashTrimLoaded, flashTrimming = oldLoaded, oldTrimming
+		flashTrimLoaded, flashTrimWarned, flashTrimming = oldLoaded, oldWarned, oldTrimming
 		flashTrimmed = oldTrimmed
 		flashFloor = oldFloor
 		flashTrimPath = oldPath
@@ -336,4 +340,134 @@ func TestFlashWrittenDuringATrim(t *testing.T) {
 	if got := r.FlashWritten("mmcblk0"); got != known(float64(before*512)) {
 		t.Errorf("after the trim = %+v, want %v", got, float64(before*512))
 	}
+}
+
+// Failing to persist the trim offset emits one bounded warning identifying the failing step without
+// failing WithFlashTrim or losing the in-memory offset, and re-arms once a save succeeds.
+func TestWithFlashTrimLogsBoundedWarningOnSaveFailure(t *testing.T) {
+	resetFlashTrim(t)
+	var buf bytes.Buffer
+	oldSlog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(oldSlog) })
+
+	flashTrimMu.Lock()
+	flashBootIDPath = filepath.Join(t.TempDir(), "missing-boot-id")
+	flashTrimMu.Unlock()
+
+	// Two consecutive failures emit only one warning while keeping both trims in memory.
+	recordFlashTrim(t, 2<<20)
+	recordFlashTrim(t, 2<<20)
+	if n := strings.Count(buf.String(), "saving flash trim offset failed"); n != 1 {
+		t.Fatalf("got %d warnings for 2 consecutive save failures, want 1:\n%s", n, buf.String())
+	}
+	if !strings.Contains(buf.String(), "step=boot_id") {
+		t.Fatalf("warning missing failing step:\n%s", buf.String())
+	}
+	r := fakeSys(t, map[string]string{"sys/block/mmcblk0/stat": statLine(11, 16384)}) // 8 MiB raw
+	if got := r.FlashWritten("mmcblk0"); got != known(4<<20) {
+		t.Fatalf("in-memory offset lost after save failure: got %+v, want 4 MiB", got)
+	}
+
+	// Recover with a valid boot_id, then break mkdir so a new failure streak warns once again.
+	bootFile := filepath.Join(t.TempDir(), "boot_id")
+	if err := os.WriteFile(bootFile, []byte("boot-ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	flashTrimMu.Lock()
+	flashBootIDPath = bootFile
+	flashTrimMu.Unlock()
+	recordFlashTrim(t, 1<<20)
+
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	flashTrimMu.Lock()
+	flashTrimPath = filepath.Join(blocker, "sub", "flash-trimmed")
+	flashTrimMu.Unlock()
+	recordFlashTrim(t, 1<<20)
+	if n := strings.Count(buf.String(), "saving flash trim offset failed"); n != 2 {
+		t.Fatalf("expected 2nd warning after recovery + new mkdir failure, got %d:\n%s", n, buf.String())
+	}
+	if !strings.Contains(buf.String(), "step=mkdir") {
+		t.Fatalf("second warning missing step=mkdir:\n%s", buf.String())
+	}
+
+	// Write failure (directory at .tmp) and rename failure (directory at target), plus proving
+	// slog.Warn runs outside flashTrimMu via a re-entrant handler that calls FlashWritten.
+	dir := t.TempDir()
+	goodPath := filepath.Join(dir, "ok-trimmed")
+	flashTrimMu.Lock()
+	flashTrimPath = goodPath
+	flashTrimMu.Unlock()
+	recordFlashTrim(t, 1<<20) // reset warning latch
+
+	reentered := false
+	reentrantHandler := &reenterMetricsHandler{
+		inner: slog.NewTextHandler(&buf, nil),
+		onLog: func() {
+			_ = r.FlashWritten("mmcblk0") // would deadlock if flashTrimMu were held
+			reentered = true
+		},
+	}
+	slog.SetDefault(slog.New(reentrantHandler))
+
+	// Block write step with a directory at <path>.tmp.
+	tmpDir := filepath.Join(dir, "write-fail.tmp")
+	if err := os.Mkdir(tmpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	flashTrimMu.Lock()
+	flashTrimPath = filepath.Join(dir, "write-fail")
+	flashTrimMu.Unlock()
+	recordFlashTrim(t, 1<<20)
+	if !reentered {
+		t.Fatal("re-entrant handler did not fire on write failure")
+	}
+	if !strings.Contains(buf.String(), "step=write") {
+		t.Fatalf("missing step=write warning:\n%s", buf.String())
+	}
+
+	// Reset latch with a good save, then block rename step with a non-empty directory at target.
+	flashTrimMu.Lock()
+	flashTrimPath = goodPath
+	flashTrimMu.Unlock()
+	recordFlashTrim(t, 1<<20)
+
+	renameTarget := filepath.Join(dir, "rename-fail")
+	if err := os.Mkdir(renameTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(renameTarget, "keep"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	flashTrimMu.Lock()
+	flashTrimPath = renameTarget
+	flashTrimMu.Unlock()
+	recordFlashTrim(t, 1<<20)
+	if !strings.Contains(buf.String(), "step=rename") {
+		t.Fatalf("missing step=rename warning:\n%s", buf.String())
+	}
+}
+
+type reenterMetricsHandler struct {
+	inner slog.Handler
+	onLog func()
+}
+
+func (h *reenterMetricsHandler) Enabled(ctx context.Context, l slog.Level) bool {
+	return h.inner.Enabled(ctx, l)
+}
+func (h *reenterMetricsHandler) Handle(ctx context.Context, r slog.Record) error {
+	if h.onLog != nil {
+		h.onLog()
+	}
+	return h.inner.Handle(ctx, r)
+}
+func (h *reenterMetricsHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &reenterMetricsHandler{inner: h.inner.WithAttrs(attrs), onLog: h.onLog}
+}
+func (h *reenterMetricsHandler) WithGroup(name string) slog.Handler {
+	return &reenterMetricsHandler{inner: h.inner.WithGroup(name), onLog: h.onLog}
 }

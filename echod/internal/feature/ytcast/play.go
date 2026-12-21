@@ -61,6 +61,17 @@ type playback struct {
 	lastPhase video.Phase
 	// phones is how many phones the last loungeStatus listed, -1 before one did.
 	phones int
+	// lastLoungeStatus deduplicates unchanged periodic loungeStatus messages so idle polls and
+	// session rebinds do not repeat identical lines to the persistent log.
+	lastLoungeStatus loungeStatusSig
+}
+
+type loungeStatusSig struct {
+	seen   bool
+	phones int
+	match  string
+	ui     string
+	keys   string
 }
 
 // tellEvery is how often the phones are told where a playing video is, between its changes: they move

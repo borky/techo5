@@ -82,7 +82,7 @@ func (c *Client) SignIn(ctx context.Context, base, clientID, code string) error 
 	c.mu.Lock()
 	was := c.acc
 	c.acc = access{URL: base, Token: t.Access, Refresh: t.Refresh, ClientID: clientID, Expires: expiry(t)}
-	c.signedOut, c.refused = false, false
+	c.signedOut, c.refused, c.savePending = false, false, false
 	c.mu.Unlock()
 	if err := c.save(); err != nil {
 		return err
@@ -113,7 +113,7 @@ func (c *Client) Disconnect(ctx context.Context) error {
 	c.mu.Lock()
 	was := c.acc
 	c.acc = access{URL: was.URL}
-	c.signedOut = false
+	c.signedOut, c.savePending = false, false
 	c.mu.Unlock()
 	if was.Refresh != "" {
 		if err := c.revoke(ctx, was); err != nil {
@@ -127,9 +127,12 @@ func (c *Client) Disconnect(ctx context.Context) error {
 // restart, for deleting the device's entry, but nothing is written to the file any more, so a renewal
 // in the meantime cannot put back what leaving removed.
 func (c *Client) Close() {
+	c.saveMu.Lock()
 	c.mu.Lock()
 	c.closed = true
+	c.savePending = false
 	c.mu.Unlock()
+	c.saveMu.Unlock()
 }
 
 // Revoke takes a sign-in back at Home Assistant and keeps the rest, for leaving it (api's leave, a
@@ -208,7 +211,7 @@ func (c *Client) token(ctx context.Context, force bool) (access, error) {
 	if errors.Is(err, errRefused) {
 		c.mu.Lock()
 		c.acc = access{URL: now.URL}
-		c.signedOut = true
+		c.signedOut, c.savePending = true, false
 		c.mu.Unlock()
 		_ = c.save()
 		slog.Warn("hass: Home Assistant refused to renew this device's sign-in; connect it again on the setup page")
@@ -226,11 +229,38 @@ func (c *Client) token(ctx context.Context, force bool) (access, error) {
 	c.mu.Lock()
 	if c.acc.Refresh == now.Refresh {
 		c.acc.Token, c.acc.Expires = t.Access, expiry(t)
+		if t.Refresh != "" && t.Refresh != now.Refresh {
+			oldRefresh := now.Refresh
+			c.acc.Refresh = t.Refresh
+			// Preserve remembered admin / non-admin status for the same authenticated identity across
+			// refresh-token rotation so non-admin REST calls are not re-attempted (#796).
+			if c.admin == oldRefresh {
+				c.admin = t.Refresh
+			}
+			if c.notAdmin == oldRefresh {
+				c.notAdmin = t.Refresh
+			}
+			c.savePending = true
+		}
 	}
+	needSave := c.savePending && !c.closed
+	savedRefresh := c.acc.Refresh
 	now = c.acc
 	c.mu.Unlock()
-	if err := c.save(); err != nil {
-		slog.Warn("hass: saving the renewed sign-in failed; it serves until the next restart", "err", err)
+	// Short-lived access tokens renew every ~30 minutes; keep routine renewals in memory to avoid
+	// ~50 flash writes/day, persisting only when Home Assistant rotates the refresh token (and
+	// retrying on subsequent renewals if a rotation save failed transiently). The initially issued
+	// access token remains on disk for Ready(), and token() renews it after restart.
+	if needSave {
+		if err := c.save(); err != nil {
+			slog.Warn("hass: saving the rotated sign-in failed; will retry on next renewal", "err", err)
+		} else {
+			c.mu.Lock()
+			if c.acc.Refresh == savedRefresh {
+				c.savePending = false
+			}
+			c.mu.Unlock()
+		}
 	}
 	return now, nil
 }

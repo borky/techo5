@@ -4,25 +4,37 @@ package display
 
 import (
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/metrics"
 )
 
 // Fork-only live frame profiler for diagnosing GPU hits, CPU fallbacks, and slow frames on real
 // hardware. Completely inactive (zero allocations, zero logs) unless /tmp/techo5-gpu-prof exists;
 // checked at most once every 2 seconds so toggling over SSH requires no restart.
+//
+// Profiling output is written to a bounded RAM-backed log file under /run/techo5 (active + one
+// rotated .1 file, capped at 2*gpuProfMaxBytes) rather than slog/techo5.log so enabling profiling
+// never wears eMMC flash.
 
-const (
-	gpuProfFlagPath = "/tmp/techo5-gpu-prof"
-	simWeatherPath  = "/tmp/techo5-sim-weather"
+var (
+	gpuProfFlagPath       = "/tmp/techo5-gpu-prof"
+	gpuProfLogPath        = "/run/techo5/gpu-prof.log"
+	gpuProfMaxBytes int64 = 256 << 10
 )
+
+const simWeatherPath = "/tmp/techo5-sim-weather"
 
 var simWeatherState struct {
 	mu        sync.Mutex
@@ -73,6 +85,159 @@ type gpuProfState struct {
 	ovMisses     int
 	ovPaintMaxUs int64
 	paths        map[string]int
+
+	logFile   *os.File
+	logPath   string
+	logBytes  int64
+	logWarned bool
+}
+
+func (p *gpuProfState) closeLog() {
+	if p.logFile != nil {
+		_ = p.logFile.Close()
+		p.logFile = nil
+		p.logPath = ""
+		p.logBytes = 0
+	}
+}
+
+func (p *gpuProfState) sanitizeRotatedLog(rot string) {
+	if _, err := os.Lstat(rot); err != nil {
+		return
+	}
+	f, err := openGPUProfFileNoFollow(rot)
+	if err != nil {
+		return
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return
+	}
+	bad := false
+	if err := f.Chmod(0o600); err != nil {
+		bad = true
+	}
+	if gpuProfMaxBytes > 0 && fi.Size() > gpuProfMaxBytes {
+		if err := f.Truncate(0); err != nil {
+			bad = true
+		}
+	}
+	_ = f.Close()
+	if bad {
+		_ = os.Remove(rot)
+	}
+}
+
+func (p *gpuProfState) openLogLocked(truncate bool) error {
+	path := gpuProfLogPath
+	if path == "" {
+		return os.ErrInvalid
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	p.sanitizeRotatedLog(path + ".1")
+	f, err := openGPUProfFileNoFollow(path)
+	if err != nil {
+		return err
+	}
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("refusing non-regular profiler log %s", path)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	size := fi.Size()
+	// Truncate only after descriptor validation, and cap pre-existing oversized files in place so
+	// they can never become an oversized .1 archive on rotation.
+	if truncate || (gpuProfMaxBytes > 0 && size > gpuProfMaxBytes) {
+		if err := f.Truncate(0); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			_ = f.Close()
+			return err
+		}
+		size = 0
+	}
+	p.logFile = f
+	p.logPath = path
+	p.logBytes = size
+	return nil
+}
+
+func capProfLine(line string, limit int64) string {
+	if limit <= 0 || int64(len(line)) <= limit {
+		return line
+	}
+	if limit == 1 {
+		return "\n"
+	}
+	return strings.ToValidUTF8(line[:limit-1], "") + "\n"
+}
+
+func (p *gpuProfState) writeLine(msg string, args ...any) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[%8.2f] %s", metrics.Uptime(), msg)
+	for i := 0; i+1 < len(args); i += 2 {
+		key := fmt.Sprint(args[i])
+		val := fmt.Sprint(args[i+1])
+		b.WriteByte(' ')
+		b.WriteString(key)
+		b.WriteByte('=')
+		if strings.ContainsAny(val, " \t=\"") || strings.ContainsFunc(val, unicode.IsControl) {
+			b.WriteString(strconv.Quote(val))
+		} else {
+			b.WriteString(val)
+		}
+	}
+	b.WriteByte('\n')
+	line := capProfLine(b.String(), gpuProfMaxBytes)
+
+	if p.logFile != nil && p.logPath != gpuProfLogPath {
+		p.closeLog()
+	}
+	if p.logFile == nil {
+		if err := p.openLogLocked(false); err != nil {
+			if !p.logWarned {
+				p.logWarned = true
+				slog.Warn("gpu-prof: opening RAM log failed", "path", gpuProfLogPath, "err", err)
+			}
+			return
+		}
+		p.logWarned = false
+	}
+	if gpuProfMaxBytes > 0 && p.logBytes > 0 && p.logBytes+int64(len(line)) > gpuProfMaxBytes {
+		path := p.logPath
+		p.closeLog()
+		rot := path + ".1"
+		rotated := false
+		if fi, err := os.Lstat(rot); err != nil || (fi.Mode()&os.ModeSymlink == 0 && !fi.IsDir()) {
+			if err := os.Rename(path, rot); err == nil {
+				rotated = true
+			}
+		}
+		// Whether rename succeeded or we fell back to in-place truncation, reopen through the
+		// validated no-follow descriptor path with truncate=true so active stays strictly <= cap.
+		_ = rotated
+		if err := p.openLogLocked(true); err != nil {
+			return
+		}
+	}
+	n, err := p.logFile.WriteString(line)
+	if err != nil {
+		p.closeLog()
+		return
+	}
+	p.logBytes += int64(n)
 }
 
 func (g *gpuUIState) profActive(now time.Time) bool {
@@ -83,10 +248,15 @@ func (g *gpuUIState) profActive(now time.Time) bool {
 		was := p.enabled
 		p.enabled = err == nil
 		if p.enabled && !was {
+			p.logWarned = false
 			p.resetWindow(now)
-			slog.Info("gpu-prof: enabled", "flag", gpuProfFlagPath)
+			if gpuProfLogPath != "" {
+				p.sanitizeRotatedLog(gpuProfLogPath + ".1")
+			}
+			slog.Info("gpu-prof: enabled", "flag", gpuProfFlagPath, "log", gpuProfLogPath)
 		} else if !p.enabled && was {
 			p.flush(now, nil)
+			p.closeLog()
 			slog.Info("gpu-prof: disabled")
 		}
 	}
@@ -187,7 +357,7 @@ func (p *gpuProfState) flush(now time.Time, dev any) {
 			"vid_av_ms", vs.AVErr.Milliseconds(),
 		)
 	}
-	slog.Info("gpu-prof: summary", args...)
+	p.writeLine("gpu-prof: summary", args...)
 	p.resetWindow(now)
 }
 
@@ -320,7 +490,7 @@ func (g *gpuUIState) profRecordGPU(now time.Time, total time.Duration, path stri
 	if us >= 12000 && (p.lastDetailAt.IsZero() || now.Sub(p.lastDetailAt) >= 120*time.Millisecond) {
 		p.lastDetailAt = now
 		page, flags := gpuProfSceneTag(s)
-		slog.Info("gpu-prof: slow_gpu",
+		p.writeLine("gpu-prof: slow_gpu",
 			"path", path,
 			"total_ms", fmt.Sprintf("%.1f", float64(us)/1000.0),
 			"page", page,
@@ -361,7 +531,7 @@ func (g *gpuUIState) profRecordCPU(now time.Time, total, drawDur, presentDur tim
 		s.showWeather || s.showRadar || s.nowPlaying || s.dashSheetUp()
 	if (us >= 12000 || interactive) && (p.lastDetailAt.IsZero() || now.Sub(p.lastDetailAt) >= 150*time.Millisecond) {
 		p.lastDetailAt = now
-		slog.Info("gpu-prof: cpu_frame",
+		p.writeLine("gpu-prof: cpu_frame",
 			"page", page,
 			"total_ms", fmt.Sprintf("%.1f", float64(us)/1000.0),
 			"draw_ms", fmt.Sprintf("%.1f", float64(dus)/1000.0),

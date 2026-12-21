@@ -594,7 +594,14 @@ func (s *session) handle(m message) {
 			uiFlag = sanitizeConnUI(fl["connectionEventDetails"])
 		}
 		was := s.f.pb.phones
-		slog.Info("ytcast: lounge", "message", m.name, "phones", n, "match", matchStatuses, "ui", uiFlag, "keys", sortedKeys(fl))
+		keys := sortedKeys(fl)
+		sig := loungeStatusSig{seen: true, phones: n, match: matchStatuses, ui: uiFlag, keys: keys}
+		if sig != s.f.pb.lastLoungeStatus || (n > 0 && n != was) {
+			s.f.pb.lastLoungeStatus = sig
+			slog.Info("ytcast: lounge", "message", m.name, "phones", n, "match", matchStatuses, "ui", uiFlag, "keys", keys)
+		} else {
+			slog.Debug("ytcast: lounge", "message", m.name, "phones", n, "match", matchStatuses, "ui", uiFlag, "keys", keys)
+		}
 		s.f.phones(n)
 		if n > 0 && n != was {
 			out := []outgoing{

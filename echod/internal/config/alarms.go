@@ -79,6 +79,20 @@ type Alarms struct {
 	//
 	// Unset until the device first runs with it; see Ring.
 	RingVolume *int `json:"ring_volume,omitempty"`
+
+	// ArmedAt is when alarms were last enabled as a group (AllOff false), committed atomically in
+	// state.json so missed-alarm recovery never scans before that re-enable moment even if power
+	// fails before alive is refreshed.
+	ArmedAt time.Time `json:"armed_at,omitzero"`
+
+	// ArmedSince records per-alarm arming/reschedule moments (keyed by Alarm.ID) in the same
+	// state.json transaction, keeping config.Alarm's value equality unchanged while eliminating the
+	// power-cut window before alive is written.
+	ArmedSince map[string]time.Time `json:"armed_since,omitzero"`
+
+	// HelperArmedSince records per-helper arming moments (keyed by helper entity ID) separately from
+	// ArmedAt so changing followed helpers never shifts any local alarm's or other helper's boundary.
+	HelperArmedSince map[string]time.Time `json:"helper_armed_since,omitzero"`
 }
 
 // Alarm is one alarm set on the device.
@@ -374,6 +388,14 @@ type AlarmsWriter struct{ st *Store }
 // any skipped occurrences for it are dropped, since they are stored by exact moment and no longer
 // match.
 func (w AlarmsWriter) Put(a Alarm) error {
+	_, err := w.PutWithAutoAllOn(a, false)
+	return err
+}
+
+// PutWithAutoAllOn saves alarm a and its durable ArmedSince boundary, and when enableAll is true
+// and a is an enabled non-reminder alarm while AllOff is set, clears AllOff and stamps ArmedAt in
+// the exact same state.json transaction (eliminating any two-write power-cut window).
+func (w AlarmsWriter) PutWithAutoAllOn(a Alarm, enableAll bool) (bool, error) {
 	a.RingOn = slices.Clone(a.RingOn)
 	// A date belongs to a one-off only: an alarm set to repeat keeps none, or setting it back to once
 	// would bring back a day that was chosen for something else.
@@ -382,27 +404,58 @@ func (w AlarmsWriter) Put(a Alarm) error {
 	}
 	// A dated one-off turned back on after its day has gone by is a plain one-off again: kept, its date
 	// is a moment in the past, and the list would show it on while nothing could ever ring it.
-	if at, ok := a.OnDate(); ok && a.On && !at.After(time.Now()) {
+	now := time.Now()
+	if at, ok := a.OnDate(); ok && a.On && !at.After(now) {
 		a.Date = ""
 	}
-	return w.st.Update(func(c *Config) {
+	turnedAllOn := false
+	err := w.st.UpdateImmediate(func(c *Config) {
+		setArmed := func() {
+			if now.Year() < 2025 {
+				return
+			}
+			if c.Alarms.ArmedSince == nil {
+				c.Alarms.ArmedSince = map[string]time.Time{}
+			}
+			c.Alarms.ArmedSince[a.ID] = now.UTC()
+		}
 		if i := slices.IndexFunc(c.Alarms.List, func(x Alarm) bool { return x.ID == a.ID }); i >= 0 {
 			old := c.Alarms.List[i]
+			switch {
+			case !a.On:
+				delete(c.Alarms.ArmedSince, a.ID)
+			case !old.On || old.Hour != a.Hour || old.Minute != a.Minute || old.Days != a.Days || old.Date != a.Date:
+				setArmed()
+			}
 			c.Alarms.List[i] = a
 			if old.Hour != a.Hour || old.Minute != a.Minute {
 				c.Alarms.Skipped = slices.DeleteFunc(c.Alarms.Skipped, func(x Skip) bool { return x.ID == a.ID })
 			}
-			return
+		} else {
+			if a.On {
+				setArmed()
+			} else {
+				delete(c.Alarms.ArmedSince, a.ID)
+			}
+			c.Alarms.List = append(c.Alarms.List, a)
 		}
-		c.Alarms.List = append(c.Alarms.List, a)
+		if enableAll && a.On && !a.Remind && c.Alarms.AllOff {
+			c.Alarms.AllOff = false
+			if now.Year() >= 2025 {
+				c.Alarms.ArmedAt = now.UTC()
+			}
+			turnedAllOn = true
+		}
 	})
+	return turnedAllOn, err
 }
 
 func (w AlarmsWriter) Delete(id string) error {
-	return w.st.Update(func(c *Config) {
+	return w.st.UpdateImmediate(func(c *Config) {
 		c.Alarms.List = slices.DeleteFunc(c.Alarms.List, func(x Alarm) bool { return x.ID == id })
 		// Its occurrence left out has no alarm to leave it out of now.
 		c.Alarms.Skipped = slices.DeleteFunc(c.Alarms.Skipped, func(x Skip) bool { return x.ID == id })
+		delete(c.Alarms.ArmedSince, id)
 	})
 }
 
@@ -430,7 +483,7 @@ func (w AlarmsWriter) RingMinutes(n int) error {
 // Snoozed replaces the list of alarms put off. It is written when one is made, fires or is dropped,
 // and never on a tick: the whole config is marshalled and fsynced on every set.
 func (w AlarmsWriter) Snoozed(list []Snooze) error {
-	return w.st.Update(func(c *Config) { c.Alarms.Snoozed = slices.Clone(list) })
+	return w.st.UpdateImmediate(func(c *Config) { c.Alarms.Snoozed = slices.Clone(list) })
 }
 
 // Held sets the alarm the wake light is held for, nil for none. Like Snoozed, it is written when the
@@ -460,7 +513,14 @@ func (w AlarmsWriter) SunriseFace(on bool) error {
 
 // AllOff turns every alarm off at once, or back on (Alarms.AllOff).
 func (w AlarmsWriter) AllOff(off bool) error {
-	return w.st.Update(func(c *Config) { c.Alarms.AllOff = off })
+	now := time.Now()
+	return w.st.UpdateImmediate(func(c *Config) {
+		wasOff := c.Alarms.AllOff
+		c.Alarms.AllOff = off
+		if wasOff && !off && now.Year() >= 2025 {
+			c.Alarms.ArmedAt = now.UTC()
+		}
+	})
 }
 
 // Sound sets what alarms ring with, by name.
@@ -555,6 +615,40 @@ func (v AlarmSay) Label() string {
 	return "Its words"
 }
 
+func parseHelperSpec(item string) (entity, arm string) {
+	entity, arm, _ = strings.Cut(item, "=")
+	return strings.TrimSpace(entity), strings.TrimSpace(arm)
+}
+
 func (w AlarmsWriter) Follow(entities []string) error {
-	return w.st.Update(func(c *Config) { c.Alarms.Follow = entities })
+	now := time.Now()
+	return w.st.UpdateImmediate(func(c *Config) {
+		prev := make(map[string]string, len(c.Alarms.Follow))
+		for _, item := range c.Alarms.Follow {
+			if ent, arm := parseHelperSpec(item); ent != "" {
+				prev[ent] = arm
+			}
+		}
+		keep := make(map[string]struct{}, len(entities))
+		for _, item := range entities {
+			ent, arm := parseHelperSpec(item)
+			if ent == "" {
+				continue
+			}
+			keep[ent] = struct{}{}
+			oldArm, existed := prev[ent]
+			if (!existed || oldArm != arm) && now.Year() >= 2025 {
+				if c.Alarms.HelperArmedSince == nil {
+					c.Alarms.HelperArmedSince = map[string]time.Time{}
+				}
+				c.Alarms.HelperArmedSince[ent] = now.UTC()
+			}
+		}
+		for ent := range c.Alarms.HelperArmedSince {
+			if _, ok := keep[ent]; !ok {
+				delete(c.Alarms.HelperArmedSince, ent)
+			}
+		}
+		c.Alarms.Follow = slices.Clone(entities)
+	})
 }
