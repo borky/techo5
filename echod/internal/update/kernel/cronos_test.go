@@ -19,9 +19,15 @@ const (
 
 // mkCronosImage is a header version 0 boot image (kernel, ramdisk, no second stage) with its id as
 // mkbootimg makes it, or, with goodID false, as the 4.9 cronos image has it: not matching.
+// testRelease and testBuild are the banner every test image carries (see kernelBanner).
+const (
+	testRelease = "6.18.56-techo5"
+	testBuild   = "7"
+)
+
 func mkCronosImage(t *testing.T, tag, cmdline string, goodID bool) []byte {
 	t.Helper()
-	k := append([]byte("arm kernel "+tag+" "), bytes.Repeat([]byte{0x5a}, 5000)...)
+	k := append([]byte("arm kernel "+tag+" Linux version "+testRelease+" (b@h) #"+testBuild+" SMP "), bytes.Repeat([]byte{0x5a}, 5000)...)
 	r := []byte("ramdisk " + tag)
 	img := make([]byte, page+pad(len(k), page)+pad(len(r), page))
 	copy(img, "ANDROID!")
@@ -584,8 +590,9 @@ func TestRestoreTo49WritesThePinnedImageAndNothingElse(t *testing.T) {
 	if !bytes.HasPrefix(part, old49) || len(part) != len(cur)+16384 {
 		t.Fatal("the 4.9 image is not in place, or the partition changed size")
 	}
-	if r.state() != "" || !r.p.bad()[sha(cur)] {
-		t.Fatalf("state %q, bad %v", r.state(), r.p.bad())
+	// A kernel that had settled is not bad: only the owner's choice is recorded.
+	if r.state() != "" || r.p.bad()[sha(cur)] || !r.p.Chose49() {
+		t.Fatalf("state %q, bad %v, chose %v", r.state(), r.p.bad(), r.p.Chose49())
 	}
 }
 
@@ -806,5 +813,30 @@ func TestARestoreWhoseSlotSwitchFailsStopsBeforeTheReboot(t *testing.T) {
 		if StateKind(r.p) != "" || !r.p.bad()[sha(next)] {
 			t.Fatalf("settled %v: state %q, newer kernel bad %v", settled, StateKind(r.p), r.p.bad()[sha(next)])
 		}
+	}
+}
+
+// A way back to 6.18 cut off before its kernel was written (prev-slot a 4.9 slot) says so, and clearing it
+// keeps 4.9 chosen, so updates stay off 6.18; a 6.18 trial (prev-slot 618) is neither.
+func TestClearOfAnUnfinishedWayBackTo618KeepsFourNineChosen(t *testing.T) {
+	r := newCronosRig(t, mkCronosImage(t, "4.9", cronos49Cmdline, false), []byte("prev"))
+	s := sha([]byte("x"))
+	r.p.writeState(state{kind: "trial", tries: 3, written: s, length: 5, shipped: s})
+	writeFile(r.p.file("prev-slot"), []byte("618\n"))
+	if BackTo618Unfinished(r.p) {
+		t.Fatal("a 6.18 slot's trial read as a way back from 4.9")
+	}
+	writeFile(r.p.file("prev-slot"), []byte("b\n"))
+	if !BackTo618Unfinished(r.p) {
+		t.Fatal("the unfinished way back is not told")
+	}
+	if err := Clear(r.p); err != nil {
+		t.Fatal(err)
+	}
+	if !r.p.exists(chose49) {
+		t.Fatal("clear dropped the owner's choice of 4.9")
+	}
+	if BackTo618Unfinished(r.p) || OnTrial(r.p) {
+		t.Fatal("the trial is still there")
 	}
 }

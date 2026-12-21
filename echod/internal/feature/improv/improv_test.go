@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -116,25 +118,36 @@ func TestBadFrames(t *testing.T) {
 	}
 }
 
-func TestScanAnswersOnePerNetworkThenAnEmptyOne(t *testing.T) {
+// A scan is answered with one result, as the Improv Bluetooth specification has it, the strongest first.
+func TestScanAnswersOneResultStrongestFirst(t *testing.T) {
 	s, r := session(t, proto.Authorized)
 	s.scan = func(context.Context) ([]wifi.Network, error) {
-		return []wifi.Network{{SSID: "Home", Signal: -48, Secured: true}, {SSID: "Cafe", Signal: -80}}, nil
+		return []wifi.Network{{SSID: "Cafe", Signal: -80}, {SSID: "Home", Signal: -48, Secured: true}}, nil
 	}
 	s.command(context.Background(), proto.Frame{Command: proto.CmdScan}.Bytes())
 	got := r.all(proto.RPCResultUUID)
-	want := [][]byte{
-		proto.Result(proto.CmdScan, "Home", "-48", "YES"),
-		proto.Result(proto.CmdScan, "Cafe", "-80", "NO"),
-		proto.Result(proto.CmdScan),
+	want := proto.Result(proto.CmdScan, "Home", "-48", "WPA2", "Cafe", "-80", "NO")
+	if len(got) != 1 || !bytes.Equal(got[0], want) {
+		t.Fatalf("results % x, want % x", got, want)
 	}
-	if len(got) != len(want) {
-		t.Fatalf("%d results, want %d", len(got), len(want))
+}
+
+// More networks than a result holds leave out the weakest, and none is cut in half.
+func TestScanResultKeepsWholeNetworks(t *testing.T) {
+	var nets []wifi.Network
+	for i := range 20 {
+		nets = append(nets, wifi.Network{SSID: strings.Repeat("n", 20) + strconv.Itoa(i), Signal: -30 - i, Secured: true})
 	}
-	for i := range want {
-		if !bytes.Equal(got[i], want[i]) {
-			t.Fatalf("result %d: % x, want % x", i, got[i], want[i])
-		}
+	b := scanResult(nets)
+	f, err := proto.Parse(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Data) > 255 || len(b) != len(f.Data)+3 {
+		t.Fatalf("result of %d bytes", len(b))
+	}
+	if n := bytes.Count(f.Data, []byte("WPA2")); n == 0 || n == 20 {
+		t.Fatalf("%d networks fit, want some but not all", n)
 	}
 }
 
@@ -335,6 +348,7 @@ func stubSessionHooks(t *testing.T, fp *fakePeripheral) {
 	origScan := improvScan
 	origJoin := improvJoin
 	origURL := improvSetupURL
+	origOpenSetup := openSetup
 	t.Cleanup(func() {
 		openPeripheral = origOpen
 		offerAdvert = origOffer
@@ -347,6 +361,7 @@ func stubSessionHooks(t *testing.T, fp *fakePeripheral) {
 		improvScan = origScan
 		improvJoin = origJoin
 		improvSetupURL = origURL
+		openSetup = origOpenSetup
 	})
 
 	openPeripheral = func(_ dbus.ObjectPath, _ string, cs []bluez.CharSpec, _ bluez.AdvertSpec) (peripheral, error) {
@@ -369,7 +384,12 @@ func stubSessionHooks(t *testing.T, fp *fakePeripheral) {
 	improvScan = func(context.Context) ([]wifi.Network, error) { return nil, nil }
 	improvJoin = func(context.Context, string, string) error { return nil }
 	improvSetupURL = func(context.Context) string { return "http://198.51.100.10:8080/" }
+	setupOpened.Store(0)
+	openSetup = func() { setupOpened.Add(1) }
 }
+
+// setupOpened counts the setup page put up for the address a join hands back.
+var setupOpened atomic.Int32
 
 func TestSessionEnablesAndDisablesPairing(t *testing.T) {
 	t.Run("joined", func(t *testing.T) {
@@ -394,6 +414,10 @@ func TestSessionEnablesAndDisablesPairing(t *testing.T) {
 		}
 		if got := fp.rec.last(proto.StateUUID); !bytes.Equal(got, []byte{byte(proto.Provisioned)}) {
 			t.Fatalf("state % x, want Provisioned", got)
+		}
+		// The address handed back is the setup page's, so the page was put up for it.
+		if n := setupOpened.Load(); n != 1 {
+			t.Fatalf("setup page opened %d times on a join, want 1", n)
 		}
 	})
 

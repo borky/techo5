@@ -104,6 +104,7 @@ func slotSystem() bool {
 // slotctl checks the rootfs is athena's too (T5_BOARD in its device.conf against the store's board)
 // before it empties the other slot.
 func installRootfs(ctx context.Context, m Manifest, progress func(float32), phase func(string)) error {
+	defer beginEstimates()()
 	// The 2nd gen Show 5 on its 6.18 kernel runs from the pair 618/618b, which only its own init boots
 	// (slotctl works on that pair when it is the booted root; slots a and b are the 4.9 kernel's way back
 	// and are never touched). Any other root outside a and b is nobody's: nothing is fetched or written.
@@ -127,8 +128,31 @@ func installRootfs(ctx context.Context, m Manifest, progress func(float32), phas
 	}
 	// A kernel on trial (athena, update/kernel) has its tries to use first: a new slot on trial with it
 	// would share its boots, and a bad kernel would take the slot down with it.
+	if kernel.BackTo618Unfinished(kernel.Default) {
+		return fmt.Errorf("update: going back to 6.18 did not finish; run 'techo5 tools kernel restore --to-6.18' again, or 'techo5 tools kernel clear' to stay on 4.9; %s waits until then", m.Version)
+	}
 	if kernel.OnTrial(kernel.Default) {
 		return fmt.Errorf("update: a new kernel is on trial; %s waits until it is over", m.Version)
+	}
+	// Built from the release's pack where the unit and the manifest allow it (delta_linux.go): only the
+	// changed files are downloaded, and no tarball is stored. A failure leaves no state file on the other
+	// slot (which keeps the previous release unless the build had to give it up), and the tarball path
+	// below runs as it always has. unpacked is the tarball's tree size as the delta's index tells it.
+	var unpacked int64
+	if !pair && b.Delta != nil && deltaBoard {
+		err := installDeltaHint(ctx, m, key, b, progress, phase, &unpacked)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || errors.Is(err, errSwitchFailed) {
+			// After the switch was asked for, slotctl's state is what it is: no tarball over it.
+			return err
+		}
+		if errors.Is(err, errNoDelta) {
+			slog.Info("update: not building from the delta", "why", err)
+		} else {
+			slog.Warn("update: the delta build failed; fetching the whole rootfs", "version", m.Version, "err", err)
+		}
 	}
 	dir := tarballDir()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -152,14 +176,28 @@ func installRootfs(ctx context.Context, m Manifest, progress func(float32), phas
 	// store holding two full slots may only lack room because the other slot has not been emptied yet:
 	// empty that spare slot first when doing so makes enough room for the download.
 	needBytes := b.Size - partial(to, b)
-	if err := room(dir, needBytes); err != nil {
-		if !inPlaceBoard || !makeRoomFromOtherSlot(ctx, dir, needBytes) {
+	// On UBIFS the download is held to a tenth more and the margin: room for data not yet written is
+	// reserved before it is, and the store also holds the unit's own state (the Dot 5 bench saw a download
+	// that fit by the bytes take the store to nothing free for a second).
+	dlNeed := needBytes
+	if fsRatio(dir) < 1 {
+		dlNeed += needBytes/10 + slotMargin
+	}
+	// An install that will be refused once the tarball is here is refused now, before the download
+	// writes it (delta_linux.go, inPlaceWouldRefuse), when the delta's index has said how large it unpacks.
+	if inPlaceBoard && unpacked > 0 {
+		if err := inPlaceWouldRefuse(b.Size, partial(to, b), unpacked); err != nil {
+			return roomHint(err)
+		}
+	}
+	if err := room(dir, dlNeed); err != nil {
+		if !inPlaceBoard || !makeRoomFromOtherSlot(ctx, dir, dlNeed) {
 			return roomHint(err)
 		}
 		// Measured again, and with the margin: what UBIFS gives back can be less than the slot's size,
 		// and a store whose free space cannot be read is not assumed to have room.
-		if free := freeAt(dir); free < needBytes+slotMargin {
-			return roomHint(fmt.Errorf("update: %d bytes free on %s after emptying the other slot, need %d", free, dir, needBytes+slotMargin))
+		if want := max(dlNeed, needBytes+slotMargin); freeAt(dir) < want {
+			return roomHint(fmt.Errorf("update: %d bytes free on %s after emptying the other slot, need %d", freeAt(dir), dir, want))
 		}
 	}
 	if err := download(ctx, b, to, progress); err != nil {
@@ -173,6 +211,10 @@ func installRootfs(ctx context.Context, m Manifest, progress func(float32), phas
 			os.Remove(to)
 		}
 		return err
+	}
+	// The other slot's tree is about to be replaced: a record of what the old one took no longer applies.
+	if other := otherSlotIn(storeRoot(), bootedSlot()).Name; other != "" {
+		os.Remove(filepath.Join(storeRoot(), "slots", other+flashSuffix))
 	}
 	slog.Info("update: installing the rootfs into the other slot", "version", m.Version, "file", to)
 	// A bar stuck at the end of the download is not what is happening now, and the unpack is the step
@@ -277,6 +319,9 @@ func pairInstallOK(booted, key string) error {
 	if key != "arm-cronos618" {
 		return fmt.Errorf("update: the 6.18 pair takes the arm-cronos618 rootfs, not %s", key)
 	}
+	if kernel.Chose49(kernel.Default) {
+		return errors.New("update: 4.9 was chosen by the owner (chose-4.9); no 6.18 slot is installed until `techo5 tools kernel restore --to-6.18`")
+	}
 	// Before slotctl install empties the other slot: that slot holds the kernel the previous image (prev.img)
 	// belongs to, which a kernel rollback needs, and a failed or unreadable kernel state is not one to build on.
 	if k := kernel.StateKind(kernel.Default); k == "trial" || k == "failed" || k == "unreadable" {
@@ -346,6 +391,9 @@ func RollBack(rolled func()) error {
 	booted := bootedSlot()
 	other := otherSlotIn(storeDir, booted)
 	if err := canRollBack(booted, other); err != nil {
+		return err
+	}
+	if err := otherSlotIntact(other.Name); err != nil {
 		return err
 	}
 	// On the 6.18 pair the other slot boots only on the kernel its modules are for. When the last update

@@ -301,29 +301,37 @@ func (u *Firmware) Channel() update.Channel {
 //
 // A fetch that fails leaves the last answer in place, so a device that briefly cannot reach the channel
 // keeps reporting what it knew rather than blanking the card.
-func (u *Firmware) Check(ctx context.Context) {
+func (u *Firmware) Check(ctx context.Context) { _ = u.CheckNow(ctx) }
+
+// CheckNow is Check saying whether it got an answer: the setup page's "Check now" reports a failed
+// check rather than "Nothing newer is waiting".
+func (u *Firmware) CheckNow(ctx context.Context) error {
 	if !update.Published() {
 		askApp(false)
-		return
+		return nil
 	}
 	channel := u.Channel()
 
-	found, err := update.Fetch(ctx, channel)
+	found, err := fetchManifest(ctx, channel)
 	if err != nil {
 		// Checking before the clock is set is ordinary just after boot, and the next check follows.
 		if errors.Is(err, update.ErrClock) {
 			slog.Info("update check waits for the clock", "channel", channel.Label())
-			return
+			return err
 		}
 		slog.Error("checking for an update failed", "channel", channel.Label(), "err", err)
-		return
+		if errors.Is(err, update.ErrExpired) {
+			// An expired manifest is no offer: the answer kept from before goes too, and the card says so.
+			u.expiredOn(channel)
+		}
+		return err
 	}
 
 	// Checks can overlap - on connect, on a channel change, on the schedule - and a slow one for the
 	// channel just left must not replace the answer for the one chosen since.
 	if u.Channel() != channel {
 		slog.Info("update check for a channel no longer followed; dropped", "channel", channel.Label())
-		return
+		return nil
 	}
 	u.mu.Lock()
 	u.found = found
@@ -331,6 +339,7 @@ func (u *Firmware) Check(ctx context.Context) {
 
 	slog.Info("update check", "channel", channel.Label(), "running", layout.Version, "offered", found.Version)
 	u.publish(found)
+	return nil
 }
 
 // command is Home Assistant asking for one of the two things it can ask for. Neither has a reply: what
@@ -359,7 +368,15 @@ func (u *Firmware) Install(ctx context.Context) {
 	u.busy.Add(1)
 	defer u.busy.Add(-1)
 
-	found, err := update.Fetch(ctx, u.Channel())
+	channel := u.Channel()
+	found, err := fetchManifest(ctx, channel)
+	if errors.Is(err, update.ErrExpired) {
+		// The channel's manifest is past its expiry: neither it nor an answer kept from before is installed.
+		// The kept offer goes only if it is still this channel's (a channel chosen meanwhile has its own).
+		slog.Warn("the channel's manifest has expired; nothing is installed", "err", err)
+		u.expiredOn(channel)
+		return
+	}
 	if err != nil {
 		slog.Warn("re-reading the channel failed, using the last check", "err", err)
 		u.mu.Lock()
@@ -477,7 +494,29 @@ func (u *Firmware) progress(found update.Manifest, at float32) {
 
 // publish is the state with nothing happening, which is also how a failed install stops looking like one
 // that is still running.
+// fetchManifest is update.Fetch (a stand-in in tests).
+var fetchManifest = update.Fetch
+
 func (u *Firmware) publish(found update.Manifest) { u.entity.Set(u.state(found)) }
+
+// expiredOn withdraws the kept offer for an expired manifest of channel, unless the device follows
+// another channel by now: a slow answer for the channel just left must not clear the one chosen since.
+func (u *Firmware) expiredOn(channel update.Channel) {
+	if u.Channel() != channel {
+		slog.Info("expired manifest for a channel no longer followed; dropped", "channel", channel.Label())
+		return
+	}
+	u.withdraw()
+}
+
+// withdraw drops the offer kept from an earlier check and tells Home Assistant there is none: the running
+// version as the latest, so the card stops showing a release that will not be installed.
+func (u *Firmware) withdraw() {
+	u.mu.Lock()
+	u.found = update.Manifest{}
+	u.mu.Unlock()
+	u.publish(update.Manifest{Version: layout.Version})
+}
 
 // state names the channel rather than the version, which Home Assistant already shows twice on its own.
 // The channel is the device's, not the release's, so it is not something a manifest could say.

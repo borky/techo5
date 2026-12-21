@@ -31,11 +31,12 @@ t5_dhcp_name() {
 }
 
 # t5_dhcp_args: udhcpc options that send the hostname (option 12) and ask the DHCP server to
-# update the DNS name: "-x hostname:<name> -F <name>". Unquoted at the call site so the two
-# options arrive as four words.
+# update the DNS name: "-x hostname:<name> -F <name>", and to send the network's time servers
+# (option 42, "-O ntpsrv", which the udhcpc script keeps for the clock). Unquoted at the call site so
+# the options arrive as six words.
 t5_dhcp_args() {
 	_t5_n=$(t5_dhcp_name)
-	echo "-x hostname:$_t5_n -F $_t5_n"
+	echo "-x hostname:$_t5_n -F $_t5_n -O ntpsrv"
 }
 
 # t5_private_logs dir name...: the named logs in dir, made root's alone (0600) before anything is
@@ -943,14 +944,45 @@ t5_wifi_prefer5() {
 	echo $((now + 1800)) > /run/techo5/prefer5-after
 }
 
+# t5_ntp_ip: whether $1 is an address a time server can have: four decimal octets, 0-255, no leading
+# zeros; not 0/8, 127/8, or 224.0.0.0 and above (multicast, reserved, broadcast). The DHCP scripts and the
+# setup page's reader (feature/timezone DHCPServers) apply the same rule.
+t5_ntp_ip() {
+	case "$1" in "" | *[!0-9.]* | .* | *. | *..*) return 1 ;; esac
+	_t5_ifs=$IFS; IFS=.
+	set -- $1
+	IFS=$_t5_ifs
+	[ $# -eq 4 ] || return 1
+	_t5_first=$1
+	for _t5_o in "$@"; do
+		case "$_t5_o" in 0) continue ;; 0* | ????*) return 1 ;; esac
+		[ "$_t5_o" -le 255 ] || return 1
+	done
+	[ "$_t5_first" -ne 0 ] && [ "$_t5_first" -ne 127 ] && [ "$_t5_first" -lt 224 ]
+}
+
 # t5_ntp_peers: the time servers, as ntpd's -p arguments. Several: busybox ntpd
 # takes one address for each name, so pool.ntp.org alone is one pool member, and
 # one that never answers left the clock at 2010 until the next reboot (#77).
 # The home's own time server, set on the setup page (echod feature/timezone), is asked first, then
 # NTP_SERVER from device.conf. The file holds one name or address, checked when it was saved.
+# With none set there, the servers the network offered (DHCP option 42, saved in RAM by the udhcpc
+# script, only dotted addresses) come first; a server set on the page always wins.
 t5_ntp_peers() {
 	t5_own_ntp=$(head -n 1 /data/misc/techo5/ntp-server 2>/dev/null | tr -cd 'A-Za-z0-9.:-')
-	for s in $t5_own_ntp $NTP_SERVER time.cloudflare.com time.google.com 0.pool.ntp.org 1.pool.ntp.org 2.pool.ntp.org; do
+	t5_dhcp_ntp=
+	if [ -z "$t5_own_ntp" ]; then
+		# Anything but digits and dots becomes a blank, so it cannot join two lines into an address; the
+		# valid addresses are counted, so a bad one does not use up one of the four.
+		t5_ntp_n=0
+		for t5_ntp_s in $(head -n 16 "${T5_RUN:-/run/techo5}/ntp-dhcp" 2>/dev/null | tr -c '0-9.' ' '); do
+			t5_ntp_ip "$t5_ntp_s" || continue
+			t5_dhcp_ntp="$t5_dhcp_ntp $t5_ntp_s"
+			t5_ntp_n=$((t5_ntp_n + 1))
+			[ $t5_ntp_n -lt 4 ] || break
+		done
+	fi
+	for s in $t5_own_ntp $t5_dhcp_ntp $NTP_SERVER time.cloudflare.com time.google.com 0.pool.ntp.org 1.pool.ntp.org 2.pool.ntp.org; do
 		printf ' -p %s' "$s"
 	done
 }
@@ -960,7 +992,12 @@ t5_ntp_peers() {
 # must not hold the boot. The RTC keeps UTC: the kernel reads it as UTC at boot,
 # so local time written there started a warm reboot hours off.
 t5_ntp() {
-	timeout -s KILL ${NTP_WAIT:-40} ntpd -n -q $(t5_ntp_peers) > $(t5_tmp)/ntpd.log 2>&1 || { log "clock: ntp failed"; return 1; }
+	timeout -s KILL ${NTP_WAIT:-40} ntpd -n -q $(t5_ntp_peers) > $(t5_tmp)/ntpd.log 2>&1 || {
+		log "clock: ntp failed"
+		# For the setup page's time server card (RAM only).
+		echo "$(date +%s) none" > "${T5_RUN:-/run/techo5}/ntp-err" 2>/dev/null
+		return 1
+	}
 	# A board that can go back to an older kernel reading the RTC its own way (device.conf RTC_GUARD=1:
 	# the Show 5 2nd gen on 6.18, which 4.9 reads after a rollback) writes it only once it has been proven
 	# to agree (marker file /etc/techo5/rtc-proven). Every other board writes it, as echod does
