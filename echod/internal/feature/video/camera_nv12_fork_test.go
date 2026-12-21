@@ -61,6 +61,26 @@ func TestCameraNV12DimsAndFilter(t *testing.T) {
 			t.Errorf("cover filter missing cover/nv12 contract: %s", cov)
 		}
 	}
+	// Show 8 native 1280x720 must stay full 1280x720 (no 896x504 downscale blur), while small
+	// sub-streams cap at cameraNV12SDMaxW x cameraNV12SDMaxH and high-res downscales use area.
+	bw, bh, cw, ch := cameraNV12Dims(1280, 720, 64)
+	if bw != 1280 || bh != 720 || cw != 1280 || ch != 720 {
+		t.Errorf("Show 8 native 1280x720 dims = (%d,%d,%d,%d), want (1280,720,1280,720)", bw, bh, cw, ch)
+	}
+	if !strings.Contains(cameraNV12Filter(1280, 720, 1280, 720, false), "flags=bilinear") {
+		t.Errorf("default NV12 filter should use flags=bilinear")
+	}
+	if !strings.Contains(cameraNV12FilterWithFlags(1280, 720, 1280, 720, false, "area"), "flags=area") {
+		t.Errorf("downscale NV12 filter should honor flags=area")
+	}
+	_, _, sdW, sdH := cameraNV12DimsCapped(1280, 720, 64, cameraNV12SDMaxW, cameraNV12SDMaxH)
+	if sdW != 896 || sdH != 504 {
+		t.Errorf("SD capped dims = %dx%d, want 896x504", sdW, sdH)
+	}
+	fast4k := cameraNV12FilterSpec(1280, 720, 1280, 720, false, "fast_bilinear", false, true)
+	if fast4k != "scale=1280:720:flags=fast_bilinear,format=nv12" {
+		t.Errorf("exact-fit no-color-convert 4K filter = %q, want %q", fast4k, "scale=1280:720:flags=fast_bilinear,format=nv12")
+	}
 	// All three HLS ffmpeg builders must include bounded fast-probe flags before -i so HLS
 	// live streams do not stall for ffmpeg's default 5-second analyzeduration.
 	checkHLSArgs := func(name string, args []string) {

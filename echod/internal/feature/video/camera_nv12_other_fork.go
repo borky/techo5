@@ -45,7 +45,7 @@ func OpenCameraNV12(context.Context, string, int, int, bool) (*CameraNV12, error
 func OpenCameraRTSPNV12(context.Context, string, string, string, int, int, bool) (*CameraNV12, error) {
 	return nil, ErrNotInstalled
 }
-func OpenCameraPipeNV12(context.Context, *os.File, int, int, bool) (*CameraNV12, error) {
+func OpenCameraPipeNV12(context.Context, *os.File, int, int, int, int, bool, bool, bool) (*CameraNV12, error) {
 	return nil, ErrNotInstalled
 }
 func (*CameraNV12) Next(time.Duration) (*CameraNV12Frame, error) { return nil, ErrNotInstalled }

@@ -447,7 +447,7 @@ func TestWebRTCMPEGTSPipeDecodesSingleIDRRGBA(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	cam, err := video.OpenCameraPipe(ctx, pr, 160, 120, false)
+	cam, err := video.OpenCameraPipe(ctx, pr, 160, 120, 160, 120, false)
 	_ = pr.Close()
 	if err != nil {
 		_ = pw.Close()
@@ -495,7 +495,7 @@ func TestWebRTCMPEGTSPipeDecodesSingleIDRRGBA(t *testing.T) {
 	<-writerDone
 }
 
-func splitAnnexBToAUs(raw []byte) []h264AccessUnit {
+func splitAnnexBNALs(raw []byte) [][]byte {
 	var nals [][]byte
 	for i := 0; i < len(raw); {
 		scLen := 0
@@ -521,6 +521,11 @@ func splitAnnexBToAUs(raw []byte) []h264AccessUnit {
 		}
 		i = next
 	}
+	return nals
+}
+
+func splitAnnexBToAUs(raw []byte) []h264AccessUnit {
+	nals := splitAnnexBNALs(raw)
 	var out []h264AccessUnit
 	var cur []byte
 	curKey := false
@@ -1241,5 +1246,230 @@ func TestWebRTCConcurrentShutdownAndMidStreamAudioRecovery(t *testing.T) {
 	fGen.watchCameraSound("camera.reopen", tkGen, env)
 	if !fake.wasStopped(tkGen) {
 		t.Fatal("watcher did not stop prior generation's sound when same entity reopened")
+	}
+}
+
+func TestParseSPSDimensionsRealFFmpeg(t *testing.T) {
+	ffPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("system ffmpeg not installed on test host")
+	}
+	cases := []struct {
+		name      string
+		w, h      int
+		profile   string
+		extra     []string
+		wantBT709 bool
+		wantFull  bool
+	}{
+		{"640x360_baseline", 640, 360, "baseline", []string{"-pix_fmt", "yuv420p", "-colorspace", "bt470bg", "-color_range", "tv"}, false, false},
+		{"1920x1080_main_cropped", 1920, 1080, "main", []string{"-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_range", "tv"}, true, false},
+		{"2560x1440_high_full", 2560, 1440, "high", []string{"-pix_fmt", "yuvj420p", "-colorspace", "bt470bg", "-color_range", "pc"}, false, true},
+		{"3840x2160_high_4k_cropped", 3840, 2160, "high", []string{"-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_range", "pc"}, true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{
+				"-hide_banner", "-loglevel", "error",
+				"-f", "lavfi", "-i", "color=c=black:s=" + strings.Split(tc.name, "_")[0] + ":r=10:d=0.2",
+				"-frames:v", "1", "-c:v", "libx264", "-preset", "ultrafast",
+				"-profile:v", tc.profile,
+			}
+			args = append(args, tc.extra...)
+			args = append(args, "-f", "h264", "pipe:1")
+			cmd := exec.Command(ffPath, args...)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("ffmpeg encode %s failed: %v", tc.name, err)
+			}
+			var sps []byte
+			for _, nal := range splitAnnexBNALs(out) {
+				if len(nal) > 0 && nal[0]&0x1F == 7 {
+					sps = nal
+					break
+				}
+			}
+			if len(sps) == 0 {
+				t.Fatalf("no SPS found in ffmpeg output for %s", tc.name)
+			}
+			info, ok := parseSPSInfo(sps)
+			if !ok || info.w != tc.w || info.h != tc.h || info.bt709 != tc.wantBT709 || info.fullRange != tc.wantFull {
+				t.Fatalf("parseSPSInfo(%s) = (%+v, %v), want ({w:%d h:%d bt709:%v fullRange:%v}, true)",
+					tc.name, info, ok, tc.w, tc.h, tc.wantBT709, tc.wantFull)
+			}
+		})
+	}
+
+	// Malformed or truncated SPS must fail closed without panicking.
+	for _, bad := range [][]byte{
+		nil,
+		{0x67},
+		{0x67, 0x64, 0x00, 0x28},
+		{0xE7, 0x64, 0x00, 0x28, 0xAC, 0xD9}, // forbidden_zero_bit set
+		{0x68, 0xEE, 0x3C, 0x80, 0x00},       // PPS, not SPS
+	} {
+		if w, h, ok := parseSPSDimensions(bad); ok {
+			t.Fatalf("parseSPSDimensions(%x) unexpectedly succeeded: %dx%d", bad, w, h)
+		}
+	}
+}
+
+func TestH264AssemblerHighBitrateIDRBurstReorder(t *testing.T) {
+	// Simulate a 260-packet 2K/4K FU-A IDR burst where packet #1 is dropped initially, packets
+	// #2..#260 arrive in 5 ms, and packet #1 arrives via NACK retransmission 25 ms later.
+	var losses int
+	asm := newH264Assembler(func() { losses++ })
+	t0 := time.Unix(1700000000, 0)
+
+	// Valid Baseline 1920x1080 SPS (profile=66, level=40, sps_id=0, 120x68 mbs, crop_bottom=4 -> 1080).
+	sps := buildSyntheticSPS(0)
+	pps := buildSyntheticPPS(0, 0)
+
+	// Send SPS+PPS in seq 1..2.
+	asm.Push(&rtp.Packet{
+		Header:  rtp.Header{SequenceNumber: 1, Timestamp: 9000, SSRC: 77, PayloadType: 96},
+		Payload: sps,
+	}, t0)
+	asm.Push(&rtp.Packet{
+		Header:  rtp.Header{SequenceNumber: 2, Timestamp: 9000, SSRC: 77, PayloadType: 96},
+		Payload: pps,
+	}, t0)
+
+	const totalFrags = 260
+	makeFU := func(idx int) *rtp.Packet {
+		hdr := byte(5) // IDR
+		if idx == 0 {
+			hdr |= 0x80 // S
+		}
+		if idx == totalFrags-1 {
+			hdr |= 0x40 // E
+		}
+		pay := make([]byte, 2+1200)
+		pay[0] = 0x60 | 28 // NRI=3, FU-A
+		pay[1] = hdr
+		if idx == 0 {
+			// Valid slice header for pps_id=0: first_mb=0 (1), slice_type=2 (011), pps_id=0 (1) -> 10111000
+			pay[2] = 0xB8
+		}
+		return &rtp.Packet{
+			Header: rtp.Header{
+				SequenceNumber: uint16(3 + idx),
+				Timestamp:      9000,
+				SSRC:           77,
+				PayloadType:    96,
+				Marker:         idx == totalFrags-1,
+			},
+			Payload: pay,
+		}
+	}
+
+	// Deliver frags 1..259 first (missing frag 0 = seq 3) over 5 ms.
+	for i := 1; i < totalFrags; i++ {
+		if aus := asm.Push(makeFU(i), t0.Add(time.Duration(i)*20*time.Microsecond)); len(aus) != 0 {
+			t.Fatalf("unexpected AU before missing frag 0 arrived at i=%d", i)
+		}
+	}
+	if losses != 0 {
+		t.Fatalf("high-bitrate 260-pkt burst prematurely triggered gap loss (%d)", losses)
+	}
+	st := asm.Stats()
+	if st.MaxPending != totalFrags-1 || st.Gaps != 0 {
+		t.Fatalf("unexpected pending stats: maxPending=%d gaps=%d, want %d / 0", st.MaxPending, st.Gaps, totalFrags-1)
+	}
+	exp, ok := asm.NextExpiry()
+	if !ok || exp.Sub(t0) < h264ReorderMaxDelay || exp.Sub(t0) > h264ReorderMaxDelay+time.Millisecond {
+		t.Fatalf("NextExpiry() = (%v, %v), want ~%v after t0", exp.Sub(t0), ok, h264ReorderMaxDelay)
+	}
+
+	// Retransmitted frag 0 arrives 25 ms later (well within 150 ms reorder delay): complete IDR emits!
+	aus := asm.Push(makeFU(0), t0.Add(25*time.Millisecond))
+	if len(aus) != 1 || !aus[0].keyframe {
+		t.Fatalf("expected 1 assembled keyframe AU after NACK recovery, got %d", len(aus))
+	}
+	if asm.NeedIDR() || asm.HasPending() {
+		t.Fatalf("assembler should be synced after IDR emission: needIDR=%v pending=%v", asm.NeedIDR(), asm.HasPending())
+	}
+	if asm.Stats().IDRsSeen != 1 {
+		t.Fatalf("IDRsSeen = %d, want 1", asm.Stats().IDRsSeen)
+	}
+}
+
+func TestUDPRecvBufNet(t *testing.T) {
+	n, err := newUDPRecvBufNet(webrtcUDPRecvBuf)
+	if err != nil {
+		t.Fatalf("newUDPRecvBufNet: %v", err)
+	}
+	uc, err := n.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer uc.Close()
+
+	pc, err := n.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer pc.Close()
+
+	dc, err := n.DialUDP("udp4", nil, uc.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer dc.Close()
+}
+
+func TestWebRTCPassiveTCPDetectionAndDetachAudioSlot(t *testing.T) {
+	if !isPassiveTCPCandidate("candidate:1 1 tcp 1518280447 192.0.2.10 8555 typ host tcptype passive") {
+		t.Fatal("failed to detect trickled passive TCP candidate")
+	}
+	if !isPassiveTCPCandidate("a=candidate:2 1 TCP 1518280447 192.0.2.10 8555 typ host tcptype passive generation 0") {
+		t.Fatal("failed to detect SDP a=candidate passive TCP line")
+	}
+	if isPassiveTCPCandidate("candidate:3 1 udp 2122260223 192.0.2.10 8555 typ host") {
+		t.Fatal("UDP candidate misclassified as passive TCP")
+	}
+	if isPassiveTCPCandidate("candidate:4 1 tcp 1518280447 192.0.2.10 9 typ host tcptype active") {
+		t.Fatal("active TCP candidate misclassified as passive TCP")
+	}
+
+	sdp := "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n" +
+		"a=candidate:1 1 udp 2122260223 192.0.2.10 8555 typ host\r\n" +
+		"a=candidate:2 1 tcp 1518280447 192.0.2.10 8555 typ host tcptype passive\r\n"
+	if got := countPassiveTCPCandidatesInSDP(sdp); got != 1 {
+		t.Fatalf("countPassiveTCPCandidatesInSDP = %d, want 1", got)
+	}
+
+	// Detaching an uncommitted audioSlot before Pass 1 Close() must leave audioSlot open so
+	// Pass 2 (ICE-TCP retry) can publish its audio hub cleanly.
+	ctx, cancel := context.WithCancel(context.Background())
+	slot := newWebRTCAudioSlot("camera.clear_tcp", 1)
+	s := &webrtcCameraSession{
+		entity:     "camera.clear_tcp",
+		wantAudio:  true,
+		ctx:        ctx,
+		cancel:     cancel,
+		auCh:       make(chan h264AccessUnit, webrtcAUQueueCap),
+		audioSlot:  slot,
+		videoReady: make(chan struct{}),
+	}
+	s.detachAudioSlot()
+	s.setFatal("udp_loss_retry_tcp")
+	s.Close()
+
+	hub := newWebRTCAudioHub()
+	defer hub.Close()
+	slot.setHub(hub)
+	if got := slot.waitHub(context.Background(), time.Second); got != hub {
+		t.Fatalf("detached audioSlot was prematurely failed by Pass 1 teardown (got=%v)", got)
+	}
+
+	// Verify FirstGap records the sequence distance of the first unrecovered gap.
+	asm := newH264Assembler(nil)
+	t0 := time.Unix(1700000000, 0)
+	asm.Push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 10, Timestamp: 100, SSRC: 1, PayloadType: 96}, Payload: []byte{0x41, 0x9A}}, t0)
+	asm.Push(&rtp.Packet{Header: rtp.Header{SequenceNumber: 14, Timestamp: 200, SSRC: 1, PayloadType: 96}, Payload: []byte{0x41, 0x9A}}, t0)
+	asm.FlushExpired(t0.Add(h264ReorderMaxDelay + time.Millisecond))
+	if st := asm.Stats(); st.Gaps != 1 || st.FirstGap != 3 {
+		t.Fatalf("gap stats = {gaps:%d firstGap:%d}, want {1, 3}", st.Gaps, st.FirstGap)
 	}
 }

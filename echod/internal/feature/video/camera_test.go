@@ -24,7 +24,7 @@ func TestTheCameraArguments(t *testing.T) {
 	}
 	for _, seq := range [][]string{
 		{"-protocol_whitelist", "http,https,tcp,tls,hls,crypto"},
-		{"-max_pixels", "2088960"},
+		{"-max_pixels", "8847360"},
 		{"-threads", "2"}, // threads(480): room left for the wake word
 		{"-re"},
 		{"-live_start_index", "-1"},
@@ -176,5 +176,64 @@ func TestALoginInTheAddressWins(t *testing.T) {
 func TestTileFitFilterCapsTheRate(t *testing.T) {
 	if f := tileFitFilter(320, 240); !strings.HasPrefix(f, fmt.Sprintf("fps=%d,", tileFPS)) || !strings.Contains(f, fitFilter(320, 240)) {
 		t.Errorf("tileFitFilter = %q", f)
+	}
+}
+
+func TestCameraPipeArgsBySourceSize(t *testing.T) {
+	has := func(a []string, seq ...string) bool {
+		for i := 0; i+len(seq) <= len(a); i++ {
+			if slices.Equal(a[i:i+len(seq)], seq) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// SD / <= 720p sub-stream: slice-only 2-thread decode + tight 4 KiB probe for instant Frame #1.
+	sd := cameraPipeArgs(504, 640, 360, fitFilter(896, 504), "nv12")
+	for _, seq := range [][]string{
+		{"-max_pixels", "8847360"},
+		{"-thread_type", "slice", "-threads", "2"},
+		{"-probesize", "4096", "-analyzeduration", "20000"},
+	} {
+		if !has(sd, seq...) {
+			t.Errorf("sd args missing %q: %q", seq, sd)
+		}
+	}
+	if slices.Contains(sd, "-skip_loop_filter") {
+		t.Errorf("sd args unexpectedly skipped loop filter: %q", sd)
+	}
+
+	// 1080p / 2K stream: full 4-thread decode, spec-accurate deblocking, 64 KiB probe.
+	hd := cameraPipeArgs(504, 2560, 1440, fitFilter(896, 504), "nv12")
+	for _, seq := range [][]string{
+		{"-max_pixels", "8847360"},
+		{"-threads", "4"},
+		{"-probesize", "65536", "-analyzeduration", "50000"},
+	} {
+		if !has(hd, seq...) {
+			t.Errorf("2K args missing %q: %q", seq, hd)
+		}
+	}
+	if slices.Contains(hd, "-thread_type") || slices.Contains(hd, "-skip_loop_filter") {
+		t.Errorf("2K args had unexpected thread_type/skip_loop_filter: %q", hd)
+	}
+
+	// 4K (> 2K) stream: 4-thread decode + skip_loop_filter all to sustain real-time downscaled fps.
+	uhd := cameraPipeArgs(504, 3840, 2160, fitFilter(896, 504), "nv12")
+	for _, seq := range [][]string{
+		{"-max_pixels", "8847360"},
+		{"-threads", "4", "-skip_loop_filter", "all"},
+		{"-probesize", "65536", "-analyzeduration", "50000"},
+	} {
+		if !has(uhd, seq...) {
+			t.Errorf("4K args missing %q: %q", seq, uhd)
+		}
+	}
+
+	// Unknown source size (0x0): safe 4-thread default without skipping loop filter.
+	unk := cameraPipeArgs(504, 0, 0, fitFilter(896, 504), "nv12")
+	if !has(unk, "-threads", "4") || slices.Contains(unk, "-skip_loop_filter") || slices.Contains(unk, "-thread_type") {
+		t.Errorf("unknown-size args unexpected: %q", unk)
 	}
 }

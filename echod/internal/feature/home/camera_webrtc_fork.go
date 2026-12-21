@@ -46,11 +46,16 @@ const (
 	// webrtcFailedFor cools down a camera whose WebRTC attempt failed without tainting HLS cooldown.
 	webrtcFailedFor = 5 * time.Minute
 	// webrtcAudioWait bounds waiting for a committed WebRTC audio hub before camera_sound falls back.
-	webrtcAudioWait = 6 * time.Second
+	// Note that audioSlot.fail() wakes waitHub immediately on any WebRTC failure or audio-less answer,
+	// so this ceiling only applies while WebRTC video is actively connecting/retrying over ICE-TCP.
+	webrtcAudioWait = 10 * time.Second
+	// webrtcDecodeStart is the minimum budget granted to ffmpeg after a valid H.264 IDR has already
+	// arrived on WebRTC, so 4-thread 2K/4K decoding is never cut off mid-Frame-#1.
+	webrtcDecodeStart = 4 * time.Second
 	// webrtcAUQueueCap bounds completed Annex-B access units buffered ahead of the MPEG-TS writer.
-	webrtcAUQueueCap       = 4
+	webrtcAUQueueCap       = 24
 	webrtcStartupAUCap     = 60
-	webrtcAUByteCap        = 4 << 20
+	webrtcAUByteCap        = 10 << 20
 	webrtcCandBufCap       = 32
 	webrtcCandByteCap      = 32 << 10
 	webrtcCandMaxMetaBytes = 256
@@ -60,6 +65,10 @@ const (
 	webrtcAudioCommitLag   = 1500 * time.Millisecond
 	webrtcAudioStall       = 8 * time.Second
 	webrtcAudioRingSz      = 61440 // ~320 ms at 48 kHz stereo 16-bit LE (multiple of 4 bytes)
+	webrtcUDPLossWait      = 900 * time.Millisecond
+	webrtcUDPLossMinGaps   = 3
+	webrtcTCPRetryBudget   = 6 * time.Second
+	webrtcPreferTCPFor     = 30 * time.Minute
 )
 
 // webrtcFailedStreams tracks per-entity WebRTC cooldowns independently of HLS failedStreams.
@@ -67,6 +76,33 @@ var webrtcFailedStreams = struct {
 	sync.Mutex
 	at map[string]time.Time
 }{at: map[string]time.Time{}}
+
+// webrtcTCPPreferred remembers entities whose high-bitrate UDP IDR bursts suffered unrecovered
+// Wi-Fi AP/link drops while the remote WebRTC gateway advertised passive ICE-TCP, so subsequent
+// opens connect directly via ICE-TCP without waiting through UDP loss first.
+var webrtcTCPPreferred = struct {
+	sync.Mutex
+	at map[string]time.Time
+}{at: map[string]time.Time{}}
+
+func webrtcMarkPreferTCP(entity string) {
+	webrtcTCPPreferred.Lock()
+	webrtcTCPPreferred.at[entity] = time.Now()
+	webrtcTCPPreferred.Unlock()
+}
+
+func webrtcClearPreferTCP(entity string) {
+	webrtcTCPPreferred.Lock()
+	delete(webrtcTCPPreferred.at, entity)
+	webrtcTCPPreferred.Unlock()
+}
+
+func webrtcPrefersTCP(entity string) bool {
+	webrtcTCPPreferred.Lock()
+	defer webrtcTCPPreferred.Unlock()
+	at, ok := webrtcTCPPreferred.at[entity]
+	return ok && time.Since(at) < webrtcPreferTCPFor
+}
 
 func webrtcFailed(ctx context.Context, entity string) {
 	if ctx.Err() != nil {
@@ -553,6 +589,7 @@ func g711To48kStereo(mono16 []byte, prev *int16, dst []byte) []byte {
 type webrtcCameraSession struct {
 	entity    string
 	wantAudio bool
+	preferTCP bool
 	ctx       context.Context
 	cancel    context.CancelFunc
 
@@ -587,17 +624,33 @@ type webrtcCameraSession struct {
 	videoOnce    sync.Once
 	fatalReason  atomic.Value // string (sanitized)
 
-	// Non-sensitive millisecond timing and packet-count diagnostics for tuning startup latency.
-	tStart   time.Time
-	openMS   atomic.Int64
-	gatherMS atomic.Int64
-	offerMS  atomic.Int64
-	answerMS atomic.Int64
-	iceMS    atomic.Int64
-	trackMS  atomic.Int64
-	idrMS    atomic.Int64
-	vidPkts  atomic.Int64
-	ansVidOK atomic.Bool
+	// Non-sensitive millisecond timing, parsed stream dimensions, and packet/assembler counters.
+	tStart         time.Time
+	openMS         atomic.Int64
+	gatherMS       atomic.Int64
+	offerMS        atomic.Int64
+	answerMS       atomic.Int64
+	iceMS          atomic.Int64
+	trackMS        atomic.Int64
+	idrMS          atomic.Int64
+	vidPkts        atomic.Int64
+	ansVidOK       atomic.Bool
+	nackNegotiated atomic.Bool
+	remTCPCands    atomic.Int64
+	srcW           atomic.Int32
+	srcH           atomic.Int32
+	srcBT709       atomic.Bool
+	srcFullRange   atomic.Bool
+	rxAUs          atomic.Uint64
+	auDrops        atomic.Uint64
+	statGaps       atomic.Uint64
+	statFirstGap   atomic.Uint64
+	statFUAborts   atomic.Uint64
+	statBadNAL     atomic.Uint64
+	statIDRsSeen   atomic.Uint64
+	statIDRNoParam atomic.Uint64
+	statAUTooBig   atomic.Uint64
+	statMaxPending atomic.Uint64
 
 	pliMu   sync.Mutex
 	lastPLI time.Time
@@ -725,11 +778,24 @@ func haUsesIPv4Literal() bool {
 }
 
 func newHardenedWebRTCAPI(me *webrtc.MediaEngine) (*webrtc.API, error) {
+	return newHardenedWebRTCAPIWithMode(me, false)
+}
+
+func newHardenedWebRTCAPIWithMode(me *webrtc.MediaEngine, preferTCP bool) (*webrtc.API, error) {
 	lf := noopPionLoggerFactory{}
 	ir := &interceptor.Registry{}
 	if err := webrtc.ConfigureNackWithOptions(
 		me, ir,
-		[]nack.GeneratorOption{nack.WithGeneratorLoggerFactory(lf)},
+		[]nack.GeneratorOption{
+			nack.WithGeneratorLoggerFactory(lf),
+			nack.GeneratorInterval(15 * time.Millisecond),
+			nack.GeneratorSize(1024),
+			// Generate RTCP NACKs on H.264 video even if the remote RTSP-to-WebRTC gateway omits
+			// a=rtcp-fb:<pt> nack from its SDP answer (harmless if ignored, recovers loss if honored).
+			nack.GeneratorStreamsFilter(func(info *interceptor.StreamInfo) bool {
+				return strings.EqualFold(info.MimeType, webrtc.MimeTypeH264)
+			}),
+		},
 		nack.WithResponderLoggerFactory(lf),
 	); err != nil {
 		return nil, err
@@ -744,9 +810,17 @@ func newHardenedWebRTCAPI(me *webrtc.MediaEngine) (*webrtc.API, error) {
 
 	se := webrtc.SettingEngine{}
 	se.LoggerFactory = lf
+	if netWrap, err := newUDPRecvBufNet(webrtcUDPRecvBuf); err == nil {
+		se.SetNet(netWrap)
+	}
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	se.SetRemoteIPFilter(func(ip net.IP) bool { return !netguard.Refused(ip) })
-	if haUsesIPv4Literal() {
+	switch {
+	case preferTCP && haUsesIPv4Literal():
+		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeTCP4})
+	case preferTCP:
+		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeTCP4, webrtc.NetworkTypeTCP6})
+	case haUsesIPv4Literal():
 		// When Home Assistant is configured on an IPv4 LAN literal, avoid binding and checking
 		// multiple IPv6 ULA host interfaces during ICE startup.
 		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
@@ -767,6 +841,10 @@ func newHardenedWebRTCAPI(me *webrtc.MediaEngine) (*webrtc.API, error) {
 // onAudioLost (optional) fires when an established WebRTC audio track exits so callers can switch
 // audio cleanly to fallback even while WebRTC video continues.
 func startWebRTCCamera(parentCtx context.Context, entity string, wantAudio bool, audioSlot *webrtcAudioSlot, startupDeadline time.Time, onAudioLost func()) (*webrtcCameraSession, error) {
+	return startWebRTCCameraWithMode(parentCtx, entity, wantAudio, audioSlot, startupDeadline, false, onAudioLost)
+}
+
+func startWebRTCCameraWithMode(parentCtx context.Context, entity string, wantAudio bool, audioSlot *webrtcAudioSlot, startupDeadline time.Time, preferTCP bool, onAudioLost func()) (*webrtcCameraSession, error) {
 	tStart := time.Now()
 	if time.Until(startupDeadline) <= 0 {
 		if audioSlot != nil {
@@ -793,7 +871,7 @@ func startWebRTCCamera(parentCtx context.Context, entity string, wantAudio bool,
 		}
 		return nil, err
 	}
-	api, err := newHardenedWebRTCAPI(me)
+	api, err := newHardenedWebRTCAPIWithMode(me, preferTCP)
 	if err != nil {
 		sig.Close()
 		if audioSlot != nil {
@@ -850,6 +928,7 @@ func startWebRTCCamera(parentCtx context.Context, entity string, wantAudio bool,
 	s := &webrtcCameraSession{
 		entity:     entity,
 		wantAudio:  wantAudio,
+		preferTCP:  preferTCP,
 		ctx:        ctx,
 		cancel:     cancel,
 		sig:        sig,
@@ -940,6 +1019,12 @@ func startWebRTCCamera(parentCtx context.Context, entity string, wantAudio bool,
 				return
 			}
 			s.trackMS.CompareAndSwap(0, time.Since(s.tStart).Milliseconds())
+			for _, fb := range track.Codec().RTCPFeedback {
+				if strings.EqualFold(fb.Type, "nack") && fb.Parameter == "" {
+					s.nackNegotiated.Store(true)
+					break
+				}
+			}
 			ssrc := uint32(track.SSRC())
 			s.vidSSRC.Store(ssrc)
 			fmtp := track.Codec().SDPFmtpLine
@@ -954,7 +1039,7 @@ func startWebRTCCamera(parentCtx context.Context, entity string, wantAudio bool,
 			s.goRun(func() { s.readVideoTrack(track, fmtp) })
 			s.goRun(func() { s.recoveryPLILoop(ssrc) })
 		case webrtc.RTPCodecTypeAudio:
-			if !wantAudio || audioSlot == nil {
+			if !wantAudio || s.slot() == nil {
 				return
 			}
 			if !audioStarted.CompareAndSwap(false, true) {
@@ -965,9 +1050,11 @@ func startWebRTCCamera(parentCtx context.Context, entity string, wantAudio bool,
 			if !s.goRun(func() {
 				defer func() {
 					hub.Close()
-					audioSlot.fail()
-					if onAudioLost != nil {
-						onAudioLost()
+					if sl := s.slot(); sl != nil {
+						sl.fail()
+						if onAudioLost != nil {
+							onAudioLost()
+						}
 					}
 				}()
 				s.readAudioTrack(track, hub)
@@ -1020,6 +1107,9 @@ func startWebRTCCamera(parentCtx context.Context, entity string, wantAudio bool,
 						return
 					}
 					s.answerMS.CompareAndSwap(0, time.Since(s.tStart).Milliseconds())
+					if n := countPassiveTCPCandidatesInSDP(ev.Answer); n > 0 {
+						s.remTCPCands.Add(int64(n))
+					}
 					answerSDPMu.Lock()
 					answerSDP = ev.Answer
 					answerSDPMu.Unlock()
@@ -1040,8 +1130,10 @@ func startWebRTCCamera(parentCtx context.Context, entity string, wantAudio bool,
 					}
 					// If the answer declined audio (no m=audio, port 0, or inactive/recvonly),
 					// release camera_sound immediately so it falls back without waiting.
-					if wantAudio && audioSlot != nil && !sdpHasActiveRemoteAudio(ev.Answer) {
-						audioSlot.fail()
+					if wantAudio && !sdpHasActiveRemoteAudio(ev.Answer) {
+						if sl := s.slot(); sl != nil {
+							sl.fail()
+						}
 					}
 					remoteSet = true
 					for _, c := range pendingRemote {
@@ -1052,6 +1144,9 @@ func startWebRTCCamera(parentCtx context.Context, entity string, wantAudio bool,
 				case "candidate":
 					if ev.Candidate == nil || strings.TrimSpace(ev.Candidate.Candidate) == "" {
 						continue
+					}
+					if isPassiveTCPCandidate(ev.Candidate.Candidate) {
+						s.remTCPCands.Add(1)
 					}
 					sz, ok := webrtcCandSize(ev.Candidate.Candidate, ev.Candidate.SDPMid, ev.Candidate.UsernameFragment)
 					if !ok {
@@ -1124,10 +1219,27 @@ func startWebRTCCamera(parentCtx context.Context, entity string, wantAudio bool,
 	return s, nil
 }
 
+func (s *webrtcCameraSession) slot() *webrtcAudioSlot {
+	s.audioStateMu.Lock()
+	sl := s.audioSlot
+	s.audioStateMu.Unlock()
+	return sl
+}
+
+// detachAudioSlot releases ownership of audioSlot before Close() when retrying WebRTC over
+// ICE-TCP so Pass 1 teardown does not prematurely fail the shared camera_sound audio slot.
+func (s *webrtcCameraSession) detachAudioSlot() {
+	s.audioStateMu.Lock()
+	if !s.audioCommitted {
+		s.audioSlot = nil
+	}
+	s.audioStateMu.Unlock()
+}
+
 func (s *webrtcCameraSession) setFatal(reason string) {
 	s.fatalReason.CompareAndSwap(nil, reason)
-	if s.audioSlot != nil {
-		s.audioSlot.fail()
+	if sl := s.slot(); sl != nil {
+		sl.fail()
 	}
 	s.cancel()
 }
@@ -1142,11 +1254,12 @@ func (s *webrtcCameraSession) reason() string {
 // commitAudio publishes the WebRTC audio hub to camera_sound once the first decoded video frame
 // succeeds, preventing early WebRTC audio from being accepted for a session that falls back to HLS.
 func (s *webrtcCameraSession) commitAudio() {
-	if !s.wantAudio || s.audioSlot == nil {
+	if !s.wantAudio {
 		return
 	}
 	s.audioStateMu.Lock()
-	if s.audioCommitted {
+	sl := s.audioSlot
+	if sl == nil || s.audioCommitted {
 		s.audioStateMu.Unlock()
 		return
 	}
@@ -1156,7 +1269,7 @@ func (s *webrtcCameraSession) commitAudio() {
 
 	if ready {
 		if hub := s.audioHub.Load(); hub != nil {
-			s.audioSlot.setHub(hub)
+			sl.setHub(hub)
 		}
 		return
 	}
@@ -1171,7 +1284,7 @@ func (s *webrtcCameraSession) commitAudio() {
 			stillNotReady := !s.audioReady
 			s.audioStateMu.Unlock()
 			if stillNotReady {
-				s.audioSlot.fail()
+				sl.fail()
 			}
 		case <-s.ctx.Done():
 		}
@@ -1224,12 +1337,28 @@ func (s *webrtcCameraSession) readVideoTrack(track *webrtc.TrackRemote, fmtp str
 	if fmtp != "" {
 		asm.SeedFromFMTP(fmtp)
 	}
+	trackStart := time.Now()
 	deliver := func(aus []h264AccessUnit) {
 		s.deliverAUBatch(aus, asm)
+		if !s.gotFirstIDR.Load() || len(aus) > 0 {
+			st := asm.Stats()
+			s.storeAsmStats(st)
+			if !s.preferTCP && !s.gotFirstIDR.Load() &&
+				s.remTCPCands.Load() > 0 &&
+				st.Gaps >= webrtcUDPLossMinGaps &&
+				st.IDRsSeen == 0 &&
+				time.Since(trackStart) >= webrtcUDPLossWait {
+				// High-bitrate UDP IDR bursts are losing packets in transit (e.g. 2.4 GHz Wi-Fi AP
+				// TX queue drops) while the remote gateway advertised passive ICE-TCP. Abort UDP
+				// early (keeping audioSlot intact) so tryWebRTCStream retries immediately over TCP.
+				s.detachAudioSlot()
+				s.setFatal("udp_loss_retry_tcp")
+			}
+		}
 	}
 	for {
-		if asm.HasPending() {
-			_ = track.SetReadDeadline(time.Now().Add(h264ReorderMaxDelay))
+		if exp, ok := asm.NextExpiry(); ok {
+			_ = track.SetReadDeadline(exp)
 		} else {
 			_ = track.SetReadDeadline(time.Time{})
 		}
@@ -1244,6 +1373,7 @@ func (s *webrtcCameraSession) readVideoTrack(track *webrtc.TrackRemote, fmtp str
 				deliver(asm.FlushExpired(time.Now()))
 				continue
 			}
+			s.storeAsmStats(asm.Stats())
 			s.setFatal("video_track_ended")
 			return
 		}
@@ -1252,20 +1382,58 @@ func (s *webrtcCameraSession) readVideoTrack(track *webrtc.TrackRemote, fmtp str
 	}
 }
 
+func (s *webrtcCameraSession) storeAsmStats(st h264AssemblerStats) {
+	s.statGaps.Store(st.Gaps)
+	s.statFirstGap.Store(st.FirstGap)
+	s.statFUAborts.Store(st.FUAborts)
+	s.statBadNAL.Store(st.BadNAL)
+	s.statIDRsSeen.Store(st.IDRsSeen)
+	s.statIDRNoParam.Store(st.IDRNoParam)
+	s.statAUTooBig.Store(st.AUTooBig)
+	s.statMaxPending.Store(uint64(st.MaxPending))
+}
+
 func (s *webrtcCameraSession) logTiming(stage string) {
-	slog.Info("camera: webrtc timing",
+	proto := "udp"
+	if s.preferTCP {
+		proto = "tcp"
+	}
+	args := []any{
 		"entity", s.entity,
 		"stage", stage,
+		"proto", proto,
 		"open_ms", s.openMS.Load(),
 		"gather_ms", s.gatherMS.Load(),
 		"offer_ms", s.offerMS.Load(),
 		"answer_ms", s.answerMS.Load(),
 		"ans_vid", s.ansVidOK.Load(),
+		"nack_fb", s.nackNegotiated.Load(),
+		"rem_tcp", s.remTCPCands.Load(),
 		"ice_ms", s.iceMS.Load(),
 		"track_ms", s.trackMS.Load(),
 		"idr_ms", s.idrMS.Load(),
 		"pkts", s.vidPkts.Load(),
-	)
+	}
+	if sw, sh := s.srcW.Load(), s.srcH.Load(); sw > 0 && sh > 0 {
+		args = append(args,
+			"src", strconv.Itoa(int(sw))+"x"+strconv.Itoa(int(sh)),
+			"bt709", s.srcBT709.Load(),
+			"full", s.srcFullRange.Load(),
+		)
+	}
+	if stage != "ready" {
+		args = append(args,
+			"gaps", s.statGaps.Load(),
+			"first_gap", s.statFirstGap.Load(),
+			"fu_abort", s.statFUAborts.Load(),
+			"bad_nal", s.statBadNAL.Load(),
+			"idr_seen", s.statIDRsSeen.Load(),
+			"idr_noparam", s.statIDRNoParam.Load(),
+			"au_big", s.statAUTooBig.Load(),
+			"max_pend", s.statMaxPending.Load(),
+		)
+	}
+	slog.Info("camera: webrtc timing", args...)
 }
 
 // deliverAUBatch preserves exact loss ordering across assembly and delivery:
@@ -1299,6 +1467,7 @@ func (s *webrtcCameraSession) deliverAUBatch(aus []h264AccessUnit, asm *h264Asse
 // handleAssembledAU buffers the freshest startup GOP while ffmpeg is being prepared, then switches
 // atomically to enqueueAU once startTSWriter attaches. Returns true if au was retained.
 func (s *webrtcCameraSession) handleAssembledAU(au h264AccessUnit, asm *h264Assembler) bool {
+	s.rxAUs.Add(1)
 	if s.needRecovery.Load() && !au.keyframe {
 		return false
 	}
@@ -1308,6 +1477,12 @@ func (s *webrtcCameraSession) handleAssembledAU(au h264AccessUnit, asm *h264Asse
 		var retained bool
 		if au.keyframe {
 			if sz <= webrtcAUByteCap {
+				if au.srcW > 0 && au.srcH > 0 {
+					s.srcW.Store(int32(au.srcW))
+					s.srcH.Store(int32(au.srcH))
+					s.srcBT709.Store(au.bt709)
+					s.srcFullRange.Store(au.fullRange)
+				}
 				s.startupAUs = []h264AccessUnit{au}
 				s.startupBytes = sz
 				s.gotFirstIDR.Store(true)
@@ -1339,6 +1514,12 @@ func (s *webrtcCameraSession) handleAssembledAU(au h264AccessUnit, asm *h264Asse
 	s.bufMu.Unlock()
 
 	if au.keyframe {
+		if au.srcW > 0 && au.srcH > 0 {
+			s.srcW.Store(int32(au.srcW))
+			s.srcH.Store(int32(au.srcH))
+			s.srcBT709.Store(au.bt709)
+			s.srcFullRange.Store(au.fullRange)
+		}
 		s.gotFirstIDR.Store(true)
 		s.videoOnce.Do(func() { close(s.videoReady) })
 	}
@@ -1398,6 +1579,7 @@ func (s *webrtcCameraSession) enqueueAU(au h264AccessUnit, asm *h264Assembler) b
 
 	// Non-keyframe (P-slice): never enqueue after dropping any earlier reference frame.
 	if s.bytes.Load()+sz > webrtcAUByteCap {
+		s.auDrops.Add(1)
 		s.drainAUQueue()
 		asm.ForceRecovery()
 		s.needRecovery.Store(true)
@@ -1409,6 +1591,7 @@ func (s *webrtcCameraSession) enqueueAU(au h264AccessUnit, asm *h264Assembler) b
 		s.bytes.Add(sz)
 		return true
 	default:
+		s.auDrops.Add(1)
 		s.drainAUQueue()
 		asm.ForceRecovery()
 		s.needRecovery.Store(true)
@@ -1492,9 +1675,10 @@ func (s *webrtcCameraSession) readAudioTrack(track *webrtc.TrackRemote, hub *web
 			s.audioStateMu.Lock()
 			s.audioReady = true
 			committed := s.audioCommitted
+			sl := s.audioSlot
 			s.audioStateMu.Unlock()
-			if committed && s.audioSlot != nil {
-				s.audioSlot.setHub(hub)
+			if committed && sl != nil {
+				sl.setHub(hub)
 			}
 		}
 	}
@@ -1574,8 +1758,8 @@ func (s *webrtcCameraSession) Close() {
 		s.lifeMu.Unlock()
 
 		s.cancel()
-		if s.audioSlot != nil {
-			s.audioSlot.fail()
+		if sl := s.slot(); sl != nil {
+			sl.fail()
 		}
 		s.pipeMu.Lock()
 		s.pipeClosed = true
@@ -1596,6 +1780,32 @@ func (s *webrtcCameraSession) Close() {
 		}
 		s.wg.Wait()
 	})
+}
+
+// isPassiveTCPCandidate reports whether an ICE candidate string advertises a passive TCP host
+// endpoint (RFC 6544: "... tcp ... tcptype passive") that Pion active ICE-TCP can dial directly.
+func isPassiveTCPCandidate(cand string) bool {
+	fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(cand), "a="))
+	if len(fields) < 8 || !strings.EqualFold(fields[2], "tcp") {
+		return false
+	}
+	for i := 6; i+1 < len(fields); i++ {
+		if strings.EqualFold(fields[i], "tcptype") && strings.EqualFold(fields[i+1], "passive") {
+			return true
+		}
+	}
+	return false
+}
+
+func countPassiveTCPCandidatesInSDP(sdp string) int {
+	n := 0
+	for _, line := range strings.Split(sdp, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "a=candidate:") && isPassiveTCPCandidate(line) {
+			n++
+		}
+	}
+	return n
 }
 
 // extractH264SpropFromSDP finds the a=fmtp line containing sprop-parameter-sets strictly matching
@@ -1786,18 +1996,31 @@ func (f *Feature) tryWebRTCStream(ctx context.Context, entity string, gen uint64
 		return false, false, false, image.Point{}
 	}
 
-	began := time.Now()
-	startupDeadline := began.Add(webrtcStart)
-
 	onAudioLost := func() {
 		f.markWebRTCAudioLost(audioSlot)
 	}
-	sess, err := startWebRTCCamera(ctx, entity, wantAudio, audioSlot, startupDeadline, onAudioLost)
+
+	preferTCP := webrtcPrefersTCP(entity)
+	retriedTCP := false
+	w, h := cameraFrameSize()
+
+startAttempt:
+	began := time.Now()
+	budget := webrtcStart
+	if retriedTCP {
+		budget = webrtcTCPRetryBudget
+	}
+	startupDeadline := began.Add(budget)
+
+	sess, err := startWebRTCCameraWithMode(ctx, entity, wantAudio, audioSlot, startupDeadline, preferTCP, onAudioLost)
 	if err != nil {
+		if preferTCP {
+			webrtcClearPreferTCP(entity)
+		}
 		f.clearWebRTCAudioSlot(audioSlot)
 		slog.Info("camera: webrtc unavailable, using HLS", "entity", entity, "reason", sanitizeWebRTCReason(err))
 		webrtcFailed(ctx, entity)
-		return false, false, false, image.Point{}
+		return false, false, gotShape, learnedShape
 	}
 
 	teardown := func(recoverAudio bool) {
@@ -1811,9 +2034,11 @@ func (f *Feature) tryWebRTCStream(ctx context.Context, entity string, gen uint64
 
 	// Wait for the first complete H.264 IDR within the single end-to-end startup deadline while
 	// capturing snapshot shape opportunistically in parallel (never stalling WebRTC for 1.2 s).
-	w, h := cameraFrameSize()
 	rem := time.Until(startupDeadline)
 	if rem <= 0 {
+		if preferTCP {
+			webrtcClearPreferTCP(entity)
+		}
 		teardown(false)
 		webrtcFailed(ctx, entity)
 		return false, false, gotShape, learnedShape
@@ -1834,6 +2059,18 @@ func (f *Feature) tryWebRTCStream(ctx context.Context, entity string, gen uint64
 			goto videoReadyDone
 		case <-idrTimer.C:
 			sess.logTiming("timeout")
+			retryTCP := !preferTCP && !retriedTCP && sess.remTCPCands.Load() > 0 && sess.statGaps.Load() >= webrtcUDPLossMinGaps
+			if retryTCP {
+				sess.detachAudioSlot()
+				sess.Close()
+				webrtcMarkPreferTCP(entity)
+				preferTCP, retriedTCP = true, true
+				slog.Info("camera: webrtc udp burst loss, retrying over ICE-TCP", "entity", entity)
+				goto startAttempt
+			}
+			if preferTCP {
+				webrtcClearPreferTCP(entity)
+			}
 			teardown(false)
 			slog.Info("camera: webrtc timed out waiting for keyframe, using HLS", "entity", entity)
 			webrtcFailed(ctx, entity)
@@ -1841,10 +2078,22 @@ func (f *Feature) tryWebRTCStream(ctx context.Context, entity string, gen uint64
 		case <-sess.ctx.Done():
 			idrTimer.Stop()
 			sess.logTiming("ended")
-			teardown(false)
 			if ctx.Err() != nil || !f.viewUp(ctx, entity, gen) {
+				teardown(false)
 				return true, false, gotShape, learnedShape
 			}
+			if !preferTCP && !retriedTCP && sess.reason() == "udp_loss_retry_tcp" {
+				sess.detachAudioSlot()
+				sess.Close()
+				webrtcMarkPreferTCP(entity)
+				preferTCP, retriedTCP = true, true
+				slog.Info("camera: webrtc udp burst loss, retrying over ICE-TCP", "entity", entity)
+				goto startAttempt
+			}
+			if preferTCP {
+				webrtcClearPreferTCP(entity)
+			}
+			teardown(false)
 			slog.Info("camera: webrtc ended before keyframe, using HLS", "entity", entity, "reason", sess.reason())
 			webrtcFailed(ctx, entity)
 			return false, false, gotShape, learnedShape
@@ -1873,48 +2122,55 @@ videoReadyDone:
 		teardown(false)
 		return true, false, gotShape, learnedShape
 	}
-	if time.Until(startupDeadline) <= 0 {
-		teardown(false)
-		webrtcFailed(ctx, entity)
-		return false, false, gotShape, learnedShape
+	covering := CameraFit() == "fill"
+	srcW, srcH := int(sess.srcW.Load()), int(sess.srcH.Load())
+	srcBT709, srcFull := sess.srcBT709.Load(), sess.srcFullRange.Load()
+	if !gotShape && !covering && srcW > 0 && srcH > 0 {
+		// WebRTC beat the snapshot: fit display bounds to the exact SPS aspect ratio so ffmpeg
+		// outputs exact 16:9 (e.g. 1280x720) with zero letterboxing/pad copy overhead.
+		if int64(srcW)*int64(h) > int64(srcH)*int64(w) {
+			h = int(int64(w) * int64(srcH) / int64(srcW))
+		} else {
+			w = int(int64(h) * int64(srcW) / int64(srcH))
+		}
 	}
 	w, h = max(w&^1, 2), max(h&^1, 2)
-
-	covering := CameraFit() == "fill"
+	decodeWait := max(time.Until(startupDeadline), webrtcDecodeStart)
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		teardown(false)
 		webrtcFailed(ctx, entity)
 		return false, false, gotShape, learnedShape
 	}
+	logWebRTCClose := func() {
+		proto := "udp"
+		if sess.preferTCP {
+			proto = "tcp"
+		}
+		slog.Info("camera: webrtc session stats",
+			"entity", entity,
+			"proto", proto,
+			"rx_aus", sess.rxAUs.Load(),
+			"au_drops", sess.auDrops.Load(),
+			"gaps", sess.statGaps.Load(),
+		)
+	}
 	// Try NV12 zero-copy GPU pipe first on Show devices; fall back to RGBA pipe on Spot or if NV12 fails.
 	if cameraNV12() {
-		camNV, err := video.OpenCameraPipeNV12(sess.ctx, pr, w, h, covering)
+		camNV, err := video.OpenCameraPipeNV12(sess.ctx, pr, w, h, srcW, srcH, srcBT709, srcFull, covering)
 		_ = pr.Close() // child owns its inherited read end (or failed cleanly)
 		if err == nil {
-			rem = time.Until(startupDeadline)
-			if rem <= 0 {
-				camNV.Close()
-				_ = pw.Close()
-				teardown(false)
-				webrtcFailed(ctx, entity)
-				return false, false, gotShape, learnedShape
-			}
 			sess.startTSWriter(pw)
-			done, shown = f.showStreamNV12WithStart(ctx, entity, gen, camNV, "webrtc", streaming, rem, sess.commitAudio)
+			done, shown = f.showStreamNV12WithStart(ctx, entity, gen, camNV, "webrtc", streaming, decodeWait, sess.commitAudio)
 			if !done {
 				webrtcFailed(ctx, entity)
 			}
+			logWebRTCClose()
 			teardown(!done && shown)
 			return done, shown, gotShape, learnedShape
 		}
 		_ = pw.Close()
 		slog.Info("camera: webrtc nv12 pipe unavailable, trying rgba pipe", "entity", entity, "reason", sanitizeWebRTCReason(err))
-		if time.Until(startupDeadline) <= 0 {
-			teardown(false)
-			webrtcFailed(ctx, entity)
-			return false, false, gotShape, learnedShape
-		}
 		pr, pw, err = os.Pipe()
 		if err != nil {
 			teardown(false)
@@ -1923,7 +2179,7 @@ videoReadyDone:
 		}
 	}
 
-	cam, err := video.OpenCameraPipe(sess.ctx, pr, w, h, covering)
+	cam, err := video.OpenCameraPipe(sess.ctx, pr, w, h, srcW, srcH, covering)
 	_ = pr.Close()
 	if err != nil {
 		_ = pw.Close()
@@ -1932,19 +2188,12 @@ videoReadyDone:
 		webrtcFailed(ctx, entity)
 		return false, false, gotShape, learnedShape
 	}
-	rem = time.Until(startupDeadline)
-	if rem <= 0 {
-		cam.Close()
-		_ = pw.Close()
-		teardown(false)
-		webrtcFailed(ctx, entity)
-		return false, false, gotShape, learnedShape
-	}
 	sess.startTSWriter(pw)
-	done, shown = f.showStreamWithStart(ctx, entity, gen, cam, w, h, "webrtc", streaming, rem, sess.commitAudio)
+	done, shown = f.showStreamWithStart(ctx, entity, gen, cam, w, h, "webrtc", streaming, decodeWait, sess.commitAudio)
 	if !done {
 		webrtcFailed(ctx, entity)
 	}
+	logWebRTCClose()
 	teardown(!done && shown)
 	return done, shown, gotShape, learnedShape
 }

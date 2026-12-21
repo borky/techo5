@@ -7,6 +7,6 @@ import (
 	"os"
 )
 
-func OpenCameraPipe(context.Context, *os.File, int, int, bool) (*Camera, error) {
+func OpenCameraPipe(context.Context, *os.File, int, int, int, int, bool) (*Camera, error) {
 	return nil, ErrNotInstalled
 }

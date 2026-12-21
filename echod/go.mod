@@ -26,6 +26,7 @@ require (
 	github.com/pion/opus v0.1.1-0.20260806214105-56fe97fcac80
 	github.com/pion/rtcp v1.2.21
 	github.com/pion/rtp v1.10.6
+	github.com/pion/transport/v5 v5.1.7
 	github.com/pion/webrtc/v4 v4.2.30
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/spf13/cobra v1.10.2
@@ -76,7 +77,6 @@ require (
 	github.com/pion/srtp/v3 v3.1.3 // indirect
 	github.com/pion/stun/v4 v4.0.1 // indirect
 	github.com/pion/transport/v4 v4.0.1 // indirect
-	github.com/pion/transport/v5 v5.1.7 // indirect
 	github.com/pion/turn/v5 v5.1.4 // indirect
 	github.com/sagikazarmark/locafero v0.11.0 // indirect
 	github.com/sourcegraph/conc v0.3.1-0.20240121214520-5f936abd7ae8 // indirect

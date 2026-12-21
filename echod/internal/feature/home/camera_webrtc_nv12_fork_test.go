@@ -30,7 +30,7 @@ func TestWebRTCMPEGTSPipeDecodesSingleIDRNV12(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	cam, err := video.OpenCameraPipeNV12(ctx, pr, 160, 120, false)
+	cam, err := video.OpenCameraPipeNV12(ctx, pr, 160, 120, 160, 120, false, false, false)
 	_ = pr.Close()
 	if err != nil {
 		_ = pw.Close()

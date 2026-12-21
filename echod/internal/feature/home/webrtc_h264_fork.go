@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	h264ReorderMaxPkts   = 96
+	h264ReorderMaxPkts   = 512
 	h264ReorderMaxWindow = 1024
-	h264ReorderMaxDelay  = 60 * time.Millisecond
+	h264ReorderMaxDelay  = 150 * time.Millisecond
 	h264FarResyncStreak  = 4
 	h264MaxAUSize        = 2 << 20 // 2 MiB cap per assembled access unit
 	h264MaxParamSetSize  = 4 << 10
@@ -28,9 +28,32 @@ var (
 
 // h264AccessUnit is one complete, validated Annex-B H.264 access unit ready for MPEG-TS muxing.
 type h264AccessUnit struct {
-	annexB   []byte
-	pts90    int64
-	keyframe bool
+	annexB    []byte
+	pts90     int64
+	keyframe  bool
+	srcW      int
+	srcH      int
+	bt709     bool
+	fullRange bool
+}
+
+type h264SPSInfo struct {
+	w         int
+	h         int
+	bt709     bool
+	fullRange bool
+}
+
+// h264AssemblerStats records non-sensitive drop/recovery counters for diagnosing WebRTC startup.
+type h264AssemblerStats struct {
+	Gaps       uint64
+	FirstGap   uint64
+	FUAborts   uint64
+	BadNAL     uint64
+	IDRsSeen   uint64
+	IDRNoParam uint64
+	AUTooBig   uint64
+	MaxPending int
 }
 
 type queuedRTP struct {
@@ -87,6 +110,7 @@ type h264Assembler struct {
 	lastEmitTS uint32
 	extTS      int64
 
+	stats  h264AssemblerStats
 	onLoss func()
 }
 
@@ -102,6 +126,21 @@ func newH264Assembler(onLoss func()) *h264Assembler {
 
 // HasPending reports whether packets are currently waiting in the reorder buffer behind a gap.
 func (a *h264Assembler) HasPending() bool { return len(a.pending) > 0 }
+
+// NextExpiry returns the deadline at which the oldest buffered packet will exceed h264ReorderMaxDelay.
+func (a *h264Assembler) NextExpiry() (time.Time, bool) {
+	if len(a.pending) == 0 {
+		return time.Time{}, false
+	}
+	_, oldestAt, ok := a.oldestPending()
+	if !ok {
+		return time.Time{}, false
+	}
+	return oldestAt.Add(h264ReorderMaxDelay), true
+}
+
+// Stats returns a snapshot of non-sensitive assembler drop and recovery counters.
+func (a *h264Assembler) Stats() h264AssemblerStats { return a.stats }
 
 // SeedFromFMTP defensively parses RFC 6184 sprop-parameter-sets from an SDP fmtp line into the
 // parameter-set cache as a compatibility fallback for streams that omit in-band SPS/PPS.
@@ -180,6 +219,9 @@ func (a *h264Assembler) Push(pkt *rtp.Packet, now time.Time) []h264AccessUnit {
 		a.farStreak = 0
 		if _, dup := a.pending[seq]; !dup {
 			a.pending[seq] = queuedRTP{pkt: pkt, at: now}
+			if len(a.pending) > a.stats.MaxPending {
+				a.stats.MaxPending = len(a.pending)
+			}
 		}
 	}
 
@@ -193,6 +235,9 @@ func (a *h264Assembler) Push(pkt *rtp.Packet, now time.Time) []h264AccessUnit {
 			break
 		}
 		// Unrecoverable gap between a.nextSeq and oldestSeq.
+		if a.stats.FirstGap == 0 {
+			a.stats.FirstGap = uint64(uint16(oldestSeq - a.nextSeq))
+		}
 		a.handleGap()
 		a.nextSeq = oldestSeq
 		out = a.drainContiguous(out)
@@ -230,6 +275,9 @@ func (a *h264Assembler) FlushExpired(now time.Time) []h264AccessUnit {
 		oldestSeq, oldestAt, ok := a.oldestPending()
 		if !ok || now.Sub(oldestAt) < h264ReorderMaxDelay {
 			break
+		}
+		if a.stats.FirstGap == 0 {
+			a.stats.FirstGap = uint64(uint16(oldestSeq - a.nextSeq))
 		}
 		a.handleGap()
 		a.nextSeq = oldestSeq
@@ -284,6 +332,7 @@ func (a *h264Assembler) drainContiguous(out []h264AccessUnit) []h264AccessUnit {
 }
 
 func (a *h264Assembler) handleGap() {
+	a.stats.Gaps++
 	a.resetInFlight()
 	a.needIDR = true
 	a.notifyLoss()
@@ -349,6 +398,7 @@ func (a *h264Assembler) consumePacket(pkt *rtp.Packet, out []h264AccessUnit) []h
 	payload := pkt.Payload
 	if payload[0]&0x80 != 0 {
 		// Forbidden zero bit set on RTP H.264 NAL/indicator header.
+		a.stats.BadNAL++
 		a.abortFU()
 		return out
 	}
@@ -359,6 +409,7 @@ func (a *h264Assembler) consumePacket(pkt *rtp.Packet, out []h264AccessUnit) []h
 			a.abortFU()
 		}
 		if !validRawNAL(payload) {
+			a.stats.BadNAL++
 			a.markBroken()
 			break
 		}
@@ -370,6 +421,7 @@ func (a *h264Assembler) consumePacket(pkt *rtp.Packet, out []h264AccessUnit) []h
 		// Two-pass validation so a malformed trailing entry never commits earlier parameter sets.
 		off := 1
 		if off >= len(payload) {
+			a.stats.BadNAL++
 			a.markBroken()
 			break
 		}
@@ -395,6 +447,7 @@ func (a *h264Assembler) consumePacket(pkt *rtp.Packet, out []h264AccessUnit) []h
 			off += n
 		}
 		if !valid || len(nals) == 0 {
+			a.stats.BadNAL++
 			a.markBroken()
 			break
 		}
@@ -425,6 +478,7 @@ func (a *h264Assembler) consumePacket(pkt *rtp.Packet, out []h264AccessUnit) []h
 			}
 			rebuiltHdr := nri | origType
 			if 1+len(frag) > h264MaxAUSize {
+				a.stats.AUTooBig++
 				a.markBroken()
 				break
 			}
@@ -442,6 +496,7 @@ func (a *h264Assembler) consumePacket(pkt *rtp.Packet, out []h264AccessUnit) []h
 				break
 			}
 			if len(a.fuBuf)+len(frag) > h264MaxAUSize {
+				a.stats.AUTooBig++
 				a.abortFU()
 				break
 			}
@@ -451,6 +506,7 @@ func (a *h264Assembler) consumePacket(pkt *rtp.Packet, out []h264AccessUnit) []h
 				a.inFU = false
 				if !validRawNAL(a.fuBuf) {
 					a.fuBuf = a.fuBuf[:0]
+					a.stats.BadNAL++
 					a.markBroken()
 					break
 				}
@@ -460,6 +516,7 @@ func (a *h264Assembler) consumePacket(pkt *rtp.Packet, out []h264AccessUnit) []h
 		}
 	default:
 		// Unsupported packetization (e.g. STAP-B / MTAP / FU-B / reserved type 0/30/31).
+		a.stats.BadNAL++
 		a.abortFU()
 	}
 
@@ -470,6 +527,7 @@ func (a *h264Assembler) consumePacket(pkt *rtp.Packet, out []h264AccessUnit) []h
 }
 
 func (a *h264Assembler) abortFU() {
+	a.stats.FUAborts++
 	a.inFU = false
 	a.fuBuf = a.fuBuf[:0]
 	a.markBroken()
@@ -486,6 +544,7 @@ func (a *h264Assembler) addNAL(nal []byte) {
 		return
 	}
 	if a.curSize+len(nal)+len(annexBStartCode) > h264MaxAUSize {
+		a.stats.AUTooBig++
 		a.markBroken()
 		return
 	}
@@ -550,9 +609,12 @@ func (a *h264Assembler) flushCurAU(out []h264AccessUnit) []h264AccessUnit {
 		injectPPSList [][]byte
 		dedupSPS      map[uint32]bool
 		dedupPPS      map[uint32]bool
+		spsInfo       h264SPSInfo
 	)
 	if a.curIDR {
+		a.stats.IDRsSeen++
 		if !allSlicesValid || len(slicePPSIDs) == 0 {
+			a.stats.IDRNoParam++
 			a.needIDR = true
 			a.notifyLoss()
 			return out
@@ -565,12 +627,14 @@ func (a *h264Assembler) flushCurAU(out []h264AccessUnit) []h264AccessUnit {
 		for _, ppsID := range slicePPSIDs {
 			pe, ok := a.ppsByID[ppsID]
 			if !ok || len(pe.raw) == 0 {
+				a.stats.IDRNoParam++
 				a.needIDR = true
 				a.notifyLoss()
 				return out
 			}
 			sps, ok := a.spsByID[pe.spsID]
 			if !ok || len(sps) == 0 {
+				a.stats.IDRNoParam++
 				a.needIDR = true
 				a.notifyLoss()
 				return out
@@ -580,6 +644,11 @@ func (a *h264Assembler) flushCurAU(out []h264AccessUnit) []h264AccessUnit {
 				needSPSMap[pe.spsID] = sps
 			}
 			needPPSMap[ppsID] = pe
+		}
+		if len(needSPSIDs) > 0 {
+			if info, ok := parseSPSInfo(needSPSMap[needSPSIDs[0]]); ok {
+				spsInfo = info
+			}
 		}
 		// Verify whether every needed SPS and PPS is already present in-band before the first VCL
 		// slice with each SPS preceding its referencing PPS.
@@ -690,9 +759,13 @@ func (a *h264Assembler) flushCurAU(out []h264AccessUnit) []h264AccessUnit {
 		a.needIDR = false
 	}
 	return append(out, h264AccessUnit{
-		annexB:   buf,
-		pts90:    a.extTS,
-		keyframe: a.curIDR,
+		annexB:    buf,
+		pts90:     a.extTS,
+		keyframe:  a.curIDR,
+		srcW:      spsInfo.w,
+		srcH:      spsInfo.h,
+		bt709:     spsInfo.bt709,
+		fullRange: spsInfo.fullRange,
 	})
 }
 
@@ -783,6 +856,270 @@ func (r *bitReader) readUE() (uint32, bool) {
 		suffix = (suffix << 1) | b
 	}
 	return (uint32(1) << uint(zeros)) - 1 + suffix, true
+}
+
+func (r *bitReader) readBits(n int) (uint32, bool) {
+	if n < 0 || n > 32 {
+		return 0, false
+	}
+	var v uint32
+	for i := 0; i < n; i++ {
+		b, ok := r.readBit()
+		if !ok {
+			return 0, false
+		}
+		v = (v << 1) | b
+	}
+	return v, true
+}
+
+func (r *bitReader) readSE() (int32, bool) {
+	u, ok := r.readUE()
+	if !ok {
+		return 0, false
+	}
+	if u&1 == 1 {
+		return int32((u + 1) >> 1), true
+	}
+	return -int32(u >> 1), true
+}
+
+func isH264HighProfile(profileIDC byte) bool {
+	switch profileIDC {
+	case 100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135:
+		return true
+	default:
+		return false
+	}
+}
+
+// parseSPSDimensions decodes cropped display width and height from an H.264 SPS NAL unit per
+// ISO/IEC 14496-10 §7.3.2.1.1 so the WebRTC decoder pipe can pick optimal threading before start.
+func parseSPSDimensions(nal []byte) (int, int, bool) {
+	info, ok := parseSPSInfo(nal)
+	if !ok {
+		return 0, 0, false
+	}
+	return info.w, info.h, true
+}
+
+// parseSPSInfo decodes cropped display dimensions plus VUI color matrix (BT.709 vs BT.601) and
+// range (full vs limited) from an H.264 SPS NAL unit (ISO/IEC 14496-10 §7.3.2.1.1 & Annex E.1.1).
+// Passing exact color flags to the GPU NV12 shader lets ffmpeg skip expensive CPU YUV range/matrix
+// conversion on full-range IP cameras (yuvj420p), nearly doubling 4K decode throughput.
+func parseSPSInfo(nal []byte) (h264SPSInfo, bool) {
+	if len(nal) < 5 || nal[0]&0x80 != 0 || nal[0]&0x1F != 7 || len(nal) > h264MaxParamSetSize {
+		return h264SPSInfo{}, false
+	}
+	rbsp := rbspHeader(nal, len(nal))
+	if len(rbsp) < 4 {
+		return h264SPSInfo{}, false
+	}
+	profileIDC := rbsp[0]
+	br := bitReader{b: rbsp[3:]}
+	if spsID, ok := br.readUE(); !ok || spsID > 31 {
+		return h264SPSInfo{}, false
+	}
+	chromaFormatIDC := uint32(1)
+	separateColourPlane := uint32(0)
+	if isH264HighProfile(profileIDC) {
+		var ok bool
+		if chromaFormatIDC, ok = br.readUE(); !ok || chromaFormatIDC > 3 {
+			return h264SPSInfo{}, false
+		}
+		if chromaFormatIDC == 3 {
+			if separateColourPlane, ok = br.readBit(); !ok {
+				return h264SPSInfo{}, false
+			}
+		}
+		if _, ok = br.readUE(); !ok { // bit_depth_luma_minus8
+			return h264SPSInfo{}, false
+		}
+		if _, ok = br.readUE(); !ok { // bit_depth_chroma_minus8
+			return h264SPSInfo{}, false
+		}
+		if _, ok = br.readBit(); !ok { // qpprime_y_zero_transform_bypass_flag
+			return h264SPSInfo{}, false
+		}
+		scalingPresent, ok := br.readBit()
+		if !ok {
+			return h264SPSInfo{}, false
+		}
+		if scalingPresent == 1 {
+			nLists := 8
+			if chromaFormatIDC == 3 {
+				nLists = 12
+			}
+			for i := 0; i < nLists; i++ {
+				present, ok := br.readBit()
+				if !ok {
+					return h264SPSInfo{}, false
+				}
+				if present == 1 {
+					listSize := 16
+					if i >= 6 {
+						listSize = 64
+					}
+					lastScale, nextScale := int32(8), int32(8)
+					for j := 0; j < listSize; j++ {
+						if nextScale != 0 {
+							delta, ok := br.readSE()
+							if !ok {
+								return h264SPSInfo{}, false
+							}
+							nextScale = (lastScale + delta + 256) % 256
+						}
+						if nextScale != 0 {
+							lastScale = nextScale
+						}
+					}
+				}
+			}
+		}
+	}
+	if _, ok := br.readUE(); !ok { // log2_max_frame_num_minus4
+		return h264SPSInfo{}, false
+	}
+	pocType, ok := br.readUE()
+	if !ok {
+		return h264SPSInfo{}, false
+	}
+	switch pocType {
+	case 0:
+		if _, ok = br.readUE(); !ok { // log2_max_pic_order_cnt_lsb_minus4
+			return h264SPSInfo{}, false
+		}
+	case 1:
+		if _, ok = br.readBit(); !ok { // delta_pic_order_always_zero_flag
+			return h264SPSInfo{}, false
+		}
+		if _, ok = br.readSE(); !ok { // offset_for_non_ref_pic
+			return h264SPSInfo{}, false
+		}
+		if _, ok = br.readSE(); !ok { // offset_for_top_to_bottom_field
+			return h264SPSInfo{}, false
+		}
+		nCycle, ok := br.readUE()
+		if !ok || nCycle > 255 {
+			return h264SPSInfo{}, false
+		}
+		for i := uint32(0); i < nCycle; i++ {
+			if _, ok = br.readSE(); !ok {
+				return h264SPSInfo{}, false
+			}
+		}
+	case 2:
+	default:
+		return h264SPSInfo{}, false
+	}
+	if _, ok = br.readUE(); !ok { // max_num_ref_frames
+		return h264SPSInfo{}, false
+	}
+	if _, ok = br.readBit(); !ok { // gaps_in_frame_num_value_allowed_flag
+		return h264SPSInfo{}, false
+	}
+	wMbsMinus1, ok := br.readUE()
+	if !ok || wMbsMinus1 > 1023 {
+		return h264SPSInfo{}, false
+	}
+	hMapMinus1, ok := br.readUE()
+	if !ok || hMapMinus1 > 1023 {
+		return h264SPSInfo{}, false
+	}
+	frameMbsOnly, ok := br.readBit()
+	if !ok {
+		return h264SPSInfo{}, false
+	}
+	if frameMbsOnly == 0 {
+		if _, ok = br.readBit(); !ok { // mb_adaptive_frame_field_flag
+			return h264SPSInfo{}, false
+		}
+	}
+	if _, ok = br.readBit(); !ok { // direct_8x8_inference_flag
+		return h264SPSInfo{}, false
+	}
+	cropping, ok := br.readBit()
+	if !ok {
+		return h264SPSInfo{}, false
+	}
+	var cropL, cropR, cropT, cropB uint32
+	if cropping == 1 {
+		if cropL, ok = br.readUE(); !ok {
+			return h264SPSInfo{}, false
+		}
+		if cropR, ok = br.readUE(); !ok {
+			return h264SPSInfo{}, false
+		}
+		if cropT, ok = br.readUE(); !ok {
+			return h264SPSInfo{}, false
+		}
+		if cropB, ok = br.readUE(); !ok {
+			return h264SPSInfo{}, false
+		}
+	}
+	w := int(wMbsMinus1+1) * 16
+	h := int(hMapMinus1+1) * 16 * int(2-frameMbsOnly)
+	if cropping == 1 {
+		chromaArrayType := chromaFormatIDC
+		if separateColourPlane == 1 {
+			chromaArrayType = 0
+		}
+		var unitX, unitY int
+		switch chromaArrayType {
+		case 0:
+			unitX, unitY = 1, int(2-frameMbsOnly)
+		case 1:
+			unitX, unitY = 2, 2*int(2-frameMbsOnly)
+		case 2:
+			unitX, unitY = 2, int(2-frameMbsOnly)
+		case 3:
+			unitX, unitY = 1, int(2-frameMbsOnly)
+		}
+		w -= int(cropL+cropR) * unitX
+		h -= int(cropT+cropB) * unitY
+	}
+	if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+		return h264SPSInfo{}, false
+	}
+
+	// Best-effort Annex E.1.1 VUI color signaling; default BT.709 for HD (>=720p) and limited range.
+	info := h264SPSInfo{w: w, h: h, bt709: h >= 720, fullRange: false}
+	if vuiPresent, ok := br.readBit(); ok && vuiPresent == 1 {
+		if arPresent, ok := br.readBit(); ok {
+			if arPresent == 1 {
+				if arIDC, ok := br.readBits(8); ok && arIDC == 255 {
+					_, _ = br.readBits(16) // sar_width
+					_, _ = br.readBits(16) // sar_height
+				}
+			}
+			if ovPresent, ok := br.readBit(); ok {
+				if ovPresent == 1 {
+					_, _ = br.readBit() // overscan_appropriate_flag
+				}
+				if vstPresent, ok := br.readBit(); ok && vstPresent == 1 {
+					if _, ok := br.readBits(3); ok { // video_format
+						if vfr, ok := br.readBit(); ok {
+							info.fullRange = vfr == 1
+							if cdPresent, ok := br.readBit(); ok && cdPresent == 1 {
+								_, ok1 := br.readBits(8) // colour_primaries
+								_, ok2 := br.readBits(8) // transfer_characteristics
+								mat, ok3 := br.readBits(8)
+								if ok1 && ok2 && ok3 {
+									switch mat {
+									case 1: // BT.709
+										info.bt709 = true
+									case 5, 6: // BT.470BG / SMPTE 170M (BT.601)
+										info.bt709 = false
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return info, true
 }
 
 func parseSPSID(nal []byte) (uint32, bool) {

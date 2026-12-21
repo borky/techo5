@@ -45,7 +45,7 @@ type Camera struct {
 // carries the stream's token: it is an argument to the decoder, so the image mounts /proc so that only
 // root sees another user's arguments (boot.sh), and it is never logged (hideTokens).
 func cameraArgs(url string, w, h int, insecure bool, proxy string, filter string) []string {
-	a := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-max_pixels", maxPixels}
+	a := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-max_pixels", cameraMaxPixels}
 	a = append(a, netArgs(url, caFileIf(), insecure, proxy)...)
 	a = append(a, "-threads", strconv.Itoa(threads(h)), "-re", "-live_start_index", "-1",
 		"-fflags", "nobuffer", "-flags", "low_delay",
@@ -124,6 +124,12 @@ func (c *Camera) Next(wait time.Duration) (*image.RGBA, error) {
 	img := c.frame
 	_ = c.d.video.SetReadDeadline(time.Now().Add(wait))
 	if _, err := io.ReadFull(c.d.video, img.Pix); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			select {
+			case <-c.d.done:
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
 		select {
 		case <-c.d.done:
 			if why := c.d.stderr.lastRawFinal(); why != "" {

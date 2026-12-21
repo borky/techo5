@@ -25,9 +25,11 @@ import (
 //     nor synchronous GPU slot presents (WithSlot) can ever race against Next() writes or Close().
 
 const (
-	cameraNV12MaxW  = 896
-	cameraNV12MaxH  = 640
-	cameraNV12Slots = 4
+	cameraNV12MaxW   = 1280
+	cameraNV12MaxH   = 800
+	cameraNV12SDMaxW = 896
+	cameraNV12SDMaxH = 640
+	cameraNV12Slots  = 4
 )
 
 // cameraNV12Buf owns one ring buffer (memfd slot or heap fallback) with RWMutex + versioned gen.
@@ -181,6 +183,8 @@ type CameraNV12 struct {
 	bufW, bufH   int
 	cropW, cropH int
 	dispW, dispH int
+	bt709        bool
+	fullRange    bool
 	bufs         [cameraNV12Slots]*cameraNV12Buf
 	next         int
 	lastIdx      int
@@ -193,19 +197,24 @@ func CameraNV12Ready() bool {
 }
 
 // cameraNV12Dims computes the aligned NV12 buffer size and active crop rect for a display target
-// of dispW x dispH, capping the decoded size to 896x640 while preserving aspect ratio.
+// of dispW x dispH, capping to cameraNV12MaxW x cameraNV12MaxH (native 1280x800 on Show 8) while
+// preserving aspect ratio.
 func cameraNV12Dims(dispW, dispH, align int) (bufW, bufH, cropW, cropH int) {
-	if dispW < 2 || dispH < 2 {
+	return cameraNV12DimsCapped(dispW, dispH, align, cameraNV12MaxW, cameraNV12MaxH)
+}
+
+func cameraNV12DimsCapped(dispW, dispH, align, maxW, maxH int) (bufW, bufH, cropW, cropH int) {
+	if dispW < 2 || dispH < 2 || maxW < 2 || maxH < 2 {
 		return 0, 0, 0, 0
 	}
 	cw, ch := dispW, dispH
-	if cw > cameraNV12MaxW {
-		ch = ch * cameraNV12MaxW / cw
-		cw = cameraNV12MaxW
+	if cw > maxW {
+		ch = ch * maxW / cw
+		cw = maxW
 	}
-	if ch > cameraNV12MaxH {
-		cw = cw * cameraNV12MaxH / ch
-		ch = cameraNV12MaxH
+	if ch > maxH {
+		cw = cw * maxH / ch
+		ch = maxH
 	}
 	cw = max(cw&^1, 2)
 	ch = max(ch&^1, 2)
@@ -217,23 +226,49 @@ func cameraNV12Dims(dispW, dispH, align int) (bufW, bufH, cropW, cropH int) {
 }
 
 // cameraNV12Filter builds the ffmpeg filter outputting linear BT.709 limited-range NV12 frames.
+// Uses proper filtered scaling ("bilinear" by default, or "area" when downscaling high-res Clear
+// streams via cameraNV12FilterWithFlags) instead of fast_bilinear, which aliases badly on 2x-4x
+// downscales and visibly degrades clarity compared to full-resolution snapshots.
 func cameraNV12Filter(bufW, bufH, cropW, cropH int, covering bool) string {
+	return cameraNV12FilterWithFlags(bufW, bufH, cropW, cropH, covering, "bilinear")
+}
+
+func cameraNV12FilterWithFlags(bufW, bufH, cropW, cropH int, covering bool, scaleFlags string) string {
+	return cameraNV12FilterSpec(bufW, bufH, cropW, cropH, covering, scaleFlags, true, false)
+}
+
+// cameraNV12FilterSpec builds the ffmpeg NV12 filter. When convertColor is false, the stream's
+// native YUV matrix and range pass straight through to the GPU NV12 shader (avoiding slow scalar
+// libswscale color-range conversion on full-range yuvj420p 4K IP cameras, +67% faster on Show 8).
+// When exactFit is true (source aspect already matches cropW x cropH and bufW == cropW), pad is
+// omitted to avoid an extra full-frame copy per frame.
+func cameraNV12FilterSpec(bufW, bufH, cropW, cropH int, covering bool, scaleFlags string, convertColor, exactFit bool) string {
+	if scaleFlags == "" {
+		scaleFlags = "bilinear"
+	}
+	colorOpts := ""
+	if convertColor {
+		colorOpts = ":out_color_matrix=bt709:out_range=limited"
+	}
 	if covering {
-		f := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase:flags=fast_bilinear:out_color_matrix=bt709:out_range=limited,crop=%d:%d",
-			cropW, cropH, cropW, cropH)
+		f := fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=increase:flags=%s%s,crop=%d:%d",
+			cropW, cropH, scaleFlags, colorOpts, cropW, cropH)
 		if bufW > cropW || bufH > cropH {
 			f += fmt.Sprintf(",pad=%d:%d:0:0:color=black", bufW, bufH)
 		}
 		return f + ",format=nv12"
 	}
-	return fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear:out_color_matrix=bt709:out_range=limited,pad=%d:%d:floor((%d-iw)/4)*2:floor((%d-ih)/4)*2:color=black,format=nv12",
-		cropW, cropH, bufW, bufH, cropW, cropH)
+	if exactFit && bufW == cropW && bufH == cropH {
+		return fmt.Sprintf("scale=%d:%d:flags=%s%s,format=nv12", cropW, cropH, scaleFlags, colorOpts)
+	}
+	return fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease:flags=%s%s,pad=%d:%d:floor((%d-iw)/4)*2:floor((%d-ih)/4)*2:color=black,format=nv12",
+		cropW, cropH, scaleFlags, colorOpts, bufW, bufH, cropW, cropH)
 }
 
 func cameraNV12Args(url string, h int, insecure bool, proxy string, filter string) []string {
-	a := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-max_pixels", maxPixels}
+	a := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-max_pixels", cameraMaxPixels}
 	a = append(a, netArgs(url, caFileIf(), insecure, proxy)...)
-	a = append(a, "-threads", strconv.Itoa(threads(h)), "-re", "-live_start_index", "-1",
+	a = append(a, "-threads", strconv.Itoa(max(threads(h), 4)), "-re", "-live_start_index", "-1",
 		"-fflags", "nobuffer", "-flags", "low_delay",
 		"-probesize", "500000", "-analyzeduration", "500000",
 		"-i", url,
@@ -244,9 +279,9 @@ func cameraNV12Args(url string, h int, insecure bool, proxy string, filter strin
 }
 
 func cameraRTSPNV12Args(addr string, h int, filter string) []string {
-	a := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-max_pixels", maxPixels}
+	a := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-max_pixels", cameraMaxPixels}
 	a = append(a, rtspInput("video")...)
-	a = append(a, "-threads", strconv.Itoa(threads(h)), "-i", addr,
+	a = append(a, "-threads", strconv.Itoa(max(threads(h), 4)), "-i", addr,
 		"-map", "0:v:0", "-an", "-sn", "-dn",
 		"-vf", filter, "-fps_mode", "passthrough",
 		"-f", "rawvideo", "-pix_fmt", "nv12", "pipe:3")
@@ -262,6 +297,7 @@ func newCameraNV12(d *decoder, bufW, bufH, cropW, cropH, dispW, dispH int, relea
 		cropH:   cropH,
 		dispW:   dispW,
 		dispH:   dispH,
+		bt709:   true,
 		lastIdx: -1,
 		release: release,
 	}
@@ -334,9 +370,11 @@ func OpenCameraRTSPNV12(ctx context.Context, addr, user, pass string, dispW, dis
 }
 
 // OpenCameraPipeNV12 starts decoding a live MPEG-TS video stream from input directly into the
-// leased 4-slot GPU NV12 memfd ring using the network-isolated startPipe sandbox. The caller
-// still owns input and should close its copy after OpenCameraPipeNV12 returns.
-func OpenCameraPipeNV12(ctx context.Context, input *os.File, dispW, dispH int, covering bool) (*CameraNV12, error) {
+// leased 4-slot GPU NV12 memfd ring using the network-isolated startPipe sandbox. srcW/srcH and
+// bt709/fullRange come from the parsed H.264 SPS (0 if unknown); when srcW/srcH are known, native
+// YUV passes straight through ffmpeg without CPU color-space conversion and the GPU shader applies
+// the exact BT.601/BT.709 and limited/full matrix in hardware.
+func OpenCameraPipeNV12(ctx context.Context, input *os.File, dispW, dispH, srcW, srcH int, bt709, fullRange, covering bool) (*CameraNV12, error) {
 	if input == nil {
 		return nil, errors.New("video: nil camera pipe input")
 	}
@@ -346,16 +384,38 @@ func OpenCameraPipeNV12(ctx context.Context, input *os.File, dispW, dispH int, c
 	if !Installed() {
 		return nil, errors.New("video: this image has no decoder")
 	}
-	bufW, bufH, cropW, cropH := cameraNV12Dims(dispW, dispH, gpu.NV12StrideAlign())
+	maxW, maxH := cameraNV12MaxW, cameraNV12MaxH
+	scaleFlags := "bilinear"
+	if srcW > 0 && srcH > 0 && srcW <= cameraNV12SDMaxW && srcH <= cameraNV12SDMaxH {
+		// Small sub-streams (e.g. 640x360 fluent): avoid wasting CPU upscaling to 1280x720;
+		// keep lightweight <=896x640 NV12 and let GPU GL_LINEAR handle the final stretch.
+		maxW, maxH = cameraNV12SDMaxW, cameraNV12SDMaxH
+	}
+	bufW, bufH, cropW, cropH := cameraNV12DimsCapped(dispW, dispH, gpu.NV12StrideAlign(), maxW, maxH)
 	if bufW <= 0 || bufH <= 0 {
 		return nil, fmt.Errorf("video: invalid nv12 camera dims for %dx%d", dispW, dispH)
 	}
-	filter := cameraNV12Filter(bufW, bufH, cropW, cropH, covering)
-	d, err := startPipe(ctx, cameraPipeArgs(bufH, filter, "nv12"), input)
+	switch {
+	case srcW > 0 && srcH > 0 && srcW*srcH > 2560*1440:
+		// True 4K (>2K) downscaled ~3x to native 1280x720: fast_bilinear sustains ~20 fps on Show 8
+		// without CPU color-range conversion while preserving 1:1 native 1280x720 display pixels.
+		scaleFlags = "fast_bilinear"
+	case srcW > cropW || srcH > cropH:
+		scaleFlags = "area"
+	}
+	hasSPS := srcW > 0 && srcH > 0
+	exactFit := hasSPS && int64(srcW)*int64(cropH) == int64(srcH)*int64(cropW)
+	filter := cameraNV12FilterSpec(bufW, bufH, cropW, cropH, covering, scaleFlags, !hasSPS, exactFit)
+	d, err := startPipe(ctx, cameraPipeArgs(bufH, srcW, srcH, filter, "nv12"), input)
 	if err != nil {
 		return nil, err
 	}
-	return newCameraNV12(d, bufW, bufH, cropW, cropH, dispW, dispH, nil), nil
+	c := newCameraNV12(d, bufW, bufH, cropW, cropH, dispW, dispH, nil)
+	if hasSPS {
+		c.bt709 = bt709
+		c.fullRange = fullRange
+	}
+	return c, nil
 }
 
 // acquireWriteSlot locks a ring slot that is neither the most recently published frame nor pinned
@@ -410,6 +470,12 @@ func (c *CameraNV12) readNextFrom(r io.Reader, wait time.Duration, hasDecoder bo
 	b.mu.Unlock()
 	if err != nil {
 		if hasDecoder && c.d != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				select {
+				case <-c.d.done:
+				case <-time.After(250 * time.Millisecond):
+				}
+			}
 			select {
 			case <-c.d.done:
 				if why := c.d.stderr.lastRawFinal(); why != "" {
@@ -431,8 +497,8 @@ func (c *CameraNV12) readNextFrom(r io.Reader, wait time.Duration, hasDecoder bo
 		CropH:     c.cropH,
 		DispW:     c.dispW,
 		DispH:     c.dispH,
-		BT709:     true,
-		FullRange: false,
+		BT709:     c.bt709,
+		FullRange: c.fullRange,
 	}, nil
 }
 
