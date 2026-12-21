@@ -313,6 +313,47 @@ files it touches, so it can be carried across upstream updates.
     `echod/internal/feature/alarm/alarm.go`, `away.go`, `schedule.go`, `skip.go`, `away_test.go`.
     Reviewed across 4 rounds; tried on an Echo Show 8 1st gen.
 
+- **Online radio player enhancements: playlists, inline ICY metadata, and AAC/HLS fallback** (on
+  `develop`). Broadens direct online radio playback on the device's own audio player while keeping
+  idle overhead at zero and normal MP3/Ogg/FLAC/WAV playback pure Go.
+  - *How:*
+    - Pure-Go playlist unwrapping resolves `.m3u`, `.pls` (ordered by `FileN`), and `.xspf`
+      (`<location>`) links up to 3 hops and 4 fallback mirrors (64 KiB body cap, 4 s per-entry
+      handshake cap on non-final entries) and detects `#EXT-X-` HLS manifests (including >64 KiB
+      DVR playlists).
+    - Inline SHOUTcast/Icecast metadata (`Icy-MetaData: 1` / `Icy-MetaInt`) is stripped in-line
+      with zero extra goroutines and a single reusable `<= 4 KiB` buffer, using byte-safe ASCII
+      matching, Windows-1252 fallback decoding, 1/sec coalescing rate limiting, and 15 s
+      external-service poll pacing with outage takeover in Now Playing (`feature/home/meta.go`).
+    - When built-in pure-Go decoders return `unplayable`, screen devices carrying `techo5-ffmpeg`
+      (excluded on `dot` and `panel`) fall back to a single-threaded, audio-only `techo5-ffmpeg`
+      helper (`-threads 1 -vn -sn -dn`, `nice -n 5`, `oom_score_adj = 1000`, `ulimit -v 196608`):
+      zero-network `pipe:3` for AAC/HE-AAC/mislabelled ADTS reusing the already-open HTTP stream,
+      and authenticated `publicGuardProxy` (refusing RFC1918, loopback, own IPs, link-local,
+      multicast, and on-link LAN prefixes including global IPv6 `/64` subnets) + self-flushing
+      `TECHO5-VIDEO-PROXY` fence sub-chain for internet HLS `.m3u8` even when `Video.On` is off.
+    - SSRF and redirect hardening (`streamclient.go`, `netguard`) defeats mixed public+private DNS
+      records, DNS rebinding, and pooled connection reuse (`publicStreamClient` + `httptrace.GotConn`
+      `peerGuard`), while preserving dual-stack home servers, slow LAN DNS, guarded add-on
+      public-to-LAN redirects, 30 s live connect/mirror budgets, and 8 s live silent-body recovery.
+    - Standalone Radio Browser discovery and voice playback (`home/local.go`, `assistant/radio.go`)
+      accept MP3, Ogg Vorbis, Ogg Opus, and FLAC natively without Music Assistant (plus
+      AAC/HE-AAC/HLS when the external decoder is ready), falling back to Music Assistant on
+      `unplayable`.
+  - *Why fork-only:* wires `feature/media` to `feature/video`'s `techo5-ffmpeg` helper on screen
+    devices (pure-Go playlist unwrapping, ICY metadata, and Ogg/Opus/FLAC Radio Browser support can
+    be split out for upstream separately).
+  - *Turn it on:* always active; AAC/HE-AAC/HLS fallback activates automatically on images carrying
+    `techo5-ffmpeg` and falls through to Music Assistant / `OnUnplayable` on `dot` and `panel`.
+  - *Files:* `echod/internal/feature/media/playlist_fork.go`, `icy_fork.go`, `fallback_fork.go`,
+    `radio_enhancements_fork_test.go`, `stream.go`, `streamclient.go`, `mp3stream.go`, `player.go`,
+    `resume.go`; `echod/internal/feature/video/audio_fork.go`, `audio_fork_test.go`, `guard.go`,
+    `fence.go`; `echod/internal/feature/home/home.go`, `local.go`, `meta.go`,
+    `icy_meta_fork_test.go`; `echod/internal/feature/assistant/radio.go`, `ma_test.go`;
+    `echod/internal/lib/netguard/netguard.go`, `own_panel.go`;
+    `echod/internal/hardware/metrics/addresses_panel.go`.
+    Reviewed across 10 rounds; deployed and verified on an Echo Show 8 1st gen.
+
 ## Planned
 
 - Nothing at the moment. (A louder, livelier speaker on the Echo Show 5 1st gen is now Stock volume
