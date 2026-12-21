@@ -21,6 +21,7 @@ func init() {
 	saves["ytapp-oauth"] = saveYTAppOAuth
 	tabFor["ytapp"], tabFor["ytapp-remove"], tabFor["ytapp-oauth"] = "screen", "screen", "screen"
 	sectionFor["ytapp"], sectionFor["ytapp-remove"], sectionFor["ytapp-oauth"] = "ytcast", "ytcast", "ytcast"
+	stashSecret["client_secret"] = true
 }
 
 func ytappSetupBlock(w http.ResponseWriter, token string) {
@@ -62,7 +63,7 @@ func ytappSetupBlock(w http.ResponseWriter, token string) {
 	hidden(w, token, "ytapp-oauth")
 	fmt.Fprintf(w, `<p class="note">%s</p>`, tr("web_ytapp_oauth_note"))
 	fmt.Fprintf(w, `<p><label>%s<input type="text" name="client_id" autocomplete="off" placeholder="...apps.googleusercontent.com"></label></p>`, tr("web_ytapp_client_id"))
-	fmt.Fprintf(w, `<p><label>%s<input type="password" name="client_secret" autocomplete="off"></label></p>`, tr("web_ytapp_client_secret"))
+	fmt.Fprint(w, secretField("ytapp_client_secret", tr("web_ytapp_client_secret"), "client_secret", ytapp.Get().HasCustomOAuth(), ""))
 	fmt.Fprintf(w, `<p><button type="submit">%s</button></p></form></details>`, tr("web_save"))
 }
 

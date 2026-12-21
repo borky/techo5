@@ -65,16 +65,16 @@ type Feature struct {
 
 	wake chan struct{}
 
-	mu        sync.Mutex
-	watching  bool // the camera is being read now
-	present   bool
-	lastSeen  time.Time
-	watchFrom time.Time // when the current watch began: an empty room is only an empty room after hold
-	stoppedAt time.Time // when the last watch ended: a short break (the camera restarted) changes nothing
-	det       detector
-	cover     coverDetector
-	lastRoom  time.Time // when the room detector last took a frame: it wants about two a second
-	skip      int       // frames still to pass over: the camera's first ones, after a start
+	mu           sync.Mutex
+	watching     bool // the camera is being read now
+	present      bool
+	lastSeen     time.Time
+	watchFrom    time.Time // when the current watch began: an empty room is only an empty room after hold
+	stoppedAt    time.Time // when the last watch ended: a short break (the camera restarted) changes nothing
+	det          detector
+	cover        coverDetector
+	lastRoom     time.Time  // when the room detector last took a frame: it wants about two a second
+	skip         int        // frames still to pass over: the camera's first ones, after a start
 	hushUntil    time.Time  // the device's own light changing (Hush): frames until then are not compared
 	passed       passStats  // the looks passed over while nobody is near, for the log (passover.go)
 	passedRollup passRollup // 15-minute persistent rollup of worth-logging minutes (passover.go)

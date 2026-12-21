@@ -424,11 +424,11 @@ func TestKeepAliveRetryBoundsAndHelperSnoozeDurability(t *testing.T) {
 }
 
 // Round 2 P1 regressions:
-// 1. Changing followed helpers must never shift an unrelated local alarm's or existing helper's boundary.
-// 2. Live due() must respect durable armedAt so newly armed undated one-offs never fire for a past
-//    occurrence inside (last, now].
-// 3. Arming an alarm while AllOff=true commits the alarm, its ArmedSince, and AllOff=false in ONE
-//    atomic state.json write (and propagates write errors cleanly).
+//  1. Changing followed helpers must never shift an unrelated local alarm's or existing helper's boundary.
+//  2. Live due() must respect durable armedAt so newly armed undated one-offs never fire for a past
+//     occurrence inside (last, now].
+//  3. Arming an alarm while AllOff=true commits the alarm, its ArmedSince, and AllOff=false in ONE
+//     atomic state.json write (and propagates write errors cleanly).
 func TestHelperBoundaryIsolationLiveDueGuardAndAtomicAllOn(t *testing.T) {
 	dir := t.TempDir()
 	restore := config.UseWithRestore(filepath.Join(dir, "state.json"))
@@ -523,11 +523,11 @@ func TestHelperBoundaryIsolationLiveDueGuardAndAtomicAllOn(t *testing.T) {
 }
 
 // Round 3 P1 regressions:
-// 1. Re-enabling AllOff must NOT reset last for every source: a reminder due in (last, now] and a
-//    newly armed 07:00 alarm enabled at 06:59:59 still ring at 07:00:01, while an older 06:55 alarm
-//    that fell due while AllOff was true stays suppressed by ArmedAt=06:59:59.
-// 2. An older alive file (06:00) must NOT let away() complete on a pre-NTP clock (06:59) when a
-//    durable ArmedSince (12:00) is ahead of now.
+//  1. Re-enabling AllOff must NOT reset last for every source: a reminder due in (last, now] and a
+//     newly armed 07:00 alarm enabled at 06:59:59 still ring at 07:00:01, while an older 06:55 alarm
+//     that fell due while AllOff was true stays suppressed by ArmedAt=06:59:59.
+//  2. An older alive file (06:00) must NOT let away() complete on a pre-NTP clock (06:59) when a
+//     durable ArmedSince (12:00) is ahead of now.
 func TestAllOnPreservesReminderAndNewAlarmAndAwayGuardsFutureArmedSince(t *testing.T) {
 	dir := t.TempDir()
 	restore := config.UseWithRestore(filepath.Join(dir, "state.json"))
