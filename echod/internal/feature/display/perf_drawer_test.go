@@ -261,7 +261,7 @@ func TestBuildGPUWeatherItems(t *testing.T) {
 }
 
 func TestWeatherBoundaryWait(t *testing.T) {
-	// Minute-precision clock caps at the next minute (and at 4s).
+	// Minute-precision clock runs uninterrupted to the next minute (or remain if tighter).
 	at := time.Date(2026, 10, 4, 14, 7, 58, 700_000_000, time.Local)
 	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
 	s := scene{phase: "idle", slideshow: img, style: styleFacts{kind: styleWeather, chosen: true}}
@@ -269,8 +269,15 @@ func TestWeatherBoundaryWait(t *testing.T) {
 		t.Fatalf("minute boundary wait = %v, want 1.3s", got)
 	}
 	atMid := time.Date(2026, 10, 4, 14, 7, 10, 0, time.Local)
-	if got := weatherBoundaryWait(s, atMid, 30*time.Second); got != 4*time.Second {
-		t.Fatalf("mid-minute wait = %v, want 4s", got)
+	if got := weatherBoundaryWait(s, atMid, time.Minute); got != 50*time.Second {
+		t.Fatalf("mid-minute wait = %v, want 50s (full minute boundary, no 4s stutter cap)", got)
+	}
+	if got := clockKeepDuration(s); got != time.Minute {
+		t.Fatalf("static photo clockKeepDuration = %v, want 1m", got)
+	}
+	plain := scene{phase: "idle", style: styleFacts{kind: styleWeather, chosen: true}}
+	if got := clockKeepDuration(plain); got != artStep {
+		t.Fatalf("plain clockKeepDuration = %v, want %v", got, artStep)
 	}
 	// Analog second hand or running timer caps at the next whole second.
 	analog := scene{phase: "idle", slideshow: img, style: styleFacts{kind: styleAnalog, chosen: true}}
@@ -413,6 +420,7 @@ func TestRoundShadowAndDimAllMatchRef(t *testing.T) {
 		dWant.Pix[i] = uint8(uint32(dWant.Pix[i]) * k >> 8)
 		dWant.Pix[i+1] = uint8(uint32(dWant.Pix[i+1]) * k >> 8)
 		dWant.Pix[i+2] = uint8(uint32(dWant.Pix[i+2]) * k >> 8)
+		dWant.Pix[i+3] = uint8(255 - ((255 - uint32(dWant.Pix[i+3])) * k >> 8))
 	}
 	if !bytes.Equal(dGot.Pix, dWant.Pix) {
 		t.Fatalf("unrolled dimAll differs from reference")
@@ -539,9 +547,9 @@ func (f *fakeFXPrewarmDev) ReleaseFXTexture(slot uint32) {
 func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	var st gpuUIState
 	dev := &fakeFXPrewarmDev{gen: 1}
-	// Thirteen steps are the whole ladder (case 0..12), compiling all sixteen base shader slots
-	// (0..15) for the Unified GPU Layer Runtime, Mode B overlays, weather, turn, clock, and camera.
-	for range 13 {
+	// Sixteen steps are the whole ladder (case 0..15), compiling all sixteen base shader slots
+	// (0..15) plus probing v2-only extra/specialized slots when GPUCaps advertises them.
+	for range 16 {
 		st.prewarmStep(dev)
 	}
 	for _, slot := range []uint32{
@@ -558,11 +566,11 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 		!st.volOK || !st.xfadeOK || !st.dialOK || !st.turnVisOK || !st.camOK || !st.faceOK || !st.overlayOK {
 		t.Fatal("expected all shader OK flags set after prewarm")
 	}
-	// A fourteenth step is a no-op, a new GPU generation restarts the ladder from step 0, and gen 0
+	// A seventeenth step is a no-op, a new GPU generation restarts the ladder from step 0, and gen 0
 	// or the disabled generation are skipped entirely.
 	st.prewarmStep(dev)
-	if st.prewarmIdx != 13 {
-		t.Fatalf("prewarmIdx = %d after the full ladder, want 13 (no further steps)", st.prewarmIdx)
+	if st.prewarmIdx != 16 {
+		t.Fatalf("prewarmIdx = %d after the full ladder, want 16 (no further steps)", st.prewarmIdx)
 	}
 	dev.gen = 2
 	st.prewarmStep(dev)
@@ -1310,43 +1318,52 @@ func TestGPUDashVisModePreservesHeight(t *testing.T) {
 	}
 }
 
-// glowBlobPhases gives the GPU shader the same blob positions CPU glowField computes: sin of each
-// phase matches sin(2*pi*t/period + off) at a large Unix timestamp, and the phases are continuous
-// across midnight UTC.
+// glowBlobPoly gives the GPU shader degree-2 Taylor polynomials for all 4 Lissajous blobs around
+// tMid with ZERO per-pixel sin() calls, matching CPU glowField within <0.0005 (<0.6 px on Show 8)
+// across the full 4 s window and remaining continuous across midnight UTC.
 func TestGlowBlobPhasesMatchCPU(t *testing.T) {
 	const twoPi = 2 * math.Pi
-	checkPhases := func(tSec float64) [8]float32 {
+	amps := [2]float64{0.38, 0.36}
+	checkPoly := func(tSec float64) [8]float64 {
 		t.Helper()
-		p4, p5 := glowBlobPhases(tSec)
-		got := [8]float32{p4[0], p4[1], p4[2], p4[3], p5[0], p5[1], p5[2], p5[3]}
-		for i, b := range glowBlobs {
-			for axis := range 2 {
-				var off, period float64
-				if axis == 0 {
-					off, period = b.phase, b.periodX
-				} else {
-					off, period = b.phase*1.3, b.periodY
-				}
-				want := math.Sin(twoPi*tSec/period + off)
-				have := math.Sin(float64(got[2*i+axis]))
-				if d := math.Abs(have - want); d > 1e-5 {
-					t.Fatalf("t=%v blob %d axis %d: sin(phase)=%v, CPU=%v (diff %v > 1e-5)", tSec, i, axis, have, want, d)
+		const tMid = 2.0
+		p4, p5, p6, p7, p8, p9 := glowBlobPoly(tSec, tMid)
+		c0 := [8]float64{float64(p4[0]), float64(p4[1]), float64(p4[2]), float64(p4[3]), float64(p5[0]), float64(p5[1]), float64(p5[2]), float64(p5[3])}
+		c1 := [8]float64{float64(p6[0]), float64(p6[1]), float64(p6[2]), float64(p6[3]), float64(p7[0]), float64(p7[1]), float64(p7[2]), float64(p7[3])}
+		c2 := [8]float64{float64(p8[0]), float64(p8[1]), float64(p8[2]), float64(p8[3]), float64(p9[0]), float64(p9[1]), float64(p9[2]), float64(p9[3])}
+		var atZero [8]float64
+		for _, since := range []float64{0, 1.0, 2.0, 3.0, 4.0} {
+			dt := since - tMid
+			for i, b := range glowBlobs {
+				for axis := range 2 {
+					var off, period float64
+					if axis == 0 {
+						off, period = b.phase, b.periodX
+					} else {
+						off, period = b.phase*1.3, b.periodY
+					}
+					idx := 2*i + axis
+					want := 0.5 + amps[axis]*math.Sin(twoPi*(tSec+since)/period+off)
+					have := c0[idx] + c1[idx]*dt + c2[idx]*dt*dt
+					if d := math.Abs(have - want); d > 5e-4 {
+						t.Fatalf("t=%v since=%v blob %d axis %d: poly=%v, CPU=%v (diff %v > 5e-4)", tSec, since, i, axis, have, want, d)
+					}
+					if since == 0 {
+						atZero[idx] = have
+					}
 				}
 			}
 		}
-		return got
+		return atZero
 	}
-	checkPhases(1797600000.5)
+	checkPoly(1797600000.5)
 
-	// Right across midnight UTC the phases must not jump (0.2 s of drift on the fastest
-	// period, 89 s, is ~0.014 rad).
-	before := checkPhases(86399.9)
-	after := checkPhases(86400.1)
+	// Right across midnight UTC the blob positions must not jump.
+	before := checkPoly(86399.9)
+	after := checkPoly(86400.1)
 	for i := range before {
-		d := float64(after[i]) - float64(before[i])
-		d = math.Mod(d+math.Pi, twoPi) - math.Pi
-		if math.Abs(d) > 0.05 {
-			t.Fatalf("phase %d jumped %v rad across midnight UTC", i, d)
+		if d := math.Abs(after[i] - before[i]); d > 0.01 {
+			t.Fatalf("blob coord %d jumped %v across midnight UTC", i, d)
 		}
 	}
 }

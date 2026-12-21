@@ -498,6 +498,9 @@ func (d *Display) tryGPUClimateSheet(s scene) (time.Duration, bool) {
 		return 0, false
 	}
 
+	// Pin the selected backdrop (t3/t7/t8) across climate sheet surface allocations until present completes.
+	defer d.gpuUI.pinSlots((1 << fxSlotFrozen) | (1 << fxSlotBlurA) | (1 << fxSlotBlurB))()
+
 	baseProg := fxProgLayerBase
 	baseMode := fxBaseModeT3
 	baseReads := uint32(1 << fxSlotFrozen)
@@ -556,6 +559,13 @@ func (d *Display) tryGPUClimateSheet(s scene) (time.Duration, bool) {
 		cs.climateTop = ctop
 	}
 	r.setClimate(cs.climateZones, cs.climateCard)
+
+	if (baseReads&(1<<fxSlotBlurB)) != 0 && d.gpuUI.texOwner[fxSlotBlurB] != fxOwnerBlur {
+		return 0, false
+	}
+	if (baseReads&(1<<fxSlotFrozen)) != 0 && d.gpuUI.texOwner[fxSlotFrozen] != fxOwnerFreeze {
+		return 0, false
+	}
 
 	cardQuads := [][12]float32{{
 		0, 0, float32(r.w), float32(r.h),

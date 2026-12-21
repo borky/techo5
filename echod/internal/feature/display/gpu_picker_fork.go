@@ -296,14 +296,25 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 	}
 
 	// Publish dismiss zone + visible option zones cleanly from exact option geometry.
+	animAt := time.Now()
+	anim := newGPUAnimTouch(list, fromScroll, scroll, scrollDur, animAt, 0, 0, 0)
 	r.pending = r.pending[:0]
 	r.pending = append(r.pending, zone{r: r.dst.Rect, kind: zoneDismiss})
 	dy := list.Min.Y - scroll
-	visLo := max(0, scroll/optH)
-	visHi := min(n, (scroll+list.Dy()+optH-1)/optH)
+	loY := scroll
+	hiY := scroll + list.Dy()
+	if anim.active {
+		loY = min(loY, max(0, int(fromScroll)))
+		hiY = max(hiY, int(fromScroll)+1+list.Dy())
+	}
+	visLo := max(0, loY/optH)
+	visHi := min(n, (hiY+optH-1)/optH)
 	for i := visLo; i < visHi; i++ {
 		oy := i * optH
-		zr := image.Rect(x0-gap/2, oy, x0+optW+gap/2, oy+optH).Add(image.Pt(0, dy)).Intersect(list)
+		zr := image.Rect(x0-gap/2, oy, x0+optW+gap/2, oy+optH).Add(image.Pt(0, dy))
+		if !anim.active {
+			zr = zr.Intersect(list)
+		}
 		if !zr.Empty() {
 			r.pending = append(r.pending, zone{r: zr, kind: zoneOption, opt: i, label: pv.title, value: pv.opts[i]})
 		}
@@ -312,7 +323,7 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 	var sdfQuads [][12]float32
 	var pressWake time.Duration
 	if s.press.on {
-		z, ok := zoneIn(r.pending, s.press.at, r.s(zoneSlop))
+		z, ok := zoneInAnimated(r.pending, anim, s.press.at, r.s(zoneSlop), animAt)
 		if ok && z.kind == zoneOption {
 			if s.press.down && !s.press.since.IsZero() && now.Sub(s.press.since) < fxRowPressDelay {
 				pressWake = fxRowPressDelay - now.Sub(s.press.since) + 5*time.Millisecond
@@ -323,6 +334,7 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 	}
 	r.zmu.Lock()
 	r.zones, r.pending = r.pending, r.zones
+	r.zoneAnim = anim
 	if isSheet {
 		r.sheetFrames++
 	}
@@ -360,6 +372,7 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 		baseTop:     max(ps.chromeTop, ps.ring.top),
 		portalPill:  ps.chromePortal,
 		clearAlerts: true,
+		animTarget:  animTargetZone,
 	})
 	if !ok {
 		return 0, false
@@ -652,23 +665,36 @@ func (d *Display) tryGPULibraryScroll(s scene, now time.Time) (time.Duration, bo
 		fromScroll, scrollDur, everyMs, untilMs = float64(scroll), 0, 0, 0
 	}
 
+	anim := newGPUAnimTouch(g.view, fromScroll, scroll, scrollDur, time.Now(), 0, 0, 0)
 	zones := make([]mediaZone, 0, len(ls.chromeZone)+len(ls.stripZones)+1)
 	zones = append(zones, ls.chromeZone...)
 	dy := g.view.Min.Y - scroll
+	loY := scroll
+	hiY := scroll + viewH
+	if anim.active {
+		loY = min(loY, max(0, int(fromScroll)))
+		hiY = max(hiY, int(fromScroll)+1+viewH)
+	}
 	for _, z := range ls.stripZones {
-		z.r = z.r.Add(image.Pt(0, dy)).Intersect(g.view)
+		if z.r.Max.Y <= loY || z.r.Min.Y >= hiY {
+			continue
+		}
+		z.r = z.r.Add(image.Pt(0, dy))
+		if !anim.active {
+			z.r = z.r.Intersect(g.view)
+		}
 		if !z.r.Empty() {
 			zones = append(zones, z)
 		}
 	}
 	zones = append(zones, mediaZone{r: g.view, kind: libPartContent})
 	visible := g.cols * (viewH/max(g.tileH, 1) + 1)
-	r.setLibrary(zones, r.dst.Rect)
+	r.setLibraryAnim(zones, r.dst.Rect, anim)
 	r.setLibraryScroll(ls.stripH, viewH, scroll, visible, ls.stripRowMx)
 
 	var sdfQuads [][12]float32
 	if s.press.on {
-		if z, ok := r.pressPart(zones, r.dst.Rect); ok && libPartActs(&l, z) {
+		if z, _, ok := r.libraryAt(s.press.at.X, s.press.at.Y); ok && libPartActs(&l, z) {
 			sdfQuads = append(sdfQuads, sdfRectItem(z.r, pal.text, float32(pressTint), float32(pal.rad), 0))
 		}
 	}
@@ -703,6 +729,7 @@ func (d *Display) tryGPULibraryScroll(s scene, now time.Time) (time.Duration, bo
 		baseTop:     max(ls.chromeTop, ls.ring.top),
 		portalPill:  ls.chromePortal,
 		clearAlerts: true,
+		animTarget:  animTargetLib,
 	})
 	if !ok {
 		return 0, false

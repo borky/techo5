@@ -4,6 +4,7 @@ package display
 
 import (
 	"errors"
+	"fmt"
 	"image"
 	"os"
 	"os/exec"
@@ -438,5 +439,60 @@ func TestLLVMPipeCompileAndPresentSpotShaders(t *testing.T) {
 	if dashMoved < 400 || dashTotal == 0 || dashMatched*100/dashTotal < 90 {
 		t.Fatalf("Spot GPU Dashboard scroll offset mismatch: moved=%d matched=%d/%d (delta=%d)",
 			dashMoved, dashMatched, dashTotal, dashDelta)
+	}
+
+	// 5. Oversized Spot Drawn Dashboard (> 2048 px maxTex) MUST succeed via compact tiled scroll
+	// ring (1024 px ring texture) instead of refusing and falling back to CPU!
+	tallSecs := make([]dashboard.Section, 40)
+	for i := range tallSecs {
+		tallSecs[i] = dashboard.Section{
+			Blocks: []dashboard.Block{{
+				Heading: fmt.Sprintf("Room %d", i+1),
+				Tiles:   []dashboard.Tile{{Entity: fmt.Sprintf("light.r%d", i+1), Name: fmt.Sprintf("Light %d", i+1), Value: "On", On: i%2 == 0}},
+			}},
+		}
+	}
+	tallDash := dashS0
+	tallDash.drawn = dashboard.Drawn{Version: 99, Sections: tallSecs}
+	tallDash.dashScroll = 0
+	d.dashMoved = true
+	if _, ok := d.tryGPUSpot(tallDash, t1.Add(40*time.Millisecond)); !ok {
+		t.Fatal("oversized (>2048 px) Spot GPU dashboard refused instead of using tiled scroll ring")
+	}
+	if d.gpuSpot.dashStripH <= 2048 {
+		t.Fatalf("test setup: tall dashboard height = %d, expected > 2048", d.gpuSpot.dashStripH)
+	}
+	if d.gpuSpot.dashRing.texH != 1024 || d.gpuSpot.dashRing.numTiles != 4 {
+		t.Fatalf("Spot tiled scroll ring = (texH=%d numTiles=%d), want (1024, 4)",
+			d.gpuSpot.dashRing.texH, d.gpuSpot.dashRing.numTiles)
+	}
+	// Scroll deep past the 1024 px ring wrap boundary (scroll=1600) and verify incremental ring updates succeed.
+	tallDash.dashScroll = 1600
+	if _, ok := d.tryGPUSpot(tallDash, t1.Add(60*time.Millisecond)); !ok {
+		t.Fatal("oversized Spot GPU dashboard failed scrolling past ring wrap (scroll=1600)")
+	}
+	d.dashMoved = false
+
+	// 6. Spot GPU Turn must NOT repaint t0 on same-page s.said ticks during voice reply.
+	turnS := roundScene{
+		now:   t1,
+		phase: "replying",
+		reply: "It is sunny today.",
+		said:  0.10,
+		eq:    &eqView{style: "bars", phase: "replying"},
+	}
+	if _, ok := d.tryGPUSpot(turnS, t1); !ok {
+		t.Fatal("Spot GPU Turn initial replying frame failed")
+	}
+	mSpot1, _ := sdev.GPUMetrics()
+	spotKey1 := d.gpuSpot.turnKey
+	turnS.said = 0.85
+	if _, ok := d.tryGPUSpot(turnS, t1.Add(33*time.Millisecond)); !ok {
+		t.Fatal("Spot GPU Turn second replying frame failed")
+	}
+	mSpot2, _ := sdev.GPUMetrics()
+	if d.gpuSpot.turnKey != spotKey1 || mSpot2.UploadBytes-mSpot1.UploadBytes > 1024 {
+		t.Fatalf("Spot GPU Turn repainted background on same-page s.said tick: delta=%d bytes",
+			mSpot2.UploadBytes-mSpot1.UploadBytes)
 	}
 }

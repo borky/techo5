@@ -36,14 +36,14 @@ float faceRR(vec2 pt, vec2 lo, vec2 hi, float rad) {
 	return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;
 }
 
-vec3 facePut(vec3 col, float dPx, float strength, float glowR, float u, vec3 glowC, vec3 inkC) {
+vec3 facePut(vec3 col, float dPx, float strength, float invGlow, vec3 glowC, vec3 inkC) {
 	if (strength <= 0.01) {
 		return col;
 	}
-	if (glowR > 0.0001 && dPx > -0.5) {
-		float q = (dPx / u) / glowR;
+	if (invGlow > 0.0 && dPx > -0.5) {
+		float q = dPx * invGlow;
 		if (q < 3.0) {
-			float fall = 1.0 - q / 3.0;
+			float fall = 1.0 - q * 0.33333334;
 			float a = strength * 0.42 * fall * fall / (1.0 + q * q * 3.0);
 			if (a > 0.002) {
 				col = mix(col, glowC, clamp(a, 0.0, 1.0));
@@ -67,8 +67,12 @@ vec3 fx(vec2 c) {
 	float st = p[1].x;
 	float ct = p[1].y;
 	vec2 f = vec2(d0.x * ct + d0.y * st, -d0.x * st + d0.y * ct);
+	if (abs(f.x) > 0.72 || abs(f.y) > 0.68) {
+		return col;
+	}
 
 	float glowR = p[1].z;
+	float invGlow = glowR > 0.0001 ? 1.0 / (u * glowR) : 0.0;
 	float stroke = p[1].w;
 	vec3 inkC = p[2].rgb;
 	vec3 glowC = p[3].rgb;
@@ -86,17 +90,17 @@ vec3 fx(vec2 c) {
 	if (eyeStr > 0.01) {
 		vec2 halfE = vec2(ew * 0.5, eh * 0.5);
 		float dL = faceRR(f, vec2(p[4].x, ey) - halfE, vec2(p[4].x, ey) + halfE, eyeRad) * u;
-		col = facePut(col, dL, eyeStr, glowR, u, glowC, inkC);
+		col = facePut(col, dL, eyeStr, invGlow, glowC, inkC);
 		float dR = faceRR(f, vec2(p[4].y, ey) - halfE, vec2(p[4].y, ey) + halfE, eyeRad) * u;
-		col = facePut(col, dR, eyeStr, glowR, u, glowC, inkC);
+		col = facePut(col, dR, eyeStr, invGlow, glowC, inkC);
 	}
 	if (arcStr > 0.01) {
 		vec2 aL = vec2(f.x - p[4].x, f.y - ay);
 		float dL = (aL.y > 0.0 ? length(vec2(abs(aL.x) - ar, aL.y)) : abs(length(aL) - ar)) - stroke * 0.5;
-		col = facePut(col, dL * u, arcStr, glowR, u, glowC, inkC);
+		col = facePut(col, dL * u, arcStr, invGlow, glowC, inkC);
 		vec2 aR = vec2(f.x - p[4].y, f.y - ay);
 		float dR = (aR.y > 0.0 ? length(vec2(abs(aR.x) - ar, aR.y)) : abs(length(aR) - ar)) - stroke * 0.5;
-		col = facePut(col, dR * u, arcStr, glowR, u, glowC, inkC);
+		col = facePut(col, dR * u, arcStr, invGlow, glowC, inkC);
 	}
 
 	// Curved talking / smiling mouth.
@@ -109,20 +113,20 @@ vec3 fx(vec2 c) {
 	lm.y -= p[7].z * (1.0 - k * k);
 	float mh = p[7].x;
 	float dM = faceRR(lm, vec2(-hw, -mh * 0.5), vec2(hw, mh * 0.5), p[7].y) * u;
-	col = facePut(col, dM, 1.0, glowR, u, glowC, inkC);
+	col = facePut(col, dM, 1.0, invGlow, glowC, inkC);
 
 	// Three rising thinking dots.
 	if (p[8].y > 0.01) {
 		float d0d = (length(f - vec2(0.33, -0.30)) - 0.018) * u;
-		col = facePut(col, d0d, p[8].y, glowR, u, glowC, inkC);
+		col = facePut(col, d0d, p[8].y, invGlow, glowC, inkC);
 	}
 	if (p[8].z > 0.01) {
 		float d1d = (length(f - vec2(0.40, -0.37)) - 0.026) * u;
-		col = facePut(col, d1d, p[8].z, glowR, u, glowC, inkC);
+		col = facePut(col, d1d, p[8].z, invGlow, glowC, inkC);
 	}
 	if (p[8].w > 0.01) {
 		float d2d = (length(f - vec2(0.47, -0.44)) - 0.034) * u;
-		col = facePut(col, d2d, p[8].w, glowR, u, glowC, inkC);
+		col = facePut(col, d2d, p[8].w, invGlow, glowC, inkC);
 	}
 	return col;
 }
@@ -159,8 +163,12 @@ func (d *Display) tryGPUFaceTurn(s scene, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 
-	bgKey := fmt.Sprintf("face|%s|%s|%v|%s|%s|%s|%.3f|%v|%v|%v|%v|%v|%s|%v|%v|%s|%dx%d|%v|%s|%d",
-		s.phase, s.eq.phase, s.eq.night, s.heard, s.reply, s.failed, s.said,
+	left := split + r.s(24)
+	lines := r.eqWords(s, bottom-top, r.w-r.margin-left)
+	// Key on the actual laid-out visible lines rather than raw s.said so 30 fps TTS progress
+	// never triggers redundant 4 MB background repaints when the visible reply page hasn't turned.
+	bgKey := fmt.Sprintf("face|%s|%v|%s|%v|%v|%v|%v|%v|%s|%v|%v|%s|%dx%d|%v|%s|%d",
+		s.phase, s.eq.night, eqLinesKey(r, lines),
 		ground, cream, dim, s.muted, s.micOffSaid(), s.linkDown, s.addonListening, s.unlitMute,
 		skin(), r.w, r.h, r.faceKey(), screenLang(), r.textSize)
 
@@ -172,8 +180,6 @@ func (d *Display) tryGPUFaceTurn(s scene, now time.Time) (time.Duration, bool) {
 			r.dst = dst
 			r.press.on = false
 			fillCanvas(r.dst, ground)
-			left := split + r.s(24)
-			lines := r.eqWords(s, bottom-top, r.w-r.margin-left)
 			words := 0
 			for _, l := range lines {
 				words += l.lineH

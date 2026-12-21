@@ -648,6 +648,9 @@ func sceneArt(now time.Time, w, h int) (*image.RGBA, skyFx) {
 		return nil, fxNone
 	}
 	cond := weatherNow(hm.Weather(), hm.Forecast(), now)
+	if sim := simWeatherCondition(now); sim != "" {
+		cond = sim
+	}
 	rise, set, ok := hm.SunTimes(now)
 	fx := skyNow(cond)
 	if fx.calm() {

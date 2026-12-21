@@ -48,6 +48,12 @@ const (
 	fxProgQuadT6 uint32 = 16 // FXItems: active modal / bottom keyboard / options in t6
 	fxProgQuadT3 uint32 = 17 // FXItems: sliding frozen outgoing page snapshot in t3
 
+	// V2-only specialized branchless base programs (when Caps().MaxPrograms > fxProgBaseSolid):
+	fxProgBaseT0    uint32 = 21 // FXPresent: branchless t0 * dimK
+	fxProgBaseT2    uint32 = 22 // FXPresent: branchless t2 * dimK
+	fxProgBaseT3    uint32 = 23 // FXPresent: branchless t3 * dimK
+	fxProgBaseSolid uint32 = 24 // FXPresent: branchless solid p[0].rgb (critical pulse wash)
+
 	fxItemSetPrimary uint32 = 0
 	fxItemSetList    uint32 = 1
 	fxItemSetSDF     uint32 = 2
@@ -89,6 +95,32 @@ vec3 fx(vec2 c) {
 		return texture2D(t2, c / csize).rgb * dimK;
 	}
 	return texture2D(t3, c / csize).rgb * dimK;
+}
+`
+
+// Specialized branchless base shaders for v2 helpers (MaxPrograms >= 25): eliminate the 3-way
+// runtime branch in fxLayerBaseShader on every full-screen pixel (~1.02M pixels on Show 8).
+const fxBaseDimTemplate = `
+vec3 fx(vec2 c) {
+	float dur = p[0].w;
+	float t = dur > 0.001 ? clamp((since + p[1].x) / dur, 0.0, 1.0) : 1.0;
+	float u = 1.0 - t;
+	float dimK = mix(p[0].y, p[0].z, 1.0 - u * u * u);
+	return texture2D(SAMPLER, c / csize).rgb * dimK;
+}
+`
+
+func fxBaseTexShader(sampler string) string {
+	return strings.ReplaceAll(fxBaseDimTemplate, "SAMPLER", sampler)
+}
+
+// fxBaseSolidShader paints a flat RGB wash (e.g. pulsing critical notification) with zero texture
+// fetches and zero underlying strip overdraw.
+//
+//	p[0] = (r, g, b, 1)
+const fxBaseSolidShader = `
+vec3 fx(vec2 c) {
+	return p[0].rgb;
 }
 `
 
@@ -307,6 +339,57 @@ func (g *gpuUIState) ensureExtraQuadsV2(dev interface {
 	return true
 }
 
+func (g *gpuUIState) ensureSpecializedBaseV2(dev interface {
+	GPUFXGen() uint64
+	SetFXProgram(slot, kind uint32, src string) error
+}) bool {
+	gen := g.ensurePrograms(dev)
+	if gen == 0 {
+		return false
+	}
+	capper, ok := dev.(interface{ GPUCaps() gpu.Caps })
+	if !ok || capper.GPUCaps().MaxPrograms <= fxProgBaseSolid {
+		return false
+	}
+	if g.baseSpecTried == gen {
+		return g.baseSpecOK
+	}
+	g.baseSpecTried = gen
+	if err := dev.SetFXProgram(fxProgBaseT0, gpu.FXPresent, fxBaseTexShader("t0")); err != nil {
+		slog.Warn("gpu ui: specialized base-t0 shader failed", "err", err)
+		return false
+	}
+	if err := dev.SetFXProgram(fxProgBaseT2, gpu.FXPresent, fxBaseTexShader("t2")); err != nil {
+		slog.Warn("gpu ui: specialized base-t2 shader failed", "err", err)
+		return false
+	}
+	if err := dev.SetFXProgram(fxProgBaseT3, gpu.FXPresent, fxBaseTexShader("t3")); err != nil {
+		slog.Warn("gpu ui: specialized base-t3 shader failed", "err", err)
+		return false
+	}
+	if err := dev.SetFXProgram(fxProgBaseSolid, gpu.FXPresent, fxBaseSolidShader); err != nil {
+		slog.Warn("gpu ui: specialized base-solid shader failed", "err", err)
+		return false
+	}
+	g.baseSpecOK = true
+	return true
+}
+
+// fxRefreshStepMs derives a refresh-aware animation step interval from negotiated GPU caps,
+// keeping fxScrollStepMs (16 ms) as the fallback for stock helpers or unknown refresh rates.
+func fxRefreshStepMs(dev any) uint32 {
+	if capper, ok := dev.(interface{ GPUCaps() gpu.Caps }); ok {
+		if hz := capper.GPUCaps().RefreshHz; hz >= 24 && hz <= 240 {
+			ms := 1000 / hz
+			if ms < 4 {
+				ms = 4
+			}
+			return ms
+		}
+	}
+	return fxScrollStepMs
+}
+
 // gpuScrollRing manages a fixed-RAM 2x-viewport tiled scroll ring in a single GPU texture slot.
 // Any arbitrarily tall list, video grid, or dashboard (even >10,000 px) lives inside a compact
 // ring texture (typically 4-6 tiles of 256 px = ~4-8 MB VRAM, 0 B Go heap, 0 B resident memfd
@@ -315,6 +398,7 @@ type gpuScrollRing struct {
 	slot       uint32
 	owner      fxTexOwner
 	gen        uint64
+	surfGen    uint64
 	layoutKey  [32]byte
 	texW       int
 	texH       int
@@ -329,6 +413,7 @@ type gpuScrollRing struct {
 
 func (sr *gpuScrollRing) invalidate() {
 	sr.gen = 0
+	sr.surfGen = 0
 	sr.texW, sr.texH = 0, 0
 	for i := range sr.tileIndex {
 		sr.tileIndex[i] = -1
@@ -341,6 +426,7 @@ func (sr *gpuScrollRing) reset(g *gpuUIState, dev interface{ ReleaseFXTexture(ui
 		return
 	}
 	sr.gen = 0
+	sr.surfGen = 0
 	sr.layoutKey = [32]byte{}
 	sr.texW, sr.texH, sr.tileH, sr.numTiles, sr.totalH, sr.viewportH, sr.top = 0, 0, 0, 0, 0, 0, 0
 	sr.tileIndex = nil
@@ -399,8 +485,29 @@ func preferredRingTileH(dev any) (tileH, maxTex int) {
 	return tileH, maxTex
 }
 
-// paintOwnedSurface claims slot for owner BEFORE painting so an upload failure after replacing
-// the backing memfd never leaves a displaced owner believing its VRAM texture is still live.
+// paintOwnedSurfaceGen claims slot for owner BEFORE painting so an upload failure after replacing
+// the backing memfd never leaves a displaced owner believing its VRAM texture is still live, and
+// returns the allocated FXSurface generation for PaintFXSurfaceRowsGen validation.
+func (g *gpuUIState) paintOwnedSurfaceGen(
+	dev interface {
+		PaintFXSurface(slot uint32, w, h int, rect image.Rectangle, linear, punchAfter bool, paint func(dst *image.RGBA) (int, int, bool)) (gpu.FXSurface, error)
+	},
+	slot uint32, owner fxTexOwner, w, h int, rect image.Rectangle, linear, punchAfter bool,
+	paint func(dst *image.RGBA) (int, int, bool),
+) (uint64, error) {
+	g.claimSlot(slot, owner)
+	surf, err := dev.PaintFXSurface(slot, w, h, rect, linear, punchAfter, paint)
+	if err != nil {
+		if g.texOwner[slot] == owner {
+			g.texOwner[slot] = fxOwnerNone
+		}
+		return 0, err
+	}
+	return surf.Gen, nil
+}
+
+// paintOwnedSurface wraps paintOwnedSurfaceGen when the caller does not perform subsequent partial
+// row uploads on the surface.
 func (g *gpuUIState) paintOwnedSurface(
 	dev interface {
 		PaintFXSurface(slot uint32, w, h int, rect image.Rectangle, linear, punchAfter bool, paint func(dst *image.RGBA) (int, int, bool)) (gpu.FXSurface, error)
@@ -408,21 +515,15 @@ func (g *gpuUIState) paintOwnedSurface(
 	slot uint32, owner fxTexOwner, w, h int, rect image.Rectangle, linear, punchAfter bool,
 	paint func(dst *image.RGBA) (int, int, bool),
 ) error {
-	g.claimSlot(slot, owner)
-	_, err := dev.PaintFXSurface(slot, w, h, rect, linear, punchAfter, paint)
-	if err != nil {
-		if g.texOwner[slot] == owner {
-			g.texOwner[slot] = fxOwnerNone
-		}
-		return err
-	}
-	return nil
+	_, err := g.paintOwnedSurfaceGen(dev, slot, owner, w, h, rect, linear, punchAfter, paint)
+	return err
 }
 
 // sync ensures every tile covering [min(fromScroll,destScroll), max(fromScroll,destScroll)+viewportH]
 // plus up to 1 lookahead tile on each side (never exceeding numTiles) is freshly rasterized in VRAM.
 // If the animated jump exceeds the ring's capacity, sync prioritizes destScroll and returns
 // snapped=true so the caller snaps straight to destScroll instead of sliding over uncached tiles.
+// If the destination viewport itself exceeds numTiles, sync returns ok=false for explicit CPU fallback.
 func (sr *gpuScrollRing) sync(
 	d *Display,
 	gen uint64,
@@ -463,7 +564,9 @@ func (sr *gpuScrollRing) sync(
 			visHi = min(totalTiles, visLo+1)
 		}
 		if visHi-visLo > numTiles {
-			visHi = visLo + numTiles
+			// Destination viewport itself does not fit in the ring (e.g. tiny maxTex).
+			// Never silently truncate visible tiles; fall back cleanly to CPU.
+			return false, false
 		}
 	}
 	lookLo, lookHi := visLo, visHi
@@ -474,17 +577,19 @@ func (sr *gpuScrollRing) sync(
 		lookLo--
 	}
 
-	canSub := sr.gen == gen && d.gpuUI.texOwner[slot] == owner &&
+	canSub := sr.gen == gen && sr.surfGen != 0 && d.gpuUI.texOwner[slot] == owner &&
 		sr.layoutKey == layoutKey && sr.texW == texW && sr.texH == texH &&
 		sr.tileH == tileH && sr.numTiles == numTiles && len(sr.tileIndex) == numTiles
 
-	paintIntoSlot := func(ringDst *image.RGBA, tileK int) (int, int, int) {
+	paintIntoSlot := func(ringDst *image.RGBA, tileK int, needClear bool) (int, int, int) {
 		rs := tileK % numTiles
 		y0 := rs * tileH
 		y1 := y0 + tileH
 		cY0 := tileK * tileH
 		cY1 := min(cY0+tileH, totalH)
-		clearStripRows(ringDst, y0, y1)
+		if needClear {
+			clearStripRows(ringDst, y0, y1)
+		}
 		tileDst := image.RGBA{
 			Pix:    ringDst.Pix[y0*ringDst.Stride : y1*ringDst.Stride],
 			Stride: ringDst.Stride,
@@ -508,10 +613,10 @@ func (sr *gpuScrollRing) sync(
 		}
 		sr.top = 0
 		var top int
-		err := d.gpuUI.paintOwnedSurface(d.dev, slot, owner, texW, texH, image.Rect(0, 0, texW, texH), false, true, func(dst *image.RGBA) (int, int, bool) {
+		surfGen, err := d.gpuUI.paintOwnedSurfaceGen(d.dev, slot, owner, texW, texH, image.Rect(0, 0, texW, texH), false, true, func(dst *image.RGBA) (int, int, bool) {
 			clear(dst.Pix)
 			for k := lookLo; k < lookHi; k++ {
-				_, _, bt := paintIntoSlot(dst, k)
+				_, _, bt := paintIntoSlot(dst, k, false)
 				if bt > top {
 					top = bt
 				}
@@ -529,6 +634,7 @@ func (sr *gpuScrollRing) sync(
 			sr.tileHashes[rs] = preHashes[k-lookLo]
 		}
 		sr.gen = gen
+		sr.surfGen = surfGen
 		sr.layoutKey = layoutKey
 		sr.texW, sr.texH = texW, texH
 		sr.tileH, sr.numTiles = tileH, numTiles
@@ -541,44 +647,96 @@ func (sr *gpuScrollRing) sync(
 		return fullRebuild()
 	}
 
+	type dirtyTile struct {
+		k    int
+		rs   int
+		hash uint64
+	}
+	var dirty []dirtyTile
 	for k := lookLo; k < lookHi; k++ {
 		rs := k % numTiles
 		h := tileHashFn(k)
 		if sr.tileIndex[rs] == k && sr.tileHashes[rs] == h {
 			continue
 		}
-		var bt int
-		_, err := d.dev.PaintFXSurfaceRows(slot, texW, texH, image.Rect(0, 0, texW, texH), false, true, func(dst *image.RGBA) (int, int, bool) {
-			y0, y1, top := paintIntoSlot(dst, k)
-			bt = top
-			return y0, y1, true
+		dirty = append(dirty, dirtyTile{k: k, rs: rs, hash: h})
+	}
+	if len(dirty) == 0 {
+		sr.totalH = totalH
+		sr.viewportH = viewportH
+		return snapped, true
+	}
+
+	// If every visible+lookahead tile is dirty and exceeds the driver's partial-upload threshold,
+	// do a single full glTexImage2D rebuild instead of multiple glTexSubImage2D uploads.
+	partialPct := 45
+	if capper, ok := any(d.dev).(interface{ GPUCaps() gpu.Caps }); ok {
+		if p := int(capper.GPUCaps().PartialUploadPct); p > 0 {
+			partialPct = p
+		}
+	}
+	if len(dirty) == lookHi-lookLo && len(dirty)*tileH*100 >= texH*partialPct {
+		return fullRebuild()
+	}
+
+	// Sort dirty tiles by ring slot (tiny slice, <= 16 tiles) and coalesce contiguous ring-slot
+	// runs into one PaintFXSurfaceRowsGen upload per run (avoiding unpainted punched gaps).
+	for i := 1; i < len(dirty); i++ {
+		v := dirty[i]
+		j := i - 1
+		for j >= 0 && dirty[j].rs > v.rs {
+			dirty[j+1] = dirty[j]
+			j--
+		}
+		dirty[j+1] = v
+	}
+	for i := 0; i < len(dirty); {
+		j := i + 1
+		for j < len(dirty) && dirty[j].rs == dirty[j-1].rs+1 {
+			j++
+		}
+		run := dirty[i:j]
+		runY0 := run[0].rs * tileH
+		runY1 := (run[len(run)-1].rs + 1) * tileH
+		var runTop int
+		_, err := d.dev.PaintFXSurfaceRowsGen(slot, sr.surfGen, texW, texH, image.Rect(0, 0, texW, texH), false, true, func(dst *image.RGBA) (int, int, bool) {
+			for _, dt := range run {
+				_, _, bt := paintIntoSlot(dst, dt.k, true)
+				if bt > runTop {
+					runTop = bt
+				}
+			}
+			return runY0, runY1, true
 		})
 		if errors.Is(err, gpu.ErrSurfaceLost) {
 			return fullRebuild()
 		}
 		if err != nil {
-			slog.Warn("gpu ui: scroll ring tile upload failed", "slot", slot, "tile", k, "err", err)
+			slog.Warn("gpu ui: scroll ring tile upload failed", "slot", slot, "tile", run[0].k, "err", err)
 			if d.gpuUI.texOwner[slot] == owner {
 				d.gpuUI.texOwner[slot] = fxOwnerNone
 			}
 			sr.invalidate()
 			return false, false
 		}
-		sr.tileIndex[rs] = k
-		sr.tileHashes[rs] = h
-		if bt > sr.top {
-			sr.top = bt
+		for _, dt := range run {
+			sr.tileIndex[dt.rs] = dt.k
+			sr.tileHashes[dt.rs] = dt.hash
 		}
+		if runTop > sr.top {
+			sr.top = runTop
+		}
+		i = j
 	}
 	sr.totalH = totalH
 	sr.viewportH = viewportH
 	return snapped, true
 }
 
-// tileQuads builds one disjoint textured quad per resident tile covering the full animated scroll
-// range [min(fromScroll, toScroll), max(fromScroll, toScroll)+list.Dy()]. Because each tile never
-// spans the ring wrap boundary, self-timed GPU scroll animations glide smoothly across wraps with
-// zero overdraw and zero fragment branching.
+// tileQuads builds coalesced disjoint textured quads covering the full animated scroll range
+// [min(fromScroll, toScroll), max(fromScroll, toScroll)+list.Dy()]. Adjacent resident tiles that
+// do not cross the ring wrap boundary merge into a single quad (at most 1 quad with no wrap, or 2
+// quads across a ring wrap), preserving exact 1:1 GL_NEAREST texel alignment with minimal vertices.
 func (sr *gpuScrollRing) tileQuads(list image.Rectangle, fromScroll, toScroll float64, flags uint32) [][12]float32 {
 	if sr.numTiles == 0 || sr.tileH <= 0 || sr.totalH <= 0 {
 		return nil
@@ -591,21 +749,37 @@ func (sr *gpuScrollRing) tileQuads(list image.Rectangle, fromScroll, toScroll fl
 	if lastTile <= firstTile {
 		return nil
 	}
-	quads := make([][12]float32, 0, lastTile-firstTile)
+	quads := make([][12]float32, 0, 2)
 	x0, x1 := float32(list.Min.X), float32(list.Max.X)
 	srcW := float32(sr.texW)
-	for k := firstTile; k < lastTile; k++ {
-		rs := k % sr.numTiles
-		if rs >= len(sr.tileIndex) || sr.tileIndex[rs] != k {
+	for k := firstTile; k < lastTile; {
+		rs0 := k % sr.numTiles
+		if rs0 >= len(sr.tileIndex) || sr.tileIndex[rs0] != k {
+			k++
 			continue
 		}
 		cY0 := k * sr.tileH
 		cY1 := min(cY0+sr.tileH, sr.totalH)
+		prevRS := rs0
+		k++
+		for k < lastTile {
+			rs := k % sr.numTiles
+			if rs != prevRS+1 || rs >= len(sr.tileIndex) || sr.tileIndex[rs] != k {
+				break
+			}
+			nextY0 := k * sr.tileH
+			if nextY0 != cY1 {
+				break
+			}
+			cY1 = min(nextY0+sr.tileH, sr.totalH)
+			prevRS = rs
+			k++
+		}
 		h := cY1 - cY0
 		if h <= 0 {
 			continue
 		}
-		srcY0 := float32(rs * sr.tileH)
+		srcY0 := float32(rs0 * sr.tileH)
 		quads = append(quads, [12]float32{
 			x0, float32(list.Min.Y + cY0), x1, float32(list.Min.Y + cY1),
 			0, srcY0, srcW, srcY0 + float32(h),
@@ -708,6 +882,14 @@ func sdfThumbItem(x0, x1 float32, c color.RGBA, flags uint32) [12]float32 {
 
 // gpuLayerFrame describes one complete GPU Layer Runtime frame (base backdrop + up to 3 page/SDF
 // item sets; Set 3 is reserved for Mode B overlays).
+const (
+	animTargetNone uint8 = iota
+	animTargetZone
+	animTargetDash
+	animTargetYTApp
+	animTargetLib
+)
+
 type gpuLayerFrame struct {
 	baseProg     uint32 // 0 defaults to fxProgLayerBase; e.g. fxProgBlurBase for v2 Kawase blur
 	baseMode     float32
@@ -754,17 +936,35 @@ type gpuLayerFrame struct {
 	ytappActive         bool
 	snapshotSource      string // optional ("dash" or "ytapp") to retain settled frame for v2 t3 flatten
 	snapshotDropSDFTail int    // trailing SDF quads (e.g. tile press tint) excluded from snapshot
+	animTarget          uint8  // optional animation timestamp retimed right at GPU submission
+}
+
+func (r *renderer) retimeAnim(target uint8, at time.Time) {
+	switch target {
+	case animTargetZone:
+		r.retimeZoneAnim(at)
+	case animTargetDash:
+		r.retimeDashAnim(at)
+	case animTargetYTApp:
+		r.retimeYTAppAnim(at)
+	case animTargetLib:
+		r.zmu.Lock()
+		if r.libAnim.active {
+			r.libAnim.at = at
+		}
+		r.zmu.Unlock()
+	}
 }
 
 func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (time.Duration, bool) {
-	// Verify Mode B overlay program availability BEFORE queueing Sets 0-2 so a refused overlay
-	// shader never leaves stale item sets armed for the next FX present on stock helpers.
-	if gpuOverlayActive(s) || f.forceHeader {
-		if d.gpuUI.ensureOverlayProgram(d.dev) == 0 {
-			return 0, false
-		}
+	// Prepare Mode B overlays first (pre-paint descriptor cache -> 0 CPU paint/scan/upload on hit).
+	// Preparing up front also verifies overlay shader availability before touching GPU state.
+	prep, ok := d.prepareModeBOverlay(s, gen, f.portalPill, f.forceHeader)
+	if !ok {
+		return 0, false
 	}
-	// Capture the clean live snapshot BEFORE critical-notification pulse replaces f.sdfQuads,
+
+	// Capture the clean live snapshot BEFORE critical-notification pulse alters base/sets,
 	// excluding transient press-tint quads and any t4/t5 overlay quads (e.g. YouTube keyboard)
 	// that an overlay modal will overwrite.
 	var snap gpuLayerFrame
@@ -792,61 +992,172 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 			snap.sdfQuads = nil
 		}
 	}
-	// When a critical notification is pulsing, paint the pulsing red screen wash as a full-screen
-	// Set 2 SDF quad (strictly below Set 3's static critical notification card + buttons) so the
-	// card stays cached in canvas_tex with 0% CPU pixel fill and zero canvas re-uploads.
-	if s.showNotification && s.notifyPulse > 0 {
-		pc := pulseColor(s.notifyPulse)
-		f.sdfQuads = [][12]float32{sdfRectItem(d.r.dst.Rect, pc, 1, 0, 0)}
-		f.baseTop = max(f.baseTop, int(pc.R), int(pc.G), int(pc.B))
-	}
-	if len(f.set0Quads) > 0 {
-		p := [][4]float32{
-			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
-			{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
-			{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set0TexW, 1)), float32(max(f.set0TexH, 1))},
-		}
-		if err := d.dev.SetFXItems(f.set0Prog, fxItemSetPrimary, f.set0Quads, p, f.set0Reads); err != nil {
-			slog.Warn("gpu ui: set0 items failed", "prog", f.set0Prog, "err", err)
-			return 0, false
-		}
-	}
-	if len(f.set1Quads) > 0 {
-		p := [][4]float32{
-			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
-			{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
-			{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set1TexW, 1)), float32(max(f.set1TexH, 1))},
-		}
-		if err := d.dev.SetFXItems(f.set1Prog, fxItemSetList, f.set1Quads, p, f.set1Reads); err != nil {
-			slog.Warn("gpu ui: set1 items failed", "prog", f.set1Prog, "err", err)
-			return 0, false
-		}
-	}
-	if len(f.sdfQuads) > 0 {
-		p := [][4]float32{
-			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
-			{f.slideDistX, f.slideDur, f.slideElapsed, 0},
-			{float32(f.list.Min.Y), float32(f.list.Max.Y), f.thumbH, f.thumbPadY},
-		}
-		if err := d.dev.SetFXItems(fxProgQuadSDF, fxItemSetSDF, f.sdfQuads, p, 0); err != nil {
-			slog.Warn("gpu ui: sdf items failed", "err", err)
-			return 0, false
-		}
-	}
+
+	baseProg := f.baseProg
+	baseReads := f.baseReads
 	baseParams := [][4]float32{
 		{f.baseMode, f.dim0, f.dim1, f.dimDur},
 		{f.slideElapsed, 0, 0, 0},
 	}
+	set0Quads := f.set0Quads
+	set1Quads := f.set1Quads
+	sdfQuads := f.sdfQuads
+	top := f.baseTop
+
+	// When a critical notification is pulsing, the red screen wash covers everything beneath Set 3.
+	// Skip Set 0 and Set 1 completely; on v2 helpers paint solid base directly (0 texture fetches,
+	// 0 Set 2 overdraw), falling back to a single full-screen Set 2 SDF quad on stock helpers.
+	if s.showNotification && s.notifyPulse > 0 {
+		pc := pulseColor(s.notifyPulse)
+		top = max(top, int(pc.R), int(pc.G), int(pc.B))
+		set0Quads, set1Quads = nil, nil
+		if d.gpuUI.ensureSpecializedBaseV2(d.dev) {
+			baseProg = fxProgBaseSolid
+			baseParams = [][4]float32{{float32(pc.R) / 255, float32(pc.G) / 255, float32(pc.B) / 255, 1}}
+			baseReads = 0
+			sdfQuads = nil
+		} else {
+			sdfQuads = [][12]float32{sdfRectItem(d.r.dst.Rect, pc, 1, 0, 0)}
+		}
+	} else if baseProg == 0 {
+		if d.gpuUI.ensureSpecializedBaseV2(d.dev) {
+			switch f.baseMode {
+			case fxBaseModeT0:
+				baseProg = fxProgBaseT0
+			case fxBaseModeT2:
+				baseProg = fxProgBaseT2
+			case fxBaseModeT3:
+				baseProg = fxProgBaseT3
+			default:
+				baseProg = fxProgLayerBase
+			}
+		} else {
+			baseProg = fxProgLayerBase
+		}
+	}
+	if len(prep.quads) > 0 && prep.ovTop > top {
+		top = prep.ovTop
+	}
+
 	everyMs, untilMs := f.everyMs, f.untilMs
+	if everyMs == fxScrollStepMs {
+		everyMs = fxRefreshStepMs(d.dev)
+	}
 	if d.dev.LiftBusy() {
 		everyMs, untilMs = 0, 0
 	}
-	baseProg := f.baseProg
-	if baseProg == 0 {
-		baseProg = fxProgLayerBase
+
+	var set0Params, set1Params, sdfParams [][4]float32
+	if len(set0Quads) > 0 {
+		set0Params = [][4]float32{
+			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
+			{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
+			{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set0TexW, 1)), float32(max(f.set0TexH, 1))},
+		}
 	}
-	nextCap, ok := d.presentFXModeB(s, gen, baseProg, baseParams, f.baseReads, everyMs, untilMs, f.baseTop, f.portalPill, f.clearAlerts, f.forceHeader, f.ytappActive)
-	if ok && f.snapshotSource != "" {
+	if len(set1Quads) > 0 {
+		set1Params = [][4]float32{
+			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
+			{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
+			{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set1TexW, 1)), float32(max(f.set1TexH, 1))},
+		}
+	}
+	if len(sdfQuads) > 0 {
+		sdfParams = [][4]float32{
+			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
+			{f.slideDistX, f.slideDur, f.slideElapsed, 0},
+			{float32(f.list.Min.Y), float32(f.list.Max.Y), f.thumbH, f.thumbPadY},
+		}
+	}
+
+	caps := d.dev.GPUCaps()
+	var presented bool
+	if caps.FXFrame() {
+		sets := make([]gpu.FXFrameItemSet, 0, 4)
+		if len(set0Quads) > 0 {
+			sets = append(sets, gpu.FXFrameItemSet{
+				ProgSlot: f.set0Prog, SetIdx: fxItemSetPrimary, Reads: f.set0Reads,
+				Params: set0Params, Items: set0Quads,
+			})
+		}
+		if len(set1Quads) > 0 {
+			sets = append(sets, gpu.FXFrameItemSet{
+				ProgSlot: f.set1Prog, SetIdx: fxItemSetList, Reads: f.set1Reads,
+				Params: set1Params, Items: set1Quads,
+			})
+		}
+		if len(sdfQuads) > 0 {
+			sets = append(sets, gpu.FXFrameItemSet{
+				ProgSlot: fxProgQuadSDF, SetIdx: fxItemSetSDF, Reads: 0,
+				Params: sdfParams, Items: sdfQuads,
+			})
+		}
+		if len(prep.quads) > 0 {
+			sets = append(sets, gpu.FXFrameItemSet{
+				ProgSlot: fxProgOverlay, SetIdx: fxOverlayItemSet, Reads: 0,
+				Items: prep.quads,
+			})
+		}
+		spec := gpu.FXFrameSpec{
+			BaseSlot:   baseProg,
+			BaseReads:  baseReads,
+			BaseParams: baseParams,
+			Sets:       sets,
+			SkipCanvas: prep.skipCanvas,
+			EveryMs:    everyMs,
+			UntilMs:    untilMs,
+		}
+		if !prep.skipCanvas && prep.dirtyY1 > prep.dirtyY0 && caps.CanvasBands() {
+			spec.DirtyY0 = prep.dirtyY0
+			spec.DirtyY1 = prep.dirtyY1
+		}
+		submitAt := time.Now()
+		_, presented = d.dev.PresentFXFrame(spec, top)
+		if presented && f.animTarget != animTargetNone {
+			d.r.retimeAnim(f.animTarget, submitAt)
+		}
+	} else {
+		if len(set0Quads) > 0 {
+			if err := d.dev.SetFXItems(f.set0Prog, fxItemSetPrimary, set0Quads, set0Params, f.set0Reads); err != nil {
+				slog.Warn("gpu ui: set0 items failed", "prog", f.set0Prog, "err", err)
+				return 0, false
+			}
+		}
+		if len(set1Quads) > 0 {
+			if err := d.dev.SetFXItems(f.set1Prog, fxItemSetList, set1Quads, set1Params, f.set1Reads); err != nil {
+				slog.Warn("gpu ui: set1 items failed", "prog", f.set1Prog, "err", err)
+				d.dev.AbortFX()
+				return 0, false
+			}
+		}
+		if len(sdfQuads) > 0 {
+			if err := d.dev.SetFXItems(fxProgQuadSDF, fxItemSetSDF, sdfQuads, sdfParams, 0); err != nil {
+				slog.Warn("gpu ui: sdf items failed", "err", err)
+				d.dev.AbortFX()
+				return 0, false
+			}
+		}
+		if len(prep.quads) > 0 {
+			if err := d.dev.SetFXItems(fxProgOverlay, fxOverlayItemSet, prep.quads, nil, 0); err != nil {
+				slog.Warn("gpu ui: overlay items upload failed", "err", err)
+				d.dev.AbortFX()
+				return 0, false
+			}
+		}
+		submitAt := time.Now()
+		presented = d.dev.PresentFX(prep.skipCanvas, baseProg, baseParams, baseReads, everyMs, untilMs, top)
+		if !presented {
+			d.dev.AbortFX()
+		} else if f.animTarget != animTargetNone {
+			d.r.retimeAnim(f.animTarget, submitAt)
+		}
+	}
+	if !presented {
+		return 0, false
+	}
+
+	nextCap := d.commitModeBOverlay(s, gen, prep, f.portalPill, f.clearAlerts, f.ytappActive)
+	if f.snapshotSource != "" {
 		d.gpuUI.lastLiveSeq++
 		d.gpuUI.lastLive = gpuLastLiveFrame{
 			valid:  true,
@@ -856,5 +1167,5 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 			frame:  snap,
 		}
 	}
-	return nextCap, ok
+	return nextCap, true
 }

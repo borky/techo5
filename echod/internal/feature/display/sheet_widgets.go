@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/fonts"
 	"golang.org/x/image/font"
@@ -41,6 +42,7 @@ type paint struct {
 	// list could scroll in it.
 	zmu              sync.Mutex
 	zones, pending   []zone
+	zoneAnim         gpuAnimTouch
 	cardMax, pickMax int
 
 	// fc is the text sizes, when a device sets its own; round is a round panel, whose scroll
@@ -96,6 +98,7 @@ type paint struct {
 	// slideshow photo while drawing a dashboard whose skin asks for a slideshow background.
 	dashTiles     []dashTile
 	dashContent   int
+	dashAnim      gpuAnimTouch
 	bigTiles      bool
 	nameBelow     bool
 	dashSlideshow *image.RGBA
@@ -519,7 +522,7 @@ type pickerView struct {
 func (r *paint) zoneAt(x, y int) (zone, bool) {
 	r.zmu.Lock()
 	defer r.zmu.Unlock()
-	return zoneIn(r.zones, image.Pt(x, y), r.s(zoneSlop))
+	return zoneInAnimated(r.zones, r.zoneAnim, image.Pt(x, y), r.s(zoneSlop), time.Now())
 }
 
 // zoneSlop is a finger's reach around a zone, in the Show 5's pixels: the same in millimeters on every
@@ -1578,7 +1581,7 @@ func (r *paint) roundShadowIn(b image.Rectangle, rad, blur float64, dy int, alph
 	black := color.RGBA{0, 0, 0, 255}
 	covered := b.Inset(int(rad) + 2)
 	area := image.Rect(b.Min.X-pad, b.Min.Y+dy-pad, b.Max.X+pad, b.Max.Y+dy+pad).Intersect(clip)
-	hasCov := !covered.Empty()
+	hasCov := !covered.Empty() && covered.Min.X >= area.Min.X
 	blendSeg := func(y, sx0, sx1, flatFrom, flatTo int, flatA float64) {
 		if sx0 >= sx1 {
 			return

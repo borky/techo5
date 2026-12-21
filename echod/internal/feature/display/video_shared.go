@@ -4,16 +4,19 @@ package display
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"log/slog"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dlna"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/screen"
 )
 
@@ -238,6 +241,12 @@ type videoPainter struct {
 	overReady bool
 	overGen   uint64
 	overRect  image.Rectangle
+	// Persistent shared NV12 video slot registration cache per GPU helper generation so SW & HW
+	// frames present via OP_PRESENT_VIDEO_SLOT with zero Go->memfd frame copy.
+	slotGPU  uint64
+	slotGen  [gpu.MaxVideoSlots]uint32
+	slotSize [gpu.MaxVideoSlots]int
+	slotDev  *screen.Device
 }
 
 // forStream readies the painter for video id. While the panel is kept for it (keep: an add-on's
@@ -275,10 +284,60 @@ func (p *videoPainter) present(dev *screen.Device, fr *video.Frame, over image.R
 	}
 	mm := *nv12
 	gen := dev.GPUFXGen()
-	if p.overReady && gen != 0 && p.overGen == gen && !over.Empty() && p.overRect == over && dev.GPUCaps().VideoSkipOverlay() {
+	caps := dev.GPUCaps()
+	if p.overReady && gen != 0 && p.overGen == gen && !over.Empty() && p.overRect == over && caps.VideoSkipOverlay() {
 		mm.SkipOverlay = true
 	}
-	err := dev.PresentMM21(fr.Pix, mm, over)
+	var err error
+	presentedBySlot := false
+	if gen != 0 && caps.HasVideoSlots() {
+		if idx, sgen, size, dupFD, ok := fr.SharedSlot(); ok && idx < caps.VideoSlots {
+			if p.slotGPU != gen {
+				p.slotGPU = gen
+				p.slotGen = [gpu.MaxVideoSlots]uint32{}
+				p.slotSize = [gpu.MaxVideoSlots]int{}
+			}
+			p.slotDev = dev
+			registerSlot := func() bool {
+				if dupFD == nil {
+					return false
+				}
+				fd, fok := dupFD()
+				if !fok {
+					return false
+				}
+				defer syscall.Close(fd)
+				if rerr := dev.RegisterVideoSlot(idx, fd, size, sgen, false); rerr != nil {
+					return false
+				}
+				p.slotGen[idx], p.slotSize[idx] = sgen, size
+				return true
+			}
+			needReg := p.slotGen[idx] != sgen || p.slotSize[idx] != size
+			if needReg && registerSlot() {
+				needReg = false
+			}
+			if !needReg {
+				err = dev.PresentMM21Slot(idx, sgen, mm, over, false)
+				if errors.Is(err, syscall.ESTALE) {
+					// Helper evicted/replaced slot: duplicate fresh fd, re-register once, and retry.
+					if registerSlot() {
+						err = dev.PresentMM21Slot(idx, sgen, mm, over, false)
+					}
+				}
+				if err == nil {
+					presentedBySlot = true
+				} else if errors.Is(err, syscall.ESTALE) || errors.Is(err, syscall.ENOSYS) {
+					// Fall back transparently to the staging PresentMM21 path below.
+					p.slotGen[idx], p.slotSize[idx] = 0, 0
+					err = nil
+				}
+			}
+		}
+	}
+	if !presentedBySlot && err == nil {
+		err = dev.PresentMM21(fr.Pix, mm, over)
+	}
 	if err != nil {
 		p.overReady = false
 		video.Get().HWPresentFailed(fr)
@@ -293,13 +352,27 @@ func (p *videoPainter) present(dev *screen.Device, fr *video.Frame, over image.R
 }
 
 var (
-	videoNextFrame = func() (*video.Frame, time.Duration, bool) { return video.Get().Next() }
-	videoDoneFrame = func(fr *video.Frame) { video.Get().Done(fr) }
+	videoNextFrame     = func() (*video.Frame, time.Duration, bool) { return video.Get().Next() }
+	videoDoneFrame     = func(fr *video.Frame) { video.Get().Done(fr) }
+	videoRecordPresent = func(fr *video.Frame, presented, darkDropped bool) {
+		video.Get().RecordPresent(fr, presented, darkDropped)
+	}
+	videoFrameReady = func() <-chan struct{} { return video.FrameReady() }
 )
 
 // drop gives back the frame kept for the panel once the video page is gone.
 func (p *videoPainter) drop() {
 	p.overReady = false
+	if p.slotDev != nil && p.slotGPU != 0 {
+		for idx := uint32(0); idx < gpu.MaxVideoSlots; idx++ {
+			if p.slotGen[idx] != 0 {
+				p.slotDev.UnregisterVideoSlot(idx)
+				p.slotGen[idx], p.slotSize[idx] = 0, 0
+			}
+		}
+		p.slotGPU = 0
+		p.slotDev = nil
+	}
 	if p.last != nil {
 		videoDoneFrame(p.last)
 		p.last = nil
@@ -335,6 +408,7 @@ func (p *videoPainter) paint(ctx context.Context, dev *screen.Device, poke <-cha
 		}
 		switch {
 		case fr != nil && p.dark:
+			videoRecordPresent(fr, false, true)
 			videoDoneFrame(fr)
 			continue
 		case fr != nil:
@@ -345,6 +419,7 @@ func (p *videoPainter) paint(ctx context.Context, dev *screen.Device, poke <-cha
 				videoDoneFrame(fr)
 				continue
 			}
+			videoRecordPresent(fr, true, false)
 			videoDoneFrame(p.last)
 			p.last, p.lastID, redraw = fr, p.id, false
 			continue
@@ -378,6 +453,13 @@ func (p *videoPainter) paint(ctx context.Context, dev *screen.Device, poke <-cha
 			return
 		case <-poke:
 			return
+		case <-videoFrameReady():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		case <-timer.C:
 		}
 	}

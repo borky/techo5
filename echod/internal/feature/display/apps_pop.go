@@ -25,6 +25,7 @@ func (r *renderer) appsPopup(s scene) {
 	r.appsNext = true // the screen's once the frame is done (renderer.draw)
 	r.zmu.Lock()
 	r.zones, r.pending = r.pending, r.zones
+	r.zoneAnim = gpuAnimTouch{}
 	r.cardMax, r.pickMax = 0, pickMax
 	r.zmu.Unlock()
 }

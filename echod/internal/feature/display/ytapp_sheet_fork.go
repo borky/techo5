@@ -100,6 +100,19 @@ type ytAppZones struct {
 	zones        []ytZone
 	maxScroll    int
 	optMaxScroll int
+	anim         gpuAnimTouch
+}
+
+func ytZoneScrollable(kind string) bool {
+	return kind == "card" || kind == "playlist" || kind == "option"
+}
+
+func (r *renderer) retimeYTAppAnim(at time.Time) {
+	r.zmu.Lock()
+	if r.ytZones.anim.active {
+		r.ytZones.anim.at = at
+	}
+	r.zmu.Unlock()
 }
 
 func (d *Display) ytappInit() {
@@ -484,9 +497,18 @@ func (d *Display) ytappGesture(g touch.Gesture) {
 			pt := image.Pt(g.X, g.Y)
 			d.r.zmu.Lock()
 			zones := append([]ytZone(nil), d.r.ytZones.zones...)
+			anim := d.r.ytZones.anim
 			d.r.zmu.Unlock()
+			scrollPt := anim.mapPoint(pt, time.Now())
 			for i := len(zones) - 1; i >= 0; i-- {
-				if pt.In(zones[i].r) {
+				p := pt
+				if ytZoneScrollable(zones[i].kind) {
+					if anim.active && !anim.list.Empty() && !pt.In(anim.list) {
+						continue
+					}
+					p = scrollPt
+				}
+				if p.In(zones[i].r) {
 					d.ytappHandleZone(zones[i])
 					return
 				}
@@ -558,10 +580,19 @@ func (d *Display) ytappGesture(g touch.Gesture) {
 		pt := image.Pt(g.X, g.Y)
 		d.r.zmu.Lock()
 		zones := append([]ytZone(nil), d.r.ytZones.zones...)
+		anim := d.r.ytZones.anim
 		d.r.zmu.Unlock()
+		scrollPt := anim.mapPoint(pt, time.Now())
 		// Last-added zones win (modals are drawn on top).
 		for i := len(zones) - 1; i >= 0; i-- {
-			if pt.In(zones[i].r) {
+			p := pt
+			if ytZoneScrollable(zones[i].kind) {
+				if anim.active && !anim.list.Empty() && !pt.In(anim.list) {
+					continue
+				}
+				p = scrollPt
+			}
+			if p.In(zones[i].r) {
 				d.ytappHandleZone(zones[i])
 				return
 			}

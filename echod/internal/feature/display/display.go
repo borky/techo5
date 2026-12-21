@@ -120,7 +120,6 @@ const (
 	defaultDimmest = 12
 	darkLux        = 2.0
 	brightLux      = 400.0
-	autoSmooth     = 0.25
 )
 
 type Display struct {
@@ -233,9 +232,11 @@ type Display struct {
 	on              bool
 	ceiling         int // percent Home Assistant asked for
 	autoOn          bool
-	level           float64 // backlight actually applied, 0..BacklightMax, as a running average
-	settled         bool    // level has reached the target; settle steps it there between readings
-	dimLux          luxHold // the room's light auto-brightness goes by, held a moment before it dims
+	level           float64       // backlight actually applied, 0..BacklightMax, smoothly eased
+	levelAt         time.Time     // when level was last stepped during an active smooth ramp
+	settled         bool          // level has reached the target; settle steps it there between readings
+	lightWake       chan struct{} // wakes settle into its 30 Hz smooth ramp cadence
+	dimLux          luxHold       // the room's light auto-brightness goes by, held a moment before it dims
 	// lightMu makes each relight one step, from working out the level to writing it.
 	lightMu sync.Mutex
 	// sunriseLit is the light before an alarm having been on at the last settle tick (autobright.go).
@@ -1022,16 +1023,21 @@ func (d *Display) setAuto(on bool, save bool) {
 // applies it. jump skips the smoothing, for a change that should land at once (undimming, lifting
 // the night light, a ramp step), while keeping any active dimLux hold.
 func (d *Display) relight(jump bool) {
-	d.relightMode(jump, false)
+	d.relightMode(jump, false, false)
+}
+
+// relightRamp advances an active smooth ramp from settleStep.
+func (d *Display) relightRamp() {
+	d.relightMode(false, false, true)
 }
 
 // relightNow is relight with jump and a reset dimLux hold, for a setting change that should show
 // itself whole against the room as it is right now rather than waiting out dimHold.
 func (d *Display) relightNow() {
-	d.relightMode(true, true)
+	d.relightMode(true, true, false)
 }
 
-func (d *Display) relightMode(jump, resetHold bool) {
+func (d *Display) relightMode(jump, resetHold, fromSettle bool) {
 	if jump {
 		presence.Hush() // a sudden change of the screen's light, not somebody
 	}
@@ -1082,26 +1088,46 @@ func (d *Display) relightMode(jump, resetHold bool) {
 		})
 	}
 	target = watchedLight(target, d.on, watched(), float64(glowSteps[0]))
+	now := time.Now()
 	if jump || d.level == 0 {
-		d.level = target
+		d.level, d.settled, d.levelAt = target, true, time.Time{}
 	} else {
-		d.level += (target - d.level) * autoSmooth
+		var dt time.Duration
+		if d.settled || d.levelAt.IsZero() {
+			dt = rampEvery
+		} else {
+			dt = now.Sub(d.levelAt)
+			// Synchronous unit tests drive settleStep() directly without a running settle(ctx)
+			// goroutine (lightWake == nil); give each explicit step one nominal 33 ms tick.
+			if fromSettle && d.lightWake == nil && dt < rampEvery {
+				dt = rampEvery
+			}
+		}
+		d.level, d.settled = stepAutoLevel(d.level, target, dt)
+		if d.settled {
+			d.levelAt = time.Time{}
+		} else {
+			d.levelAt = now
+		}
 	}
-	// Close enough is the target itself: smoothing alone would stop up to half a step short, which
-	// rounds a step under it (25% at the default dimmest settled on 7, not 8).
-	if math.Abs(target-d.level) < 0.5 {
-		d.level, d.settled = target, true
-	} else {
-		d.settled = false
+	level := d.level
+	var wakeCh chan struct{}
+	if !d.settled {
+		wakeCh = d.lightWake
 	}
-	level := int(math.Round(d.level))
 	d.mu.Unlock()
+	if wakeCh != nil {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	}
 	// A long press is the way up from the night light (gesture), and on the drawn dashboard what opens
 	// a light's colors; this screen reports no holds otherwise. Every change to the night light comes
 	// through here, and the dashboard's own change (dashScene) sets it too.
 	d.applyHolds()
 
-	if err := screen.SetBacklight(level); err != nil {
+	if err := screen.SetBacklightFloat(level); err != nil {
 		slog.Warn("setting the backlight failed", "err", err)
 	}
 }
@@ -3230,6 +3256,7 @@ func (d *Display) Run(ctx context.Context) error {
 			d.boost.set(false)
 		}
 	}()
+	var lastGPULost <-chan struct{}
 	for {
 		d.calmNext = -1
 		n := d.frameStarts.Add(1) // before the frame reads anything (Demo)
@@ -3249,10 +3276,20 @@ func (d *Display) Run(ctx context.Context) error {
 			}
 			continue
 		}
+		var gpuLost <-chan struct{}
+		if ch := d.dev.GPULostCh(); ch != nil && ch != lastGPULost {
+			gpuLost = ch
+		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-d.poke:
+			d.poked = true
+			continue
+		case <-gpuLost:
+			lastGPULost = gpuLost
+			d.clockDrawn = ""
+			d.deckDrawn = ""
 			d.poked = true
 			continue
 		case <-time.After(wait):
@@ -3319,8 +3356,24 @@ type wanter interface{ Wants() bool }
 // weather on it again where some falls. Not when the screen wants a frame of its own (Wants): a
 // Panel's app connected again, whose surface is blank until a frame goes, or the GPU helper gone,
 // whose falling back happens in Present. Then the frame is drawn and presented.
+// clockKeepDuration is how long a kept plain clock frame may be reused before a full redraw:
+// weather art advances its clouds every artStep (10 s), while a static user slideshow photo clock
+// has no moving clouds and can stay on GPU until the next minute rollover (or any ckey change).
+func clockKeepDuration(s scene) time.Duration {
+	if s.slideshow != nil && minuteClock(s) {
+		if _, isArt := artVersion(s.slideshow); !isArt {
+			return time.Minute
+		}
+	}
+	return artStep
+}
+
 func (d *Display) clockKept(ckey string, now time.Time, dev wanter) bool {
-	return ckey != "" && ckey == d.clockDrawn && d.clockCalm && now.Sub(d.clockDrawnAt) < artStep && !dev.Wants()
+	return d.clockKeptFor(ckey, now, dev, artStep)
+}
+
+func (d *Display) clockKeptFor(ckey string, now time.Time, dev wanter, keep time.Duration) bool {
+	return ckey != "" && ckey == d.clockDrawn && d.clockCalm && now.Sub(d.clockDrawnAt) < keep && !dev.Wants()
 }
 
 func (d *Display) frame() (next time.Duration) {
@@ -3764,7 +3817,11 @@ func (d *Display) frame() (next time.Duration) {
 		// pressed rather than starting then; it fetches only when due.
 		s.radar = home.Get().Radar()
 		if !s.showRadar {
-			s.sky = skyNow(weatherNow(s.weather, s.forecast, s.now))
+			cond := weatherNow(s.weather, s.forecast, s.now)
+			if sim := simWeatherCondition(s.now); sim != "" {
+				cond = sim
+			}
+			s.sky = skyNow(cond)
 			s.sunRise, s.sunSet, s.sunOK, s.sunPlaced = d.sun.get(s.now)
 		}
 	}
@@ -4044,7 +4101,7 @@ func (d *Display) frame() (next time.Duration) {
 	} else {
 		d.clockKeyAt = 0
 	}
-	if d.clockKept(ckey, now, d.dev) {
+	if d.clockKeptFor(ckey, now, d.dev, clockKeepDuration(s)) {
 		if !d.r.skyKept {
 			d.gpuUI.prewarmStep(d.dev)
 			d.answerShots()
@@ -4125,6 +4182,7 @@ func (d *Display) frame() (next time.Duration) {
 	} else {
 		d.gpuUI.profRecordCPU(now, time.Since(began), drawDur, time.Since(presStart), s, d.dev)
 		d.gpuUI.markCanvasFresh(d.dev.GPUFXGen(), d.dev.CanvasSeq(), gpuSlideBackdropOK(s))
+		d.gpuUI.setCanvasClockMeta(drawerUnderStatic(s, d.r, now), s.now.Truncate(time.Minute))
 		if !s.showVideo && s.phase == "idle" {
 			d.gpuUI.prewarmStep(d.dev)
 		}

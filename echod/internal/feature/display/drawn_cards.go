@@ -9,6 +9,7 @@ import (
 	"image/draw"
 	"math"
 	"strings"
+	"time"
 
 	"golang.org/x/image/font"
 
@@ -194,15 +195,43 @@ func (r *paint) dashPage(v dashboard.Drawn, scroll int, adj dashAdjusting, area 
 // read: under zmu, as the settings screen's tap zones are.
 func (r *paint) setDash(tiles []dashTile, content int) {
 	r.zmu.Lock()
-	r.dashTiles, r.dashContent = tiles, content
+	r.dashTiles, r.dashContent, r.dashAnim = tiles, content, gpuAnimTouch{}
 	r.zmu.Unlock()
 }
 
-// dash is what setDash kept.
+// setDashAnim publishes destination dashboard tiles alongside the active GPU scroll/slide easing
+// parameters so dash() shifts tiles to the visually displayed position at touch time.
+func (r *paint) setDashAnim(tiles []dashTile, content int, anim gpuAnimTouch) {
+	r.zmu.Lock()
+	r.dashTiles, r.dashContent, r.dashAnim = tiles, content, anim
+	r.zmu.Unlock()
+}
+
+// dash is what setDash kept, shifted dynamically to the visually displayed offset and clipped to
+// the visible dashboard viewport whenever tiles were published for an animation (including after
+// the ease settles, so unclipped offscreen tiles from the swept range never stay tappable).
 func (r *paint) dash() ([]dashTile, int) {
 	r.zmu.Lock()
-	defer r.zmu.Unlock()
-	return r.dashTiles, r.dashContent
+	tiles, content, anim := r.dashTiles, r.dashContent, r.dashAnim
+	r.zmu.Unlock()
+	if !anim.active || len(tiles) == 0 {
+		return tiles, content
+	}
+	dScroll, slideX, _ := anim.offsetsAt(time.Now())
+	clip := anim.list.Add(image.Pt(slideX, 0))
+	live := make([]dashTile, 0, len(tiles))
+	delta := image.Pt(slideX, -dScroll)
+	for _, t := range tiles {
+		t.r = t.r.Add(delta)
+		if !clip.Empty() {
+			t.r = t.r.Intersect(clip)
+			if t.r.Empty() {
+				continue
+			}
+		}
+		live = append(live, t)
+	}
+	return live, content
 }
 
 // section draws a section's blocks down from y, and says how tall they came to. Blocks entirely off

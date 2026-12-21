@@ -26,10 +26,11 @@ const (
 
 // underKept is the page under the drawer as it was last drawn, when, and what it was drawn for.
 type underKept struct {
-	pix []byte
-	at  time.Time
-	key string
-	gen uint64
+	pix    []byte
+	at     time.Time
+	key    string
+	gen    uint64
+	static bool // whether the captured page was a calm static clock (safe for extended GPU retention)
 }
 
 // underDrawer draws the page with page, or, under the drawer, puts back the page kept from a frame
@@ -48,12 +49,18 @@ func (r *renderer) underDrawer(s scene, page func()) {
 	page()
 	r.dimAll(underDim)
 	r.underSeq++
-	r.under = underKept{pix: append(r.under.pix[:0], r.dst.Pix...), at: s.now, key: key, gen: r.underSeq}
+	r.under = underKept{
+		pix:    append(r.under.pix[:0], r.dst.Pix...),
+		at:     s.now,
+		key:    key,
+		gen:    r.underSeq,
+		static: drawerUnderStatic(s, r, s.now),
+	}
 }
 
 // underKey is what the page under the drawer is drawn for, beyond the time: which page it is, the
-// screen's size, and the look it is drawn in.
+// screen's size, the clock style, and the look it is drawn in.
 func underKey(s scene, screen image.Rectangle) string {
-	return fmt.Sprintf("%v|%s|%v|%v|%p|%p|%v|%s|%v", screen, s.phase, s.showDash, s.nowPlaying, s.slideshow,
+	return fmt.Sprintf("%v|%s|%s|%v|%v|%p|%p|%v|%s|%v", screen, s.phase, s.style.style(), s.showDash, s.nowPlaying, s.slideshow,
 		s.slideshowScreensaver, s.sunrise > 0, skin(), dark())
 }

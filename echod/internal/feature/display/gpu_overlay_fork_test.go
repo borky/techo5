@@ -247,3 +247,107 @@ func TestModeBDrawOverlaysZOrderAndHitBoxes(t *testing.T) {
 		t.Fatal("pressed notification button in Mode B produced identical pixels to unpressed state")
 	}
 }
+
+// TestModeBPrePaintDescKeyPrivacyAndBandUnion verifies that overlayDescKey invalidates
+// synchronously on EVERY privacy indicator (streaming, listening, muted, unlitMute, micOffPill,
+// linkDown, addonListening) and unionBandY computes tight dirty row spans for CAP_CANVAS_BANDS.
+func TestModeBPrePaintDescKeyPrivacyAndBandUnion(t *testing.T) {
+	r := newRenderer(image.NewRGBA(image.Rect(0, 0, 960, 480)))
+	at := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+	base := scene{now: at, phase: "idle"}
+	kBase := overlayDescKey(base, r, image.Rectangle{}, true)
+
+	// Every privacy flag flip and rendered overlay input (M9) MUST synchronously change overlayDescKey.
+	mutators := []struct {
+		name string
+		fn   func(*scene)
+	}{
+		{"streaming", func(s *scene) { s.streaming = true }},
+		{"listening", func(s *scene) { s.listening = true }},
+		{"muted", func(s *scene) { s.muted = true }},
+		{"unlitMute", func(s *scene) { s.muted = true; s.unlitMute = true }},
+		{"showSheet", func(s *scene) { s.showSheet = true }},
+		{"addonListening", func(s *scene) { s.addonListening = true }},
+		{"linkDown", func(s *scene) { s.linkDown = linkPortal }},
+		{"showVolume", func(s *scene) { s.showVolume = true; s.volume = 4; s.volumeOf = 10 }},
+		{"updateActive", func(s *scene) { s.updateActive = true }},
+		{"press", func(s *scene) { s.press = pressView{on: true, at: image.Pt(100, 100)} }},
+	}
+	for _, m := range mutators {
+		s2 := base
+		m.fn(&s2)
+		if k2 := overlayDescKey(s2, r, image.Rectangle{}, true); k2 == kBase {
+			t.Errorf("overlayDescKey did not change for %s", m.name)
+		}
+	}
+
+	// M9: listening indicator color (babymon.Dim() snapshot) must invalidate overlayDescKey independently.
+	sListen := base
+	sListen.listening = true
+	kBright := overlayDescKeyWith(sListen, r, image.Rectangle{}, true, colRoomHeard)
+	kDimmed := overlayDescKeyWith(sListen, r, image.Rectangle{}, true, color.RGBA{colRoomHeard.R / 3, colRoomHeard.G / 3, colRoomHeard.B / 3, colRoomHeard.A})
+	if kBright == kDimmed {
+		t.Fatal("M9 regression: overlayDescKeyWith did not change when roomHeard color dimmed")
+	}
+
+	// M9: call bar s.atDoor and event-relative rounded seconds must invalidate independently.
+	callStart := at.Add(-45*time.Second - 400*time.Millisecond)
+	sCall := base
+	sCall.call = phone.State{Phase: phone.Talking, Peer: "Kitchen", Since: callStart}
+	sCall.callBar = callBarDetails
+	kCall1 := overlayDescKey(sCall, r, image.Rectangle{}, true)
+	sCallDoor := sCall
+	sCallDoor.atDoor = true
+	if overlayDescKey(sCallDoor, r, image.Rectangle{}, true) == kCall1 {
+		t.Fatal("M9 regression: overlayDescKey did not change on s.atDoor")
+	}
+	// Advance by 200 ms across the Round(time.Second) boundary (45.4s -> 45.6s) within the SAME wall second.
+	sCallRound := sCall
+	sCallRound.now = at.Add(200 * time.Millisecond)
+	if overlayDescKey(sCallRound, r, image.Rectangle{}, true) == kCall1 {
+		t.Fatal("M9 regression: call bar duration rounding boundary did not change overlayDescKey")
+	}
+
+	// M9: popupSoon rounding boundary within the same wall minute must invalidate overlayDescKey.
+	sPop := base
+	sPop.now = at.Add(10 * time.Second)
+	sPop.popup = &hass.Event{Summary: "Standup", Start: at.Add(2*time.Minute + 45*time.Second), End: at.Add(time.Hour)}
+	kPop1 := overlayDescKey(sPop, r, image.Rectangle{}, true)
+	sPop2 := sPop
+	sPop2.now = at.Add(30 * time.Second) // still in same wall minute, but Start.Sub(now) crosses 2m30s -> rounds from 3m to 2m!
+	if overlayDescKey(sPop2, r, image.Rectangle{}, true) == kPop1 {
+		t.Fatal("M9 regression: popupSoon rounding boundary did not change overlayDescKey")
+	}
+
+	// M9: dim palette color change must invalidate overlayDescKey.
+	keepPalette(t)
+	kDimBefore := overlayDescKey(base, r, image.Rectangle{}, true)
+	dim = color.RGBA{0x12, 0x34, 0x56, 0xff}
+	if overlayDescKey(base, r, image.Rectangle{}, true) == kDimBefore {
+		t.Fatal("M9 regression: dim palette color change did not change overlayDescKey")
+	}
+
+	// NIT1: distinct firmware progress floats that round to the same 1000-bucket (0.5049 vs 0.5051)
+	// must NOT collide in overlayDescKey.
+	sUpdA := base
+	sUpdA.updateActive = true
+	sUpdA.updatePhase = "downloading"
+	sUpdA.updateProgress = 0.5049
+	sUpdB := sUpdA
+	sUpdB.updateProgress = 0.5051
+	if overlayDescKey(sUpdA, r, image.Rectangle{}, true) == overlayDescKey(sUpdB, r, image.Rectangle{}, true) {
+		t.Fatal("NIT1 regression: updateProgress 0.5049 and 0.5051 collided in overlayDescKey")
+	}
+
+	// Verify unionBandY covers both previous and new bands tightly.
+	oldB := []image.Rectangle{image.Rect(10, 20, 200, 60)}
+	newB := []image.Rectangle{image.Rect(10, 40, 200, 95)}
+	y0, y1 := unionBandY(oldB, newB, 480)
+	if y0 != 20 || y1 != 95 {
+		t.Fatalf("unionBandY = (%d, %d), want (20, 95)", y0, y1)
+	}
+	// Empty inputs return (0, 0).
+	if y0, y1 := unionBandY(nil, nil, 480); y0 != 0 || y1 != 0 {
+		t.Fatalf("unionBandY(nil,nil) = (%d, %d), want (0, 0)", y0, y1)
+	}
+}

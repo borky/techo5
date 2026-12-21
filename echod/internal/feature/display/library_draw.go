@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/image/font"
 
@@ -46,6 +47,7 @@ const (
 type libParts struct {
 	libZones    []mediaZone
 	libCard     image.Rectangle
+	libAnim     gpuAnimTouch
 	libContentH int
 	libViewH    int
 	libScrolled int
@@ -55,8 +57,18 @@ type libParts struct {
 
 func (r *renderer) setLibrary(zones []mediaZone, card image.Rectangle) {
 	r.zmu.Lock()
-	r.libZones, r.libCard = zones, card
+	r.libZones, r.libCard, r.libAnim = zones, card, gpuAnimTouch{}
 	r.zmu.Unlock()
+}
+
+func (r *renderer) setLibraryAnim(zones []mediaZone, card image.Rectangle, anim gpuAnimTouch) {
+	r.zmu.Lock()
+	r.libZones, r.libCard, r.libAnim = zones, card, anim
+	r.zmu.Unlock()
+}
+
+func libZoneScrollable(k int) bool {
+	return k == libPartItem || k == libPartRow || k == libPartPlay || k == libPartShuffle
 }
 
 func (r *renderer) setLibraryScroll(contentH, viewH, scrolled, visible int, rowMax []int) {
@@ -69,19 +81,59 @@ func (r *renderer) setLibraryScroll(contentH, viewH, scrolled, visible int, rowM
 }
 
 // libraryAt is the part of the library page under x, y, and whether that is on the page at all.
+// When published for a GPU scroll ease (libAnim.active), scrollable strip zones are shifted to the
+// visually displayed offset and clipped to libAnim.list (including after settle).
 func (r *renderer) libraryAt(x, y int) (mediaZone, float64, bool) {
 	r.zmu.Lock()
-	zones, card := slices.Clone(r.libZones), r.libCard
+	zones, card, anim := slices.Clone(r.libZones), r.libCard, r.libAnim
 	r.zmu.Unlock()
+	if anim.active && len(zones) > 0 {
+		dScroll, slideX, _ := anim.offsetsAt(time.Now())
+		clip := anim.list.Add(image.Pt(slideX, 0))
+		shifted := make([]mediaZone, 0, len(zones))
+		delta := image.Pt(slideX, -dScroll)
+		for _, z := range zones {
+			if libZoneScrollable(z.kind) {
+				z.r = z.r.Add(delta)
+				if !clip.Empty() {
+					z.r = z.r.Intersect(clip)
+					if z.r.Empty() {
+						continue
+					}
+				}
+			}
+			shifted = append(shifted, z)
+		}
+		zones = shifted
+	}
 	return mediaHit(zones, card, x, y, r.s(sheetSlop))
 }
 
 // libRowAt is the section shown as a row under x, y, or -1.
 func (r *renderer) libRowAt(x, y int) int {
 	r.zmu.Lock()
-	defer r.zmu.Unlock()
-	for _, z := range r.libZones {
-		if z.kind == libPartRow && image.Pt(x, y).In(z.r) {
+	zones, anim := slices.Clone(r.libZones), r.libAnim
+	r.zmu.Unlock()
+	var delta image.Point
+	var clip image.Rectangle
+	if anim.active {
+		dScroll, slideX, _ := anim.offsetsAt(time.Now())
+		delta = image.Pt(slideX, -dScroll)
+		clip = anim.list.Add(image.Pt(slideX, 0))
+	}
+	pt := image.Pt(x, y)
+	for _, z := range zones {
+		if z.kind != libPartRow {
+			continue
+		}
+		zr := z.r
+		if anim.active {
+			zr = zr.Add(delta)
+			if !clip.Empty() {
+				zr = zr.Intersect(clip)
+			}
+		}
+		if !zr.Empty() && pt.In(zr) {
 			return z.index
 		}
 	}

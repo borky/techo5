@@ -20,11 +20,17 @@ var colRoomHeard = color.RGBA{0xE0, 0x8A, 0x10, 255}
 // is sending the camera to somebody: a recorder can watch all day, and the room should be able to tell.
 // An amber dot next to it says the room's sound is going to a browser (feature/babymon).
 func (r *renderer) streamingDot(s scene) {
+	r.streamingDotColor(s, roomHeard(colRoomHeard))
+}
+
+// streamingDotColor draws the privacy dots using a pre-snapshotted listening indicator color so
+// callers caching overlay descriptors paint the exact same color they keyed on.
+func (r *renderer) streamingDotColor(s scene, heard color.RGBA) {
 	x, y := r.w-r.s(20), r.s(20)
 	for _, c := range []struct {
 		on  bool
 		col color.RGBA
-	}{{s.streaming, colStreaming}, {s.listening, roomHeard(colRoomHeard)}} {
+	}{{s.streaming, colStreaming}, {s.listening, heard}} {
 		if !c.on {
 			continue
 		}

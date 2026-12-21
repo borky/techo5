@@ -300,14 +300,39 @@ func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 	}
 
 	// Publish exact hit zones (chrome + visible video cards + optional suggestion chips on top).
+	// Capture fresh time after any cold tile/chrome/keyboard paints so anim.at matches helper submit.
+	animAt := time.Now()
+	anim := newGPUAnimTouch(viewRect, fromScroll, scroll, scrollDur, animAt, 0, 0, 0)
 	zones := make([]ytZone, 0, len(st.chromeZones)+sp.cols*4+len(st.kbZones))
 	zones = append(zones, st.chromeZones...)
-	r.ytPublishGridZones(viewRect, v, scroll, &zones)
+	if anim.active && sp.rows > 0 {
+		loY := min(scroll, max(0, int(fromScroll)))
+		hiY := max(scroll, int(fromScroll)+1) + viewRect.Dy()
+		firstRow := max(0, loY/sp.rowPitch)
+		lastRow := min(sp.rows-1, hiY/sp.rowPitch+1)
+		for row := firstRow; row <= lastRow; row++ {
+			y := viewRect.Min.Y + row*sp.rowPitch - scroll
+			for col := 0; col < sp.cols; col++ {
+				idx := row*sp.cols + col
+				if idx >= len(v.items) {
+					break
+				}
+				x := viewRect.Min.X + col*(sp.cardW+sp.gap)
+				zones = append(zones, ytZone{r: image.Rect(x, y, x+sp.cardW, y+sp.cardH), kind: "card", id: v.items[idx].ID, idx: idx})
+			}
+		}
+	} else {
+		r.ytPublishGridZones(viewRect, v, scroll, &zones)
+	}
 	if v.typing {
 		zones = append(zones, st.kbZones...)
 	}
 	r.zmu.Lock()
-	r.ytZones = ytAppZones{zones: zones, maxScroll: sp.maxScroll}
+	r.ytZones = ytAppZones{
+		zones:     zones,
+		maxScroll: sp.maxScroll,
+		anim:      anim,
+	}
 	r.zmu.Unlock()
 
 	quads := st.ring.tileQuads(viewRect, fromScroll, float64(scroll), fxQuadFlagScroll)
@@ -356,6 +381,7 @@ func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 		clearAlerts:    true,
 		ytappActive:    true,
 		snapshotSource: "ytapp",
+		animTarget:     animTargetYTApp,
 	})
 	if !ok {
 		return 0, false
@@ -461,10 +487,13 @@ func (d *Display) tryGPUYTAppOptions(s scene, now time.Time) (time.Duration, boo
 	st := &d.gpuUI.ytapp
 
 	// Backdrop: flatten live YouTube grid (t0+t1) into t3 and Kawase blur into t8 (v2 helper).
+	// Pin t3/t7/t8 across modal chrome/list allocations until presentGPULayerFrame returns.
 	snapKey, ok := d.snapshotLivePageToT3(gen, "ytapp")
 	if !ok {
 		return 0, false
 	}
+	defer d.gpuUI.pinSlots((1 << fxSlotFrozen) | (1 << fxSlotBlurA) | (1 << fxSlotBlurB))()
+
 	baseProg := fxProgLayerBase
 	baseMode := fxBaseModeT3
 	baseReads := uint32(1 << fxSlotFrozen)
@@ -562,12 +591,34 @@ func (d *Display) tryGPUYTAppOptions(s scene, now time.Time) (time.Duration, boo
 	animKey := sha256.Sum256([]byte(chromeKey))
 	fromScroll, scrollDur, everyMs, untilMs := st.optAnim.step(animKey, scroll, false, now, fxScrollAnimMs)
 
-	// Publish exact hit zones (modal backdrop close, card noop, close button, visible option rows).
+	// Guard against unexpected backdrop loss before submitting.
+	if (baseReads&(1<<fxSlotBlurB)) != 0 && d.gpuUI.texOwner[fxSlotBlurB] != fxOwnerBlur {
+		return 0, false
+	}
+	if (baseReads&(1<<fxSlotFrozen)) != 0 && d.gpuUI.texOwner[fxSlotFrozen] != fxOwnerFreeze {
+		return 0, false
+	}
+
+	// Publish exact hit zones (modal backdrop close, card noop, close button, and option rows).
+	// When scrolling, emit unclipped rows over the full swept range so mid-ease taps hit visible
+	// outgoing/incoming rows cleanly and clip to listView at touch time.
+	animAt := time.Now()
+	anim := newGPUAnimTouch(m.listView, fromScroll, scroll, scrollDur, animAt, 0, 0, 0)
 	zones := make([]ytZone, 0, len(st.optChromeZones)+8)
 	zones = append(zones, st.optChromeZones...)
-	r.ytOptionsRowZones(m, scroll, &zones)
+	if anim.active {
+		loY := min(scroll, max(0, int(fromScroll)))
+		hiY := max(scroll, int(fromScroll)+1) + m.listView.Dy()
+		r.ytOptionsRowZonesRange(m, scroll, loY, hiY, false, &zones)
+	} else {
+		r.ytOptionsRowZones(m, scroll, &zones)
+	}
 	r.zmu.Lock()
-	r.ytZones = ytAppZones{zones: zones, optMaxScroll: m.maxScroll}
+	r.ytZones = ytAppZones{
+		zones:        zones,
+		optMaxScroll: m.maxScroll,
+		anim:         anim,
+	}
 	r.zmu.Unlock()
 
 	cardQuads := [][12]float32{{
@@ -624,6 +675,7 @@ func (d *Display) tryGPUYTAppOptions(s scene, now time.Time) (time.Duration, boo
 		clearAlerts: true,
 		forceHeader: s.headerShown(),
 		ytappActive: true,
+		animTarget:  animTargetYTApp,
 	})
 	if !ok {
 		return 0, false

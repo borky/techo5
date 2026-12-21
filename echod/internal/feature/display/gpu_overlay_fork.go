@@ -4,30 +4,25 @@ package display
 
 import (
 	"bytes"
+	"fmt"
 	"image"
+	"image/color"
 	"log/slog"
+	"math"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 )
 
-// Fork-only Mode B Transparent Overlay Canvas compositor (P0c):
-//
-// Any GPU-accelerated scrolling page whose base shader reads only persistent textures (t0..t2)
-// leaves canvas_tex free. When transient overlays are active (streaming/listening dot, volume HUD,
-// call bar, announcement/recording strip, reminder/notification/popup card, update dialog, or
-// drawer header pill), Go draws only those overlays onto the transparent premultiplied canvas
-// (r.dst), scans tight non-zero bounding bands, hashes them, and composites only those tight
-// quads over the live 60 fps GPU base via OP_FX_ITEMS (fxProgOverlay, set 3).
-//
-// Benefits:
-//   - Zero CPU page redraws and zero frame-rate drops when notifications, volume bar, call bar,
-//     or streaming/listening privacy dots appear over Settings, Drawer, YouTube, Dashboard,
-//     Pickers, or Music Library.
-//   - Zero redundant canvas_take() uploads while the overlay pixels remain unchanged across 60 fps
-//     scroll frames (FNV-1a hash skips upload and passes skipCanvas=true).
-//   - Zero overlay fillrate outside the tight non-zero overlay rects (GL_ONE, GL_ONE_MINUS_SRC_ALPHA).
-//   - Zero GPU vendor hardcoding; works on both stock 16-slot helpers and v2 32-slot helpers.
+// Fork-only Mode B Transparent Overlay Canvas compositor:
+//   - Pre-paint descriptor caching (overlayDescKey): when transient overlay state (including ALL
+//     privacy indicators synchronously) is unchanged, skips clearing, repainting, row-scanning,
+//     hashing, and canvas uploading completely — 0 B/s CPU bandwidth on unchanged frames!
+//   - Dirty-band union upload: when an overlay changes on v2/v3 helpers (OP_FX_FRAME +
+//     CAP_CANVAS_BANDS), uploads only the union row span of old and new bands instead of the full
+//     4 MB canvas.
+//   - Tight OP_FX_ITEMS quads (fxProgOverlay, Set 3): zero overlay fillrate outside tight bounds.
 
 const (
 	fxProgOverlay    uint32 = 14
@@ -79,12 +74,25 @@ type gpuOverlayState struct {
 
 	texHash      uint64
 	texHashValid bool
+
+	// Pre-paint descriptor cache (skips raster + scan + hash when unchanged).
+	descKey       string
+	descValid     bool
+	cachedQuads   [][12]float32
+	cachedTop     int
+	cachedPopup   image.Rectangle
+	cachedPortal  image.Rectangle
+	cachedCallBar image.Rectangle
+	cachedHang    image.Rectangle
 }
 
 func (g *gpuUIState) invalidateOverlay() {
 	g.overlay.dstValid = false
 	g.overlay.prevBands = g.overlay.prevBands[:0]
 	g.overlay.texHashValid = false
+	g.overlay.descValid = false
+	g.overlay.descKey = ""
+	g.overlay.cachedQuads = nil
 }
 
 func (g *gpuUIState) ensureOverlayProgram(dev interface {
@@ -123,11 +131,73 @@ func gpuTakeoverBlocked(s scene) bool {
 // gpuOverlayActive reports transient overlays that composite cleanly onto the Mode B transparent
 // overlay canvas over any GPU scrolling page (preserving exact render.go z-order and tap targets).
 // Pulsing critical notifications keep their static card + buttons + red border in Mode B Set 3
-// while Set 2 paints the 60 fps red screen pulse underneath.
+// while the base/Set 2 paints the red screen pulse underneath.
 func gpuOverlayActive(s scene) bool {
 	return s.streaming || s.listening || s.updateActive || s.showVolume || s.callOverPage() ||
 		s.announceRecording || s.showAnnouncement || s.showReminder ||
 		s.showNotification || s.popup != nil
+}
+
+// overlayDescKey builds a deterministic pre-rasterization key covering EVERY input read by
+// drawModeBOverlays, including resolved header mode, indicator colors, dynamic labels, and styling.
+func overlayDescKey(s scene, r *renderer, portalPill image.Rectangle, includeHeader bool) string {
+	return overlayDescKeyWith(s, r, portalPill, includeHeader, roomHeard(colRoomHeard))
+}
+
+func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includeHeader bool, heardCol color.RGBA) string {
+	critPulse := s.showNotification && s.notifyPulse > 0
+	var callDurSec int64
+	if s.callOverPage() && !s.atDoor && s.call.Phase == phone.Talking && !s.call.Since.IsZero() {
+		callDurSec = int64(s.now.Sub(s.call.Since).Round(time.Second) / time.Second)
+	}
+	var updTick int64
+	if s.updateActive && updateBarSpins(s.updatePhase) {
+		updTick = s.now.UnixMilli() / 20
+	}
+	var popStr string
+	if s.popup != nil {
+		popStr = fmt.Sprintf("%+v|%d|%s|%s|%s", *s.popup, s.popupWaiting,
+			popupSoon(*s.popup, s.now), popupCalendarName(s.popup.Calendar), eventWhen(*s.popup, s.now))
+	}
+	var remStr string
+	if s.showReminder {
+		remStr = fmt.Sprintf("%+v|%s|%v", s.reminder, s.reminderFrom, criticalOnTop(s.showNotification, s.notification))
+	}
+	var notStr string
+	if s.showNotification {
+		notStr = fmt.Sprintf("%+v", s.notification)
+	}
+	var annStr string
+	if s.showAnnouncement {
+		annStr = fmt.Sprintf("%+v", s.announcement)
+	}
+	var pressStr string
+	if s.press.on {
+		pressStr = fmt.Sprintf("1|%v|%d,%d", s.press.down, s.press.at.X, s.press.at.Y)
+	}
+	var hdrLine string
+	var addonPill image.Rectangle
+	if includeHeader {
+		hdrLine = headerLine(s)
+		addonPill = r.addonPillAt(s)
+	}
+	sk := skin()
+	pack := skinPackOf(sk)
+	return fmt.Sprintf("ov|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%s|%v|%v|%v|%d/%d|%v|%d|%s|%s|%s|%s|%v|%v|%d|%v|%v|%v|%v|%d|%s|%s|%s|%x|%s|%v|%dx%d|%v|%d|%s|%v|%v|%v|%s|%p|%v|%v|%v|%v|%v|%v",
+		// Privacy indicators & resolved header mode (always checked synchronously):
+		s.streaming, s.listening, heardCol,
+		s.showSheet, s.muted, s.unlitMute, s.micOffSaid(), s.linkDown, s.addonListening, s.addonMicShown(),
+		includeHeader, hdrLine, addonPill, critPulse,
+		// Volume / announcements / cards:
+		s.showVolume, s.volume, s.volumeOf,
+		s.announceRecording, s.announcePeers, annStr, remStr, notStr, popStr,
+		// Call bar:
+		s.callOverPage(), s.atDoor, callDurSec, s.call, s.callBar,
+		// Firmware update dialog:
+		s.updateActive, s.ring.any(), updTick, s.updatePhase, s.updateTarget, s.updateMessage, math.Float32bits(s.updateProgress),
+		// Press & layout/theme:
+		pressStr, portalPill, r.w, r.h, r.faceKey(), r.textSize, screenLang(),
+		dark(), s.nightDim, cardsUnder(s), sk, pack, walnut, amber, cream, dim, ember, danger)
 }
 
 // clearOverlayBands zeroes only the row spans touched by bands on img, avoiding a full 4 MB canvas
@@ -302,6 +372,10 @@ func scanOverlayBands(img *image.RGBA, zeroRow *[]byte) (bands []image.Rectangle
 //	volumeBar -> recording/announcement strip -> reminder/notify/popup card -> header ->
 //	callBarDraw -> updateOverlay -> streamingDot.
 func (r *renderer) drawModeBOverlays(s scene, includeHeader bool) {
+	r.drawModeBOverlaysWith(s, includeHeader, roomHeard(colRoomHeard))
+}
+
+func (r *renderer) drawModeBOverlaysWith(s scene, includeHeader bool, heardCol color.RGBA) {
 	critPulse := s.showNotification && s.notifyPulse > 0
 	if !critPulse {
 		if s.showVolume {
@@ -329,51 +403,116 @@ func (r *renderer) drawModeBOverlays(s scene, includeHeader bool) {
 	}
 	r.callBarDraw(s)
 	r.updateOverlay(s)
-	r.streamingDot(s)
+	r.streamingDotColor(s, heardCol)
 }
 
-// presentFXModeB presents a GPU scrolling page whose base shader does not sample canvas_tex,
-// compositing any active Mode B overlays (and optional header pill) from the transparent canvas
-// via tight OP_FX_ITEMS quads. Returns (nextCap, true) on success; false falls back to CPU.
-//
-// When no Mode B overlay is active and forceHeader is false, this takes the zero-overhead fast
-// path (skipCanvas=true, no SetFXItems call).
-func (d *Display) presentFXModeB(
-	s scene,
-	gen uint64,
-	progSlot uint32,
-	params [][4]float32,
-	reads, everyMs, untilMs uint32,
-	baseTop int,
-	portalPill image.Rectangle,
-	clearAlerts bool,
-	forceHeader bool,
-	ytappActive bool,
-) (time.Duration, bool) {
+type preparedModeB struct {
+	active     bool
+	cacheHit   bool
+	descKey    string
+	bands      []image.Rectangle
+	quads      [][12]float32
+	hash       uint64
+	ovTop      int
+	skipCanvas bool
+	dirtyY0    int
+	dirtyY1    int
+	callBar    image.Rectangle
+	hang       image.Rectangle
+	popup      image.Rectangle
+	portal     image.Rectangle
+}
+
+func (r *renderer) popupAtRect() image.Rectangle {
+	r.zmu.Lock()
+	b := r.popupAt
+	r.zmu.Unlock()
+	return b
+}
+
+func unionBandY(a, b []image.Rectangle, h int) (y0, y1 int) {
+	y0, y1 = h, 0
+	for _, r := range a {
+		if r.Min.Y < y0 {
+			y0 = r.Min.Y
+		}
+		if r.Max.Y > y1 {
+			y1 = r.Max.Y
+		}
+	}
+	for _, r := range b {
+		if r.Min.Y < y0 {
+			y0 = r.Min.Y
+		}
+		if r.Max.Y > y1 {
+			y1 = r.Max.Y
+		}
+	}
+	y0 = max(y0, 0)
+	y1 = min(y1, h)
+	if y1 <= y0 {
+		return 0, 0
+	}
+	return y0, y1
+}
+
+// prepareModeBOverlay either hits the pre-paint descriptor cache (0 CPU paint, 0 canvas scan,
+// 0 upload) or rasterizes + scans only the changed overlays and computes the minimal dirty row
+// span for CAP_CANVAS_BANDS partial canvas upload.
+func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rectangle, forceHeader bool) (preparedModeB, bool) {
 	r := d.r
 	ovActive := gpuOverlayActive(s)
 	if !ovActive && !forceHeader {
-		if !d.dev.PresentFX(true, progSlot, params, reads, everyMs, untilMs, baseTop) {
-			return 0, false
-		}
-		r.clearGPUOverlaysEx(portalPill, clearAlerts, ytappActive)
-		d.gpuUI.clearCanvasFresh()
-		d.clockDrawn = ""
-		return 0, true
+		return preparedModeB{skipCanvas: true}, true
 	}
-
 	if d.gpuUI.ensureOverlayProgram(d.dev) == 0 {
-		return 0, false
+		return preparedModeB{}, false
+	}
+	ov := &d.gpuUI.overlay
+	seq := d.dev.CanvasSeq()
+	heardCol := roomHeard(colRoomHeard)
+	descKey := overlayDescKeyWith(s, r, portalPill, true, heardCol)
+	texFresh := d.gpuUI.canvasKind == canvasKindOverlay && d.gpuUI.canvasFreshGen == gen &&
+		d.gpuUI.canvasFreshSeq == seq && ov.texHashValid
+	dstClean := ov.dstValid && ov.dstGen == gen && ov.dstSeq == seq &&
+		ov.dstDrawGen == r.drawGen && ov.dstW == r.w && ov.dstH == r.h
+
+	// Fast path: unchanged overlay descriptor + live overlay texture -> 0 paint, 0 scan, 0 upload!
+	if ov.descValid && ov.descKey == descKey && texFresh && dstClean {
+		if d.gpuUI.prof.enabled {
+			d.gpuUI.prof.ovHits++
+		}
+		r.callBarNext = ov.cachedCallBar
+		r.hangNext = ov.cachedHang
+		r.setPopupAt(ov.cachedPopup)
+		r.setPortalPill(ov.cachedPortal)
+		return preparedModeB{
+			active:     true,
+			cacheHit:   true,
+			descKey:    descKey,
+			bands:      ov.prevBands,
+			quads:      ov.cachedQuads,
+			hash:       ov.texHash,
+			ovTop:      ov.cachedTop,
+			skipCanvas: true,
+			callBar:    ov.cachedCallBar,
+			hang:       ov.cachedHang,
+			popup:      ov.cachedPopup,
+			portal:     ov.cachedPortal,
+		}, true
 	}
 
-	ov := &d.gpuUI.overlay
-	dstClean := ov.dstValid && ov.dstGen == gen && ov.dstSeq == d.dev.CanvasSeq() &&
-		ov.dstDrawGen == r.drawGen && ov.dstW == r.w && ov.dstH == r.h
-	// Mark invalid before mutating r.dst so any early return or failed PresentFX forces a full
-	// clear on the next Mode B call.
+	// Slow path: clear previous bands (or whole canvas if dirty), rasterize, and scan.
+	var ovStart time.Time
+	if d.gpuUI.prof.enabled {
+		ovStart = time.Now()
+		d.gpuUI.prof.ovMisses++
+	}
+	oldBands := append([]image.Rectangle(nil), ov.prevBands...)
 	ov.dstValid = false
+	ov.descValid = false
 	if dstClean {
-		clearOverlayBands(r.dst, ov.prevBands)
+		clearOverlayBands(r.dst, oldBands)
 	} else {
 		clear(r.dst.Pix)
 	}
@@ -383,41 +522,63 @@ func (d *Display) presentFXModeB(
 	r.callBarNext, r.hangNext = image.Rectangle{}, image.Rectangle{}
 	r.setPopupAt(image.Rectangle{})
 	r.setPortalPill(portalPill)
-	r.drawModeBOverlays(s, true)
+	r.drawModeBOverlaysWith(s, true, heardCol)
 	r.press = origPress
 
 	bands, hash, ovTop := scanOverlayBands(r.dst, &ov.zeroRow)
+	if !ovStart.IsZero() {
+		if us := time.Since(ovStart).Microseconds(); us > d.gpuUI.prof.ovPaintMaxUs {
+			d.gpuUI.prof.ovPaintMaxUs = us
+		}
+	}
 	skipCanvas := true
-	top := baseTop
+	var quads [][12]float32
+	var dy0, dy1 int
 	if len(bands) > 0 {
-		quads := make([][12]float32, len(bands))
+		quads = make([][12]float32, len(bands))
 		for i, b := range bands {
 			quads[i][0] = float32(b.Min.X)
 			quads[i][1] = float32(b.Min.Y)
 			quads[i][2] = float32(b.Max.X)
 			quads[i][3] = float32(b.Max.Y)
 		}
-		if err := d.dev.SetFXItems(fxProgOverlay, fxOverlayItemSet, quads, nil, 0); err != nil {
-			slog.Warn("gpu ui: overlay items upload failed", "err", err)
-			return 0, false
-		}
-		if d.gpuUI.canvasKind != canvasKindOverlay || d.gpuUI.canvasFreshGen != gen ||
-			d.gpuUI.canvasFreshSeq != d.dev.CanvasSeq() || !ov.texHashValid || ov.texHash != hash {
+		if !texFresh || ov.texHash != hash {
 			skipCanvas = false
-		}
-		if ovTop > top {
-			top = ovTop
+			if dstClean && texFresh {
+				dy0, dy1 = unionBandY(oldBands, bands, r.h)
+			}
 		}
 	}
+	return preparedModeB{
+		active:     true,
+		descKey:    descKey,
+		bands:      bands,
+		quads:      quads,
+		hash:       hash,
+		ovTop:      ovTop,
+		skipCanvas: skipCanvas,
+		dirtyY0:    dy0,
+		dirtyY1:    dy1,
+		callBar:    r.callBarNext,
+		hang:       r.hangNext,
+		popup:      r.popupAtRect(),
+		portal:     r.portalPillAt(),
+	}, true
+}
 
-	if !d.dev.PresentFX(skipCanvas, progSlot, params, reads, everyMs, untilMs, top) {
-		return 0, false
+func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, portalPill image.Rectangle, clearAlerts, ytappActive bool) time.Duration {
+	r := d.r
+	if !prep.active {
+		r.clearGPUOverlaysEx(portalPill, clearAlerts, ytappActive)
+		d.gpuUI.clearCanvasFresh()
+		d.clockDrawn = ""
+		return 0
 	}
-
+	ov := &d.gpuUI.overlay
 	seq := d.dev.CanvasSeq()
-	if len(bands) > 0 {
+	if len(prep.bands) > 0 {
 		d.gpuUI.markCanvasOverlay(gen, seq)
-		ov.texHash = hash
+		ov.texHash = prep.hash
 		ov.texHashValid = true
 	} else {
 		d.gpuUI.clearCanvasFresh()
@@ -429,10 +590,18 @@ func (d *Display) presentFXModeB(
 	ov.dstDrawGen = r.drawGen
 	ov.dstW = r.w
 	ov.dstH = r.h
-	ov.prevBands = append(ov.prevBands[:0], bands...)
+	ov.descKey = prep.descKey
+	ov.descValid = true
+	if !prep.cacheHit {
+		ov.prevBands = append(ov.prevBands[:0], prep.bands...)
+		ov.cachedQuads = append(ov.cachedQuads[:0], prep.quads...)
+		ov.cachedTop = prep.ovTop
+		ov.cachedCallBar = prep.callBar
+		ov.cachedHang = prep.hang
+		ov.cachedPopup = prep.popup
+		ov.cachedPortal = prep.portal
+	}
 
-	// Clear transient hit boxes not owned by Mode B overlays, then publish callBar drawn above
-	// (popupAt and portalPill were already updated by drawModeBOverlays).
 	r.seekBars.begin()
 	r.seekBars.publish()
 	r.skipDrawn, r.skipDrawnOffer = image.Rectangle{}, skipOffer{}
@@ -455,5 +624,68 @@ func (d *Display) presentFXModeB(
 		s.showReminder || s.showNotification || s.popup != nil:
 		nextCap = 500 * time.Millisecond
 	}
-	return nextCap, true
+	return nextCap
+}
+
+// presentFXModeB presents a GPU scrolling page whose base shader does not sample canvas_tex,
+// compositing any active Mode B overlays (and optional header pill) from the transparent canvas
+// via tight OP_FX_ITEMS quads.
+func (d *Display) presentFXModeB(
+	s scene,
+	gen uint64,
+	progSlot uint32,
+	params [][4]float32,
+	reads, everyMs, untilMs uint32,
+	baseTop int,
+	portalPill image.Rectangle,
+	clearAlerts bool,
+	forceHeader bool,
+	ytappActive bool,
+) (time.Duration, bool) {
+	prep, ok := d.prepareModeBOverlay(s, gen, portalPill, forceHeader)
+	if !ok {
+		return 0, false
+	}
+	top := baseTop
+	if len(prep.quads) > 0 && prep.ovTop > top {
+		top = prep.ovTop
+	}
+	caps := d.dev.GPUCaps()
+	if caps.FXFrame() {
+		spec := gpu.FXFrameSpec{
+			BaseSlot:   progSlot,
+			BaseReads:  reads,
+			BaseParams: params,
+			SkipCanvas: prep.skipCanvas,
+			EveryMs:    everyMs,
+			UntilMs:    untilMs,
+		}
+		if len(prep.quads) > 0 {
+			spec.Sets = []gpu.FXFrameItemSet{{
+				ProgSlot: fxProgOverlay,
+				SetIdx:   fxOverlayItemSet,
+				Items:    prep.quads,
+			}}
+		}
+		if !prep.skipCanvas && prep.dirtyY1 > prep.dirtyY0 && caps.CanvasBands() {
+			spec.DirtyY0 = prep.dirtyY0
+			spec.DirtyY1 = prep.dirtyY1
+		}
+		if _, ok := d.dev.PresentFXFrame(spec, top); !ok {
+			return 0, false
+		}
+		return d.commitModeBOverlay(s, gen, prep, portalPill, clearAlerts, ytappActive), true
+	}
+	if len(prep.quads) > 0 {
+		if err := d.dev.SetFXItems(fxProgOverlay, fxOverlayItemSet, prep.quads, nil, 0); err != nil {
+			slog.Warn("gpu ui: overlay items upload failed", "err", err)
+			d.dev.AbortFX()
+			return 0, false
+		}
+	}
+	if !d.dev.PresentFX(prep.skipCanvas, progSlot, params, reads, everyMs, untilMs, top) {
+		d.dev.AbortFX()
+		return 0, false
+	}
+	return d.commitModeBOverlay(s, gen, prep, portalPill, clearAlerts, ytappActive), true
 }

@@ -57,6 +57,7 @@ func (r *renderer) settingsPage(sel category, v cardView, pick *pickerView, pick
 
 	r.zmu.Lock()
 	r.zones, r.pending = r.pending, r.zones
+	r.zoneAnim = gpuAnimTouch{}
 	r.sheetFrames++
 	r.cardMax, r.pickMax = maxScroll, pickMax
 	r.zmu.Unlock()

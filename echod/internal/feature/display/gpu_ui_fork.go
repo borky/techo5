@@ -13,6 +13,8 @@ import (
 	"math"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 )
 
@@ -52,7 +54,7 @@ const (
 	fxDrawerCloseMs   = 100
 	fxDashSlideMs     = 110
 	fxRowPressDelay   = 90 * time.Millisecond
-	fxWeatherStepMs   = 33
+	fxWeatherStepMs   = 16 // panel-rate vsync-locked weather particles (avoids 33ms vs 33.33ms cadence beat)
 	fxLiftPace        = 33 * time.Millisecond
 )
 
@@ -235,6 +237,12 @@ type gpuUIState struct {
 	layerTried      uint64
 	extraQuadsOK    bool
 	extraQuadsTried uint64
+	baseSpecOK      bool
+	baseSpecTried   uint64
+	turnSpecOK      bool
+	turnSpecTried   uint64
+	glowOnlyOK      bool
+	glowOnlyTried   uint64
 	weatherOK       bool
 	cueOK           bool
 	cueTried        uint64
@@ -263,7 +271,10 @@ type gpuUIState struct {
 	canvasFreshSeq  uint64
 	canvasFreshSec  int64
 	canvasSlideOK   bool
+	canvasStatic    bool      // whether the rendered canvas_tex itself came from a calm static clock
+	canvasMin       time.Time // truncated minute of the rendered canvas_tex (guards minute rollover)
 	texOwner        [gpu.FXMaxTextures]fxTexOwner
+	evictPinMask    uint32
 
 	drawerWasOpen bool
 	dashWasOpen   bool
@@ -274,6 +285,7 @@ type gpuUIState struct {
 	drawerPanelShellKey string
 	drawerPanelShell    *image.RGBA
 	drawerPanelGen      uint64
+	drawerPanelSurfGen  uint64
 	drawerPanelTab      int
 	drawerPanelRect     image.Rectangle
 	drawerPanelZones    []zone
@@ -283,6 +295,7 @@ type gpuUIState struct {
 	drawerCanvasUK      string
 	drawerCanvasAt      time.Time
 	drawerCanvasMin     time.Time
+	drawerCanvasStatic  bool
 	drawerSlideStart    time.Time
 	drawerSlideFull     float64
 	drawerBGGen         uint64
@@ -297,6 +310,7 @@ type gpuUIState struct {
 
 	// Cached Settings chrome state (t0) + tiled row ring (t1)
 	chromeGen      uint64
+	chromeSurfGen  uint64
 	chromeKey      string
 	chromeStyleKey string
 	chromeShellKey baseKey
@@ -352,7 +366,16 @@ func (g *gpuUIState) markCanvasFresh(gen, seq uint64, slideOK bool) {
 	g.canvasFreshSeq = seq
 	g.canvasFreshSec = time.Now().Unix()
 	g.canvasSlideOK = slideOK
+	g.canvasStatic = false
+	g.canvasMin = time.Time{}
 	g.invalidateOverlay()
+}
+
+func (g *gpuUIState) setCanvasClockMeta(static bool, minute time.Time) {
+	if g.canvasKind == canvasKindPage {
+		g.canvasStatic = static
+		g.canvasMin = minute
+	}
 }
 
 func (g *gpuUIState) markCanvasOverlay(gen, seq uint64) {
@@ -365,6 +388,8 @@ func (g *gpuUIState) markCanvasOverlay(gen, seq uint64) {
 	g.canvasFreshSeq = seq
 	g.canvasFreshSec = 0
 	g.canvasSlideOK = false
+	g.canvasStatic = false
+	g.canvasMin = time.Time{}
 }
 
 func (g *gpuUIState) clearCanvasFresh() {
@@ -373,6 +398,8 @@ func (g *gpuUIState) clearCanvasFresh() {
 	g.canvasFreshSeq = 0
 	g.canvasFreshSec = 0
 	g.canvasSlideOK = false
+	g.canvasStatic = false
+	g.canvasMin = time.Time{}
 }
 
 func (g *gpuUIState) isCanvasFresh(gen, seq uint64) bool {
@@ -384,17 +411,23 @@ func (g *gpuUIState) isCanvasSlideOK(gen, seq uint64) bool {
 }
 
 // gpuSlideBackdropOK reports whether a CPU-presented canvas for s is a clean base page (not a
-// drawer, sheet, camera, video, modal or overlay) that tryGPUDrawerSlideIn may safely dim and slide
-// a newly opened drawer over.
+// drawer, sheet, camera, video, modal, overlay, or baked header pill) that tryGPUDrawerSlideIn
+// may safely dim and slide a newly opened drawer over.
 func gpuSlideBackdropOK(s scene) bool {
 	return !s.showDrawer && !s.showSheet && !s.showCamera && !s.showAlert && !s.showCalendar &&
-		!s.showCast && !s.showDeck && !s.showRadar && !s.showWeather &&
+		!s.showCast && !s.showDeck && !s.showRadar && !s.showWeather && !s.headerShown() &&
 		s.addonPage == nil && s.ytapp == nil && s.custom.name == "" && s.eq == nil && !gpuBaseBlocked(s)
 }
 
 func (g *gpuUIState) shouldSlideDrawer(s scene, gen, seq uint64, opening bool) bool {
-	return opening && s.drawerScroll == 0 && !s.press.on && !s.headerShown() &&
-		!gpuOverlayActive(s) && g.isCanvasSlideOK(gen, seq)
+	if !opening || s.drawerScroll != 0 || s.press.on || s.headerShown() ||
+		gpuOverlayActive(s) || !g.isCanvasSlideOK(gen, seq) {
+		return false
+	}
+	if !g.canvasMin.IsZero() && !g.canvasMin.Equal(s.now.Truncate(time.Minute)) {
+		return false
+	}
+	return true
 }
 
 // claimSlot records that owner now holds GPU texture slot, invalidating any previous owner's
@@ -469,7 +502,7 @@ func (g *gpuUIState) claimSlot(slot uint32, owner fxTexOwner) {
 		case fxOwnerTurnVis:
 			g.turn.visGen = 0
 		case fxOwnerCamera:
-			g.cam.gen = 0
+			g.cam.gen, g.cam.frameView, g.cam.frameSeq = 0, 0, 0
 		case fxOwnerYTApp:
 			if slot == fxSlotPage || slot == fxSlotStrip {
 				g.clearLastLive("ytapp")
@@ -551,16 +584,17 @@ func (g *gpuUIState) resetForGen(dev any, gen uint64) {
 		}
 	}
 	g.layerBaseOK, g.layerOK, g.extraQuadsOK, g.weatherOK = false, false, false, false
+	g.baseSpecOK, g.turnSpecOK, g.glowOnlyOK = false, false, false
 	g.cueOK, g.glowOK, g.flipOK = false, false, false
 	g.volOK, g.xfadeOK, g.dialOK, g.turnVisOK, g.camOK, g.faceOK, g.overlayOK = false, false, false, false, false, false, false
-	g.layerTried, g.extraQuadsTried = 0, 0
+	g.layerTried, g.extraQuadsTried, g.baseSpecTried, g.turnSpecTried, g.glowOnlyTried = 0, 0, 0, 0, 0
 	g.cueTried, g.glowTried, g.flipTried = 0, 0, 0
 	g.volTried, g.xfadeTried, g.dialTried, g.turnVisTried, g.camTried, g.faceTried, g.overlayTried = 0, 0, 0, 0, 0, 0, 0
-	g.chromeGen, g.weatherGen = 0, 0
+	g.chromeGen, g.chromeSurfGen, g.weatherGen = 0, 0, 0
 	g.chromeTexW, g.chromeTexH = 0, 0
 	g.sheetList.ring.invalidate()
 	g.drawerList.ring.invalidate()
-	g.drawerPanelGen, g.drawerBGGen, g.drawerCanvasGen, g.drawerCanvasSeq = 0, 0, 0, 0
+	g.drawerPanelGen, g.drawerPanelSurfGen, g.drawerBGGen, g.drawerCanvasGen, g.drawerCanvasSeq = 0, 0, 0, 0, 0
 	g.drawerUsedFreeze = false
 	g.drawerFreezeSeq = 0
 	g.drawerFreezeUK = ""
@@ -585,8 +619,13 @@ func (g *gpuUIState) resetForGen(dev any, gen uint64) {
 	g.drawerClose.active = false
 	g.volume.gen = 0
 	g.media.slideGen, g.media.saverGen, g.media.saverBaseOK, g.media.radarGen = 0, 0, false, 0
+	g.media.radarProgTried, g.media.radarProgOK, g.media.radarGroundPtr, g.media.radarLayered = 0, false, nil, false
 	g.controls.gen, g.controls.climateGen = 0, 0
-	g.cam.gen = 0
+	g.cam.gen, g.cam.frameView, g.cam.frameSeq = 0, 0, 0
+	g.cam.nv12Active, g.cam.nv12OverGen, g.cam.nv12OverKey, g.cam.nv12CanvasSeq = false, 0, "", 0
+	g.cam.slotGPU = 0
+	g.cam.slotGen = [gpu.MaxVideoSlots]uint32{}
+	g.cam.slotSize = [gpu.MaxVideoSlots]int{}
 	g.texOwner = [gpu.FXMaxTextures]fxTexOwner{}
 	g.clearCanvasFresh()
 	g.invalidateOverlay()
@@ -637,8 +676,55 @@ func (g *gpuUIState) ensurePrograms(dev interface {
 		g.disabled = gen
 		return 0
 	}
+	if ev, ok := any(dev).(interface {
+		RegisterGPUEvictor(func(needBytes uint64, release func(uint32)) uint64)
+	}); ok {
+		ev.RegisterGPUEvictor(g.evictOptional)
+	}
 	g.progGen = gen
 	return gen
+}
+
+// pinSlots adds mask to evictPinMask and returns a restore callback preserving any outer pins.
+func (g *gpuUIState) pinSlots(mask uint32) func() {
+	prev := g.evictPinMask
+	g.evictPinMask |= mask
+	return func() { g.evictPinMask = prev }
+}
+
+// evictOptional releases optional cached GPU textures (Kawase blur t7/t8 first, then frozen t3
+// snapshot) when unified memory admission needs headroom, skipping any slot pinned by an active
+// in-progress allocation/pass. Uses the lock-safe release callback so yieldMu is never re-entered.
+func (g *gpuUIState) evictOptional(needBytes uint64, release func(uint32)) uint64 {
+	var freed uint64
+	if (g.evictPinMask & ((1 << fxSlotBlurA) | (1 << fxSlotBlurB))) == 0 {
+		if g.texOwner[fxSlotBlurA] == fxOwnerBlur || g.texOwner[fxSlotBlurB] == fxOwnerBlur {
+			est := uint64(max(g.blur.w, 1)*max(g.blur.h, 1)*4) * 2
+			if g.texOwner[fxSlotBlurA] == fxOwnerBlur {
+				release(fxSlotBlurA)
+				g.texOwner[fxSlotBlurA] = fxOwnerNone
+			}
+			if g.texOwner[fxSlotBlurB] == fxOwnerBlur {
+				release(fxSlotBlurB)
+				g.texOwner[fxSlotBlurB] = fxOwnerNone
+			}
+			g.blur.gen, g.blur.key, g.blur.w, g.blur.h = 0, "", 0, 0
+			freed += est
+		}
+	}
+	if freed >= needBytes {
+		return freed
+	}
+	if (g.evictPinMask & (1 << fxSlotFrozen)) == 0 {
+		if g.texOwner[fxSlotFrozen] == fxOwnerFreeze {
+			est := uint64(max(g.freeze.w, 1) * max(g.freeze.h, 1) * 4)
+			release(fxSlotFrozen)
+			g.texOwner[fxSlotFrozen] = fxOwnerNone
+			g.freeze.gen, g.freeze.liveSeq, g.freeze.key, g.freeze.source, g.freeze.w, g.freeze.h, g.freeze.top = 0, 0, "", "", 0, 0, 0
+			freed += est
+		}
+	}
+	return freed
 }
 
 func (g *gpuUIState) ensureCueProgram(dev interface {
@@ -849,7 +935,7 @@ func (g *gpuUIState) ensureFaceProgram(dev interface {
 }
 
 // prewarmStep compiles one FX shader group per calm idle frame after splash so the first scroll,
-// drawer slide-in, voice turn, volume change or dashboard open never hits a cold Panfrost compile hitch.
+// drawer slide-in, voice turn, volume change or dashboard open never hits a cold shader compile hitch.
 func (g *gpuUIState) prewarmStep(dev interface {
 	GPUFXGen() uint64
 	SetFXProgram(slot, kind uint32, src string) error
@@ -892,6 +978,12 @@ func (g *gpuUIState) prewarmStep(dev interface {
 		g.ensureFaceProgram(dev)
 	case 12:
 		g.ensureExtraQuadsV2(dev)
+	case 13:
+		g.ensureSpecializedBaseV2(dev)
+	case 14:
+		g.ensureSpecializedTurnV2(dev)
+	case 15:
+		g.ensureGlowOnlyV2(dev)
 	default:
 		return
 	}
@@ -1206,6 +1298,37 @@ func (r *renderer) drawDrawerTabsInto(panel image.Rectangle, seg image.Rectangle
 	}
 }
 
+// drawerUnderStatic positively identifies calm idle clock scenes with no per-second elements
+// (no timers, active call, blinking C64/BASIC cursor, screensaver countdown, add-on cards,
+// moving weather/glow/analog/binary clocks, photo crossfade, or flip animation), allowing the
+// cached backdrop to stay on GPU until the minute rolls over or up to 15 s.
+func drawerUnderStatic(s scene, r *renderer, now time.Time) bool {
+	if s.phase != "idle" || s.showDash || s.showWeather || s.showRadar || s.showCalendar || s.showDeck ||
+		s.nowPlaying || s.sunrise > 0 || s.eq != nil || s.addonPage != nil || s.addonFace != nil ||
+		s.addonCard != nil || s.custom.name != "" || s.slideshowScreensaver != nil || s.redClock ||
+		s.style.named != "" || len(s.alerts.Here) > 0 || len(runningTimers(s)) > 0 || s.call.Phase != phone.Idle {
+		return false
+	}
+	if s.artFx != fxNone && !s.artFx.calm() {
+		return false
+	}
+	if sk := skin(); sk == skinC64 || sk == skinBASIC {
+		return false
+	}
+	switch s.style.style() {
+	case styleWeather, styleClassic, styleBig, styleStack, styleOverlap, styleWords, styleFlip, styleLED, styleNixie:
+	default:
+		return false
+	}
+	if r != nil && r.flipBusy(now) {
+		return false
+	}
+	if s.slideshow != nil && home.Get().SlideshowTransitioning() {
+		return false
+	}
+	return true
+}
+
 // tryGPUDrawerUnified handles the entire GPU Drawer lifecycle via the Unified GPU Layer Runtime:
 // dedicated t4 panel chrome + t5 2x-viewport tiled row ring (leaving YouTube/Dashboard/Settings
 // hot in t0/t1!), 100 ms 60 fps slide-in over canvas_tex, direct-paint punched t2 backdrop,
@@ -1300,7 +1423,13 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 				d.gpuUI.drawerCanvasSeq = d.dev.CanvasSeq()
 				d.gpuUI.drawerCanvasUK = ukey
 				d.gpuUI.drawerCanvasAt = now
-				d.gpuUI.drawerCanvasMin = s.now.Truncate(time.Minute)
+				canvasMin := d.gpuUI.canvasMin
+				if canvasMin.IsZero() {
+					canvasMin = s.now.Truncate(time.Minute)
+				}
+				d.gpuUI.drawerCanvasMin = canvasMin
+				d.gpuUI.drawerCanvasStatic = d.gpuUI.canvasStatic && !d.gpuUI.canvasMin.IsZero() &&
+					d.gpuUI.canvasMin.Equal(s.now.Truncate(time.Minute)) && drawerUnderStatic(s, r, now)
 				d.gpuUI.drawerSlideStart = now
 				d.gpuUI.drawerSlideFull = float64(r.w - panel.Min.X)
 				d.gpuUI.clearCanvasFresh()
@@ -1315,9 +1444,14 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 			}
 		}
 		if !useCanvasBG {
+			staticUnder := drawerUnderStatic(s, r, now)
+			canvasWindow := 5 * time.Second
+			if staticUnder && d.gpuUI.drawerCanvasStatic {
+				canvasWindow = 15 * time.Second
+			}
 			if !modeBWanted && d.gpuUI.drawerCanvasGen == gen && d.gpuUI.drawerCanvasSeq != 0 &&
 				d.dev.CanvasSeq() == d.gpuUI.drawerCanvasSeq && d.gpuUI.drawerCanvasUK == ukey &&
-				!now.Before(d.gpuUI.drawerCanvasAt) && now.Sub(d.gpuUI.drawerCanvasAt) < 5*time.Second &&
+				!now.Before(d.gpuUI.drawerCanvasAt) && now.Sub(d.gpuUI.drawerCanvasAt) < canvasWindow &&
 				s.now.Truncate(time.Minute) == d.gpuUI.drawerCanvasMin {
 				useCanvasBG = true
 				dim0, dim1 = float32(1-underDim), float32(1-underDim)
@@ -1336,6 +1470,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 				}
 			} else {
 				d.gpuUI.drawerCanvasSeq = 0
+				d.gpuUI.drawerCanvasStatic = false
 				d.gpuUI.drawerSlideStart = time.Time{}
 				underWindow := underFor
 				interacting := s.press.on ||
@@ -1343,6 +1478,9 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 					(!d.gpuUI.drawerLastTabAt.IsZero() && now.Sub(d.gpuUI.drawerLastTabAt) < 1500*time.Millisecond)
 				if interacting {
 					underWindow = 5 * time.Second
+				}
+				if staticUnder && r.under.static && s.now.Truncate(time.Minute) == r.under.at.Truncate(time.Minute) {
+					underWindow = 15 * time.Second
 				}
 				if r.under.gen == 0 || r.under.key != ukey || len(r.under.pix) != len(r.dst.Pix) ||
 					now.Before(r.under.at) || now.Sub(r.under.at) >= underWindow {
@@ -1375,6 +1513,12 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 		}
 	}
 
+	// Pin the selected backdrop slots (t3/t7/t8/t2) across drawer chrome/list allocations until
+	// presentGPULayerFrame completes so memory-pressure eviction cannot shrink the active backdrop.
+	if baseReads != 0 {
+		defer d.gpuUI.pinSlots(baseReads | (1 << fxSlotFrozen) | (1 << fxSlotBlurA) | (1 << fxSlotBlurB))()
+	}
+
 	// Build or incrementally update premultiplied drawer panel chrome in dedicated slot t4.
 	sk := skin()
 	fk := r.faceKey()
@@ -1393,7 +1537,8 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 	ipad := r.s(22)
 	seg := image.Rect(panel.Min.X+ipad, panel.Min.Y+r.s(18), panel.Min.X+ipad+r.drawerSeg(), panel.Min.Y+r.s(64))
 
-	panelHot := d.gpuUI.drawerPanelGen == gen && d.gpuUI.drawerPanelShellKey == shellKey &&
+	panelHot := d.gpuUI.drawerPanelGen == gen && d.gpuUI.drawerPanelSurfGen != 0 &&
+		d.gpuUI.drawerPanelShellKey == shellKey &&
 		d.gpuUI.texOwner[fxSlotDrawer] == fxOwnerSlide && d.gpuUI.drawerPanelRect == panelRect &&
 		d.gpuUI.drawerPanelShell != nil && d.gpuUI.drawerPanelShell.Rect == panelRect
 
@@ -1404,7 +1549,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 		tabY0 := max(seg.Min.Y-r.s(12), panelRect.Min.Y)
 		tabY1 := min(seg.Max.Y+r.s(14), panelRect.Max.Y)
 		var ttop int
-		_, err := d.dev.PaintFXSurfaceRows(fxSlotDrawer, panelRect.Dx(), panelRect.Dy(), panelRect, false, true, func(dst *image.RGBA) (int, int, bool) {
+		_, err := d.dev.PaintFXSurfaceRowsGen(fxSlotDrawer, d.gpuUI.drawerPanelSurfGen, panelRect.Dx(), panelRect.Dy(), panelRect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			copyRectRows(dst, d.gpuUI.drawerPanelShell, panelRect.Min.X, panelRect.Max.X, tabY0, tabY1)
 			origDst := r.dst
 			origPress := r.press
@@ -1424,6 +1569,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 				d.gpuUI.texOwner[fxSlotDrawer] = fxOwnerNone
 			}
 			d.gpuUI.drawerPanelGen = 0
+			d.gpuUI.drawerPanelSurfGen = 0
 			return 0, false
 		} else {
 			d.gpuUI.drawerPanelTab = s.drawerTab
@@ -1434,6 +1580,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 		if d.gpuUI.drawerPanelShellKey != shellKey || d.gpuUI.drawerPanelShell == nil || d.gpuUI.drawerPanelShell.Rect != panelRect {
 			if d.gpuUI.drawerPanelShell == nil || d.gpuUI.drawerPanelShell.Rect != panelRect {
 				d.gpuUI.drawerPanelShell = image.NewRGBA(panelRect)
+				d.dev.ReportGPURetainedBytes(uint64(len(d.gpuUI.drawerPanelShell.Pix)))
 			}
 			clear(d.gpuUI.drawerPanelShell.Pix)
 			origDst := r.dst
@@ -1472,7 +1619,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 			r.press = origPress
 		}
 		var ptop int
-		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotDrawer, fxOwnerSlide, panelRect.Dx(), panelRect.Dy(), panelRect, false, true, func(dst *image.RGBA) (int, int, bool) {
+		surfGen, err := d.gpuUI.paintOwnedSurfaceGen(d.dev, fxSlotDrawer, fxOwnerSlide, panelRect.Dx(), panelRect.Dy(), panelRect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			copy(dst.Pix, d.gpuUI.drawerPanelShell.Pix)
 			origDst := r.dst
 			origPress := r.press
@@ -1489,6 +1636,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 			return 0, false
 		}
 		d.gpuUI.drawerPanelGen = gen
+		d.gpuUI.drawerPanelSurfGen = surfGen
 		d.gpuUI.drawerPanelTab = s.drawerTab
 		d.gpuUI.drawerPanelRect = panelRect
 		d.gpuUI.drawerPanelTop = ptop
@@ -1503,7 +1651,19 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 		return 0, false
 	}
 	dl := &d.gpuUI.drawerList
-	pressRect, pressAlpha, pressWake := d.publishRowListZones(dl, d.gpuUI.drawerPanelZones, list, scroll, s.press, now, false)
+	// Guard against unexpected backdrop loss before submitting.
+	if (baseReads&(1<<fxSlotBlurB)) != 0 && d.gpuUI.texOwner[fxSlotBlurB] != fxOwnerBlur {
+		return 0, false
+	}
+	if (baseReads&(1<<fxSlotFrozen)) != 0 && d.gpuUI.texOwner[fxSlotFrozen] != fxOwnerFreeze {
+		return 0, false
+	}
+	if (baseReads&(1<<fxSlotPageExtra)) != 0 && d.gpuUI.texOwner[fxSlotPageExtra] != fxOwnerDrawerBG {
+		return 0, false
+	}
+	animAt := time.Now()
+	anim := newGPUAnimTouch(list, fromScroll, scroll, scrollDur, animAt, slideDist, slideDur, slideElapsed)
+	pressRect, pressAlpha, pressWake := d.publishRowListZones(dl, d.gpuUI.drawerPanelZones, list, scroll, anim, s.press, animAt, false)
 
 	if slideDist > 0 {
 		everyMs = fxScrollStepMs
@@ -1565,6 +1725,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 		portalPill:   image.Rectangle{},
 		clearAlerts:  true,
 		forceHeader:  modeBHeader,
+		animTarget:   animTargetZone,
 	})
 	if !ok {
 		return 0, false
@@ -1754,7 +1915,8 @@ func (d *Display) tryGPUSettingsScroll(s scene, now time.Time, gen uint64) (time
 
 	if d.gpuUI.chromeGen != gen || d.gpuUI.chromeKey != chromeKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerScroll {
 		railStrip := r.railStrips[sv.st.cat]
-		canPartial := d.gpuUI.chromeGen == gen && d.gpuUI.chromeStyleKey == styleKey &&
+		canPartial := d.gpuUI.chromeGen == gen && d.gpuUI.chromeSurfGen != 0 &&
+			d.gpuUI.chromeStyleKey == styleKey &&
 			d.gpuUI.chromeShellKey == shellKey && d.gpuUI.texOwner[fxSlotPage] == fxOwnerScroll &&
 			d.gpuUI.chromeTexW == r.w && d.gpuUI.chromeTexH == r.h &&
 			r.shell != nil && r.shellKey == shellKey && r.railKey == shellKey && railStrip != nil
@@ -1817,8 +1979,9 @@ func (d *Display) tryGPUSettingsScroll(s scene, now time.Time, gen uint64) (time
 		}
 
 		var err error
+		surfGen := d.gpuUI.chromeSurfGen
 		if canPartial {
-			_, err = d.dev.PaintFXSurfaceRows(fxSlotPage, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			_, err = d.dev.PaintFXSurfaceRowsGen(fxSlotPage, d.gpuUI.chromeSurfGen, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 				return paintChrome(dst, true)
 			})
 			if errors.Is(err, gpu.ErrSurfaceLost) {
@@ -1828,10 +1991,11 @@ func (d *Display) tryGPUSettingsScroll(s scene, now time.Time, gen uint64) (time
 					d.gpuUI.texOwner[fxSlotPage] = fxOwnerNone
 				}
 				d.gpuUI.chromeGen = 0
+				d.gpuUI.chromeSurfGen = 0
 			}
 		}
 		if !canPartial {
-			err = d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerScroll, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			surfGen, err = d.gpuUI.paintOwnedSurfaceGen(d.dev, fxSlotPage, fxOwnerScroll, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 				return paintChrome(dst, false)
 			})
 		}
@@ -1843,6 +2007,7 @@ func (d *Display) tryGPUSettingsScroll(s scene, now time.Time, gen uint64) (time
 		d.gpuUI.chromeZones = append(d.gpuUI.chromeZones[:0], zones...)
 		d.gpuUI.chromeTop = ctop
 		d.gpuUI.chromeGen = gen
+		d.gpuUI.chromeSurfGen = surfGen
 		d.gpuUI.chromeKey = chromeKey
 		d.gpuUI.chromeStyleKey = styleKey
 		d.gpuUI.chromeShellKey = shellKey
@@ -1858,7 +2023,9 @@ func (d *Display) tryGPUSettingsScroll(s scene, now time.Time, gen uint64) (time
 		return 0, false
 	}
 	sl := &d.gpuUI.sheetList
-	pressRect, pressAlpha, pressWake := d.publishRowListZones(sl, d.gpuUI.chromeZones, list, scroll, s.press, now, true)
+	animAt := time.Now()
+	anim := newGPUAnimTouch(list, fromScroll, scroll, scrollDur, animAt, 0, 0, 0)
+	pressRect, pressAlpha, pressWake := d.publishRowListZones(sl, d.gpuUI.chromeZones, list, scroll, anim, s.press, animAt, true)
 
 	rowQuads := sl.ring.tileQuads(list, fromScroll, float64(scroll), fxQuadFlagScroll)
 	var sdfQuads [][12]float32
@@ -1898,6 +2065,7 @@ func (d *Display) tryGPUSettingsScroll(s scene, now time.Time, gen uint64) (time
 		baseTop:     max(d.gpuUI.chromeTop, sl.ring.top),
 		portalPill:  d.gpuUI.chromePortal,
 		clearAlerts: true,
+		animTarget:  animTargetZone,
 	})
 	if !ok {
 		return 0, false
@@ -2063,17 +2231,26 @@ func (d *Display) syncRowListRing(
 	return scroll, fromScroll, scrollDur, everyMs, untilMs, true
 }
 
-func (d *Display) publishRowListZones(st *gpuRowListState, chromeZones []zone, list image.Rectangle, scroll int, press pressView, now time.Time, isSheet bool) (image.Rectangle, float32, time.Duration) {
+func (d *Display) publishRowListZones(st *gpuRowListState, chromeZones []zone, list image.Rectangle, scroll int, anim gpuAnimTouch, press pressView, now time.Time, isSheet bool) (image.Rectangle, float32, time.Duration) {
 	r := d.r
 	r.pending = r.pending[:0]
 	r.pending = append(r.pending, chromeZones...)
 	dy := list.Min.Y - scroll
+	loY := scroll
+	hiY := scroll + list.Dy()
+	if anim.active {
+		loY = min(loY, max(0, int(anim.fromScroll)))
+		hiY = max(hiY, int(anim.fromScroll)+1+list.Dy())
+	}
 	for i := range st.rowZones {
-		if i < len(st.rowTops) && (st.rowTops[i]+st.rowH[i] <= scroll || st.rowTops[i] >= scroll+list.Dy()) {
+		if i < len(st.rowTops) && (st.rowTops[i]+st.rowH[i] <= loY || st.rowTops[i] >= hiY) {
 			continue
 		}
 		for _, z := range st.rowZones[i] {
-			z.r = z.r.Add(image.Pt(0, dy)).Intersect(list)
+			z.r = z.r.Add(image.Pt(0, dy))
+			if !anim.active {
+				z.r = z.r.Intersect(list)
+			}
 			if !z.r.Empty() {
 				r.pending = append(r.pending, z)
 			}
@@ -2083,7 +2260,7 @@ func (d *Display) publishRowListZones(st *gpuRowListState, chromeZones []zone, l
 	var pressAlpha float32
 	var pressWake time.Duration
 	if press.on {
-		z, ok := zoneIn(r.pending, press.at, r.s(zoneSlop))
+		z, ok := zoneInAnimated(r.pending, anim, press.at, r.s(zoneSlop), now)
 		if ok && z.kind != zoneDismiss && z.r.Dy() <= r.h/2 {
 			if z.kind == zoneRow && press.down && !press.since.IsZero() && now.Sub(press.since) < fxRowPressDelay {
 				pressWake = fxRowPressDelay - now.Sub(press.since) + 5*time.Millisecond
@@ -2095,6 +2272,7 @@ func (d *Display) publishRowListZones(st *gpuRowListState, chromeZones []zone, l
 	}
 	r.zmu.Lock()
 	r.zones, r.pending = r.pending, r.zones
+	r.zoneAnim = anim
 	if isSheet {
 		r.sheetFrames++
 	}
@@ -2121,7 +2299,7 @@ func weatherBoundaryWait(s scene, now time.Time, remain time.Duration) time.Dura
 	} else {
 		boundary = now.Truncate(idleFrame).Add(idleFrame).Sub(now)
 	}
-	wait := min(4*time.Second, boundary)
+	wait := boundary
 	if remain > 0 && remain < wait {
 		wait = remain
 	}
@@ -2187,7 +2365,7 @@ func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (tim
 		return 0, false
 	}
 
-	remain := artStep - now.Sub(d.clockDrawnAt)
+	remain := clockKeepDuration(s) - now.Sub(d.clockDrawnAt)
 	nextWait := weatherBoundaryWait(s, now, remain)
 	everyMs := uint32(fxWeatherStepMs)
 	untilMs := uint32(nextWait.Milliseconds()) + 200
@@ -2201,7 +2379,8 @@ func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (tim
 	}
 	d.gpuUI.weatherBaseOK = true
 	d.gpuUI.weatherCanvasSeq = d.dev.CanvasSeq()
-	d.gpuUI.markCanvasFresh(gen, d.dev.CanvasSeq(), true)
+	d.gpuUI.markCanvasFresh(gen, d.dev.CanvasSeq(), gpuSlideBackdropOK(s))
+	d.gpuUI.setCanvasClockMeta(false, s.now.Truncate(time.Minute))
 	if d.dev.LiftBusy() {
 		return fxLiftPace, true
 	}
@@ -2261,9 +2440,9 @@ func (d *Display) tryGPUWeatherForecast(s scene, now time.Time) (time.Duration, 
 		d.gpuUI.forecastBaseOK = false
 		return 0, false
 	}
-	nextWait := 4 * time.Second
-	if untilMin := time.Until(now.Truncate(time.Minute).Add(time.Minute)); untilMin > 0 && untilMin < nextWait {
-		nextWait = max(untilMin, 50*time.Millisecond)
+	nextWait := time.Until(now.Truncate(time.Minute).Add(time.Minute))
+	if nextWait < 50*time.Millisecond {
+		nextWait = 50 * time.Millisecond
 	}
 	d.mu.Lock()
 	wu := d.weatherUntil

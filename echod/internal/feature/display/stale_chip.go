@@ -30,7 +30,7 @@ func dashStale(v dashboard.View, now time.Time) bool {
 // cameraStale is whether the camera's picture on the screen is an old one: a frame failed after it,
 // and until the next one comes the last is all there is.
 func cameraStale(v home.CameraView) bool {
-	return v.Frame != nil && v.Error != "" && len(v.Grid) == 0
+	return (v.Frame != nil || v.NV12 != nil) && v.Error != "" && len(v.Grid) == 0
 }
 
 // staleChip draws the "not live" chip and returns where: its top left at at, or with right set its

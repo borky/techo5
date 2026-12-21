@@ -1,4 +1,4 @@
-//go:build !dot && !spot
+//go:build !dot && !spot && !panel
 
 package display
 
@@ -19,6 +19,9 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/talkback"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/screen"
 )
@@ -563,6 +566,353 @@ func TestLLVMPipeP2SunriseKawaseBlurSettingsAndCrashRecovery(t *testing.T) {
 	}
 	if radChanged > 0 || radOverlayPx < 20 {
 		t.Fatalf("Radar partial top-band update disturbed lower overlay: changed=%d overlayPx=%d", radChanged, radOverlayPx)
+	}
+	// Fallback radar path must not pin full-res staging buffers (stage_mb == 0).
+	if resBytes := sdev.FXTexResidentBytes(); resBytes != 0 {
+		t.Fatalf("Radar fallback pinned resident staging bytes = %d, want 0", resBytes)
+	}
+
+	// Layered Radar GPU path (fxProgRadar slot 30): static 1:1 Ground in t0 + compact 1/4-res
+	// premultiplied Rain ping-pong in t1/t3 + boundary-aligned wake + clean resetMedia release.
+	groundImg := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	fillCanvas(groundImg, color.RGBA{20, 40, 80, 255})
+	rain0 := image.NewRGBA(image.Rect(0, 0, dw/2, dh/2))
+	for y := 60; y < 180; y++ {
+		for x := 60; x < 180; x++ {
+			rain0.SetRGBA(x, y, color.RGBA{40, 180, 80, 200})
+		}
+	}
+	rain1 := image.NewRGBA(image.Rect(0, 0, dw/2, dh/2))
+	for y := 60; y < 180; y++ {
+		for x := 260; x < 380; x++ {
+			rain1.SetRGBA(x, y, color.RGBA{210, 120, 30, 210})
+		}
+	}
+	radLayered := scene{
+		now:       now,
+		phase:     "idle",
+		showRadar: true,
+		radar: home.RadarView{
+			Ground: groundImg,
+			Home:   image.Pt(dw/2, dh/2),
+			Credit: "RainViewer",
+			Frames: []home.RadarFrame{
+				{Image: rf0, Rain: rain0, At: now.Add(-10 * time.Minute)},
+				{Image: rf1, Rain: rain1, At: now},
+			},
+		},
+	}
+	waitRad, ok := d.tryGPUUI(radLayered, now)
+	if !ok || d.gpuUI.prof.lastPath != "radar" || !d.gpuUI.media.radarLayered {
+		t.Fatalf("Layered GPU Radar initial frame failed: ok=%v path=%q layered=%v",
+			ok, d.gpuUI.prof.lastPath, d.gpuUI.media.radarLayered)
+	}
+	if waitRad <= 0 || waitRad > radarStep {
+		t.Fatalf("Layered GPU Radar wake = %v, want in (0, %v]", waitRad, radarStep)
+	}
+	fbLay0 := readCanvasFB(sdev)
+	// Left rain patch (x=240, y=240 on 960x480) should show green rain over blue ground.
+	if gp := fbLay0.RGBAAt(240, 240); gp.G < 110 {
+		t.Fatalf("Layered GPU Radar rain0 pixel at (240,240) = %+v, want green rain", gp)
+	}
+	mRad0, _ := sdev.GPUMetrics()
+	radLayStep := radLayered
+	radLayStep.now = now.Add(radarStep)
+	if _, ok := d.tryGPUUI(radLayStep, radLayStep.now); !ok || !d.gpuUI.media.radarLayered {
+		t.Fatal("Layered GPU Radar step frame failed")
+	}
+	mRad1, _ := sdev.GPUMetrics()
+	// Step uploads ONLY one compact 480x240 rain layer (~460 KB) + 60 px top band (~230 KB), never full 1.8 MB frame + ground!
+	if delta := mRad1.UploadBytes - mRad0.UploadBytes; delta > 900*1024 {
+		t.Fatalf("Layered GPU Radar step uploaded %d bytes, want < 900 KB (ground must stay cached)", delta)
+	}
+	d.gpuUI.resetMedia(sdev)
+	if resBytes := sdev.FXTexResidentBytes(); resBytes != 0 {
+		t.Fatalf("resetMedia left %d resident bytes, want 0", resBytes)
+	}
+
+	// GPU Camera: (1) RGBA FrameSeq dedup skips unchanged frame uploads; (2) NV12 live stream
+	// presents via GPU with SkipOverlay reuse + CPU fallback renders real frame (no blank flash).
+	camImg := image.NewRGBA(image.Rect(0, 0, 640, 360))
+	fillCanvas(camImg, color.RGBA{30, 140, 200, 255})
+	camScene := scene{
+		now:        now,
+		phase:      "idle",
+		showCamera: true,
+		camera: home.CameraView{
+			Entity:   "camera.front",
+			Name:     "Front",
+			View:     7,
+			Frame:    camImg,
+			FrameSeq: 1,
+			Until:    now.Add(time.Minute),
+		},
+	}
+	if _, ok := d.tryGPUUI(camScene, now); !ok || d.gpuUI.prof.lastPath != "camera" {
+		t.Fatalf("GPU Camera initial RGBA frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	mCam1, _ := sdev.GPUMetrics()
+	// Same FrameSeq + same second: must upload 0 bytes (countdown/lift wake no-op)!
+	if _, ok := d.tryGPUUI(camScene, now.Add(50*time.Millisecond)); !ok {
+		t.Fatal("GPU Camera unchanged FrameSeq frame failed")
+	}
+	mCam2, _ := sdev.GPUMetrics()
+	if mCam2.UploadBytes != mCam1.UploadBytes {
+		t.Fatalf("GPU Camera re-uploaded %d bytes for unchanged FrameSeq=1", mCam2.UploadBytes-mCam1.UploadBytes)
+	}
+	// Bump FrameSeq: must upload new frame bytes.
+	camScene.camera.FrameSeq = 2
+	if _, ok := d.tryGPUUI(camScene, now.Add(100*time.Millisecond)); !ok {
+		t.Fatal("GPU Camera FrameSeq=2 frame failed")
+	}
+	mCam3, _ := sdev.GPUMetrics()
+	if mCam3.UploadBytes <= mCam2.UploadBytes {
+		t.Fatalf("GPU Camera did not upload when FrameSeq incremented (%d -> %d)", mCam2.UploadBytes, mCam3.UploadBytes)
+	}
+
+	// NV12 live camera stream path using a REAL memfd swNV12Slot: exercises actual PresentMM21Slot,
+	// strict VideoSkipOverlay (CanvasSeq unchanged!), ESTALE re-registration recovery, Talk/button
+	// overlay key invalidation, and CPU NV12 fallback rendering.
+	nvW, nvH := 320, 180
+	nvPix := make([]byte, nvW*nvH*3/2)
+	for i := 0; i < nvW*nvH; i++ {
+		nvPix[i] = 63 // BT.709 limited red Y
+	}
+	for i := nvW * nvH; i+1 < len(nvPix); i += 2 {
+		nvPix[i] = 102   // U
+		nvPix[i+1] = 240 // V
+	}
+	nvFr, closeNV, err := video.NewCameraNV12SlotFrameForTest(nvPix, nvW, nvH, nvW, nvH, 640, 360, true, false)
+	if err != nil {
+		t.Fatalf("NewCameraNV12SlotFrameForTest: %v", err)
+	}
+	defer closeNV()
+	camNVScene := scene{
+		now:        now,
+		phase:      "idle",
+		showCamera: true,
+		camera: home.CameraView{
+			Entity:   "camera.front",
+			Name:     "Front",
+			View:     8,
+			NV12:     nvFr,
+			FrameSeq: 1,
+			Until:    now.Add(time.Minute),
+		},
+	}
+	if _, ok := d.tryGPUUI(camNVScene, now); !ok || !d.gpuUI.cam.nv12Active {
+		t.Fatalf("GPU NV12 Camera initial slot frame failed: ok=%v nv12Active=%v", ok, d.gpuUI.cam.nv12Active)
+	}
+	if d.gpuUI.cam.slotGPU == 0 {
+		t.Fatal("GPU NV12 Camera did not register real memfd video slot")
+	}
+	fbNV := readCanvasFB(sdev)
+	if cp := fbNV.RGBAAt(dw/2, dh/2); cp.R < 180 || cp.G > 60 {
+		t.Fatalf("GPU NV12 Camera center pixel = %+v, want red", cp)
+	}
+	// Second frame with same ovKey: PresentMM21Slot with VideoSkipOverlay MUST leave CanvasSeq strictly unchanged!
+	seqNV1 := sdev.CanvasSeq()
+	camNVScene.camera.FrameSeq = 2
+	if _, ok := d.tryGPUUI(camNVScene, now.Add(50*time.Millisecond)); !ok {
+		t.Fatal("GPU NV12 Camera second slot frame failed")
+	}
+	if sdev.CanvasSeq() != seqNV1 {
+		t.Fatalf("GPU NV12 Camera re-uploaded overlay canvas on unchanged ovKey: CanvasSeq %d -> %d", seqNV1, sdev.CanvasSeq())
+	}
+	// Force real helper ESTALE by unregistering the slot directly, then verify transparent re-registration
+	// (strictly asserting slot re-registration succeeded and did NOT silently fall back to staged PresentMM21).
+	var regSlot uint32
+	for i := uint32(0); i < gpu.MaxVideoSlots; i++ {
+		if d.gpuUI.cam.slotGen[i] != 0 {
+			regSlot = i
+			break
+		}
+	}
+	sdev.UnregisterVideoSlot(regSlot)
+	camNVScene.camera.FrameSeq = 3
+	if _, ok := d.tryGPUUI(camNVScene, now.Add(80*time.Millisecond)); !ok {
+		t.Fatal("GPU NV12 Camera failed to recover from ESTALE slot eviction")
+	}
+	if d.gpuUI.cam.slotGen[regSlot] == 0 || len(d.gpuUI.cam.nv12Stage) != 0 {
+		t.Fatalf("ESTALE recovery fell back to staging instead of re-registering slot %d: slotGen=%d stageLen=%d",
+			regSlot, d.gpuUI.cam.slotGen[regSlot], len(d.gpuUI.cam.nv12Stage))
+	}
+	// Verify Talk countdown (s.talk.Left) and button armed state invalidate cameraOverlayKey.
+	talkA := camNVScene
+	talkA.talk = talkback.State{Entity: "camera.front", Phase: talkback.Talking, Left: 45 * time.Second}
+	talkB := talkA
+	talkB.talk.Left = 44 * time.Second
+	if cameraOverlayKey(talkA, r, talkA.camera, true, false, false, 0) == cameraOverlayKey(talkB, r, talkB.camera, true, false, false, 0) {
+		t.Fatal("cameraOverlayKey ignored Talk countdown s.talk.Left change")
+	}
+	btnA := camNVScene
+	btnA.camButtons = []camButtonFace{{label: "Gate", armed: false}}
+	btnB := camNVScene
+	btnB.camButtons = []camButtonFace{{label: "Gate", armed: true}}
+	if cameraOverlayKey(btnA, r, btnA.camera, true, false, false, 0) == cameraOverlayKey(btnB, r, btnB.camera, true, false, false, 0) {
+		t.Fatal("cameraOverlayKey ignored camButton armed state change")
+	}
+	// CPU fallback (e.g. during press/screenshot) must draw real NV12 pixels when Frame == nil.
+	rCamCPU := newRenderer(image.NewRGBA(image.Rect(0, 0, dw, dh)))
+	rCamCPU.useFont()
+	rCamCPU.cameraView(camNVScene, camNVScene.camera)
+	if cp := rCamCPU.dst.RGBAAt(dw/2, dh/2); cp.R < 180 || cp.G > 60 {
+		t.Fatalf("CPU NV12 Camera fallback center pixel = %+v, want red", cp)
+	}
+	// Stale NV12 lease failure (released slot) with unchanged overlay retains the live GPU presentation
+	// for 16 ms instead of flashing blank via CPU, while a privacy/overlay change still falls back immediately.
+	closeNV()
+	if wait, ok := d.tryGPUUI(camNVScene, now.Add(110*time.Millisecond)); !ok || wait != 16*time.Millisecond {
+		t.Fatalf("stale NV12 lease with unchanged overlay should retain presentation (16ms): ok=%v wait=%v", ok, wait)
+	}
+	camNVPrivacy := camNVScene
+	camNVPrivacy.muted = true
+	if _, ok := d.tryGPUUI(camNVPrivacy, now.Add(120*time.Millisecond)); ok {
+		t.Fatal("stale NV12 lease must NOT retain old presentation when privacy/overlay state changes")
+	}
+	d.gpuUI.resetCamera(sdev)
+	if d.gpuUI.cam.nv12Active || d.gpuUI.cam.slotGPU != 0 {
+		t.Fatal("resetCamera did not clear nv12Active and registered video slots")
+	}
+
+	// Drawer over a static photo clock must stay on GPU past underFor (1 s) within the same minute,
+	// while a running timer disqualifies drawerUnderStatic so the ticking countdown refreshes.
+	photoBG := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	fillCanvas(photoBG, color.RGBA{35, 50, 70, 255})
+	drwStaticAt := time.Date(2026, 12, 20, 14, 30, 5, 0, time.Local)
+	drwStatic := scene{
+		now:        drwStaticAt,
+		phase:      "idle",
+		showDrawer: true,
+		drawerTab:  drawerCameras,
+		style:      styleFacts{kind: styleWeather, chosen: true},
+		slideshow:  photoBG,
+		cameras:    []config.Camera{{Entity: "camera.front", Name: "Front"}},
+	}
+	r.draw(drwStatic) // populates r.under at 14:30:05
+	drwLater := drwStatic
+	drwLater.now = drwStaticAt.Add(4 * time.Second) // 14:30:09: past 1 s underFor, same minute!
+	if _, ok := d.tryGPUUI(drwLater, drwLater.now); !ok || d.gpuUI.prof.lastPath != "drawer" {
+		t.Fatalf("Drawer over static photo clock fell back to CPU at +4 s: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	drwTimer := drwLater
+	drwTimer.timers = []timer.Countdown{{Name: "Tea", Left: 30 * time.Second, Total: time.Minute, Active: true}}
+	if drawerUnderStatic(drwTimer, r, drwTimer.now) {
+		t.Fatal("drawerUnderStatic returned true with an active running timer")
+	}
+	drwAlert := drwLater
+	drwAlert.alerts.Here = []home.Alert{{Event: "Storm Warning"}}
+	if drawerUnderStatic(drwAlert, r, drwAlert.now) {
+		t.Fatal("drawerUnderStatic returned true with an active weather alert badge")
+	}
+	drwNamed := drwLater
+	drwNamed.style.named = "Weather"
+	if drawerUnderStatic(drwNamed, r, drwNamed.now) {
+		t.Fatal("drawerUnderStatic returned true with a transient style name label")
+	}
+	mutedClock := scene{now: drwStaticAt, phase: "idle", muted: true, unlitMute: true}
+	if gpuSlideBackdropOK(mutedClock) {
+		t.Fatal("gpuSlideBackdropOK accepted a canvas with a baked header pill")
+	}
+	// Dynamic-to-static transition (canvas_tex path): a previously rendered non-static canvas
+	// (canvasStatic == false) must NOT become 15 s-eligible even if the drawer opens after the
+	// dynamic badge clears. Also verify minute rollover rejects an older rendered canvas.
+	d.gpuUI.markCanvasFresh(sdev.GPUFXGen(), sdev.CanvasSeq(), true)
+	d.gpuUI.setCanvasClockMeta(true, drwStaticAt.Truncate(time.Minute))
+	drwNextMin := drwStatic
+	drwNextMin.now = drwStaticAt.Add(time.Minute)
+	if d.gpuUI.shouldSlideDrawer(drwNextMin, sdev.GPUFXGen(), sdev.CanvasSeq(), true) {
+		t.Fatal("shouldSlideDrawer accepted a canvas rendered in the previous minute")
+	}
+	d.gpuUI.markCanvasFresh(sdev.GPUFXGen(), sdev.CanvasSeq(), true)
+	d.gpuUI.setCanvasClockMeta(false, drwStaticAt.Truncate(time.Minute))
+	d.gpuUI.drawerWasOpen = false
+	d.gpuUI.drawerCanvasSeq = 0
+	if _, ok := d.tryGPUUI(drwStatic, drwStaticAt); !ok || d.gpuUI.prof.lastPath != "drawer" {
+		t.Fatalf("Drawer open over canvas failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if d.gpuUI.drawerCanvasSeq == 0 {
+		t.Fatal("Drawer open over fresh canvas fell back to r.under instead of using canvas_tex")
+	}
+	if d.gpuUI.drawerCanvasStatic {
+		t.Fatal("drawerCanvasStatic was true despite canvasStatic == false at render time")
+	}
+	// Dynamic-to-static transition (r.under path): backdrop captured WITH a dynamic timer must NOT
+	// qualify for 15 s retention once the timer disappears (r.under.static must be false!).
+	drwDyn := drwStatic
+	drwDyn.now = drwStaticAt.Add(10 * time.Second)
+	drwDyn.timers = []timer.Countdown{{Name: "Tea", Left: 30 * time.Second, Total: time.Minute, Active: true}}
+	r.under = underKept{} // force fresh capture
+	r.draw(drwDyn)
+	if r.under.static {
+		t.Fatal("r.under.static was true for a backdrop captured with an active running timer")
+	}
+	drwAfterDyn := drwStatic
+	drwAfterDyn.now = drwDyn.now.Add(4 * time.Second) // timer gone, past 1 s underFor, same minute
+	d.gpuUI.drawerCanvasSeq = 0                       // exercise r.under path
+	if _, ok := d.tryGPUUI(drwAfterDyn, drwAfterDyn.now); ok {
+		t.Fatal("Drawer retained a previously-dynamic backdrop past underFor after timer vanished")
+	}
+
+	// Voice Face-Turn and TurnVis must NOT repaint/re-upload their background on 30 fps s.said
+	// ticks while the visible reply page hasn't turned, and MUST repaint when a multi-page reply turns.
+	faceScene := scene{
+		now:   now,
+		phase: "replying",
+		reply: "It is twenty degrees and partly cloudy today.",
+		said:  0.10,
+		eq:    &eqView{style: "face", phase: "replying"},
+	}
+	if _, ok := d.tryGPUUI(faceScene, now); !ok || d.gpuUI.prof.lastPath != "face_turn" {
+		t.Fatalf("GPU Face initial frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	mFace1, _ := sdev.GPUMetrics()
+	faceKey1 := d.gpuUI.turn.visKey
+	for _, said := range []float64{0.35, 0.65, 0.95} {
+		faceScene.said = said
+		if _, ok := d.tryGPUUI(faceScene, now.Add(33*time.Millisecond)); !ok {
+			t.Fatalf("GPU Face frame at said=%.2f failed", said)
+		}
+	}
+	mFace2, _ := sdev.GPUMetrics()
+	if mFace2.UploadBytes != mFace1.UploadBytes || d.gpuUI.turn.visKey != faceKey1 {
+		t.Fatalf("GPU Face repainted on same-page s.said ticks: upload delta=%d bytes", mFace2.UploadBytes-mFace1.UploadBytes)
+	}
+	// Multi-page reply MUST update visKey when s.said advances to a later page.
+	longReply := strings.Repeat("The weather across the valley remains mild with light coastal breezes. ", 25)
+	faceScene.reply = longReply
+	faceScene.said = 0.0
+	if _, ok := d.tryGPUUI(faceScene, now); !ok {
+		t.Fatal("GPU Face long reply page 0 failed")
+	}
+	longKey0 := d.gpuUI.turn.visKey
+	faceScene.said = 0.95
+	if _, ok := d.tryGPUUI(faceScene, now.Add(33*time.Millisecond)); !ok {
+		t.Fatal("GPU Face long reply last page failed")
+	}
+	if d.gpuUI.turn.visKey == longKey0 {
+		t.Fatal("GPU Face visKey did not change when multi-page reply turned pages")
+	}
+	// Bars TurnVis: same-page s.said ticks must upload only tiny 128 B bands, never a full background.
+	barsScene := scene{
+		now:   now,
+		phase: "replying",
+		reply: "All lights are off.",
+		said:  0.10,
+		eq:    &eqView{style: "bars", phase: "replying"},
+	}
+	if _, ok := d.tryGPUUI(barsScene, now); !ok || d.gpuUI.prof.lastPath != "turn_vis" {
+		t.Fatalf("GPU TurnVis bars initial frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	mBars1, _ := sdev.GPUMetrics()
+	barsKey1 := d.gpuUI.turn.visKey
+	barsScene.said = 0.80
+	if _, ok := d.tryGPUUI(barsScene, now.Add(33*time.Millisecond)); !ok {
+		t.Fatal("GPU TurnVis bars second frame failed")
+	}
+	mBars2, _ := sdev.GPUMetrics()
+	if d.gpuUI.turn.visKey != barsKey1 || mBars2.UploadBytes-mBars1.UploadBytes > 1024 {
+		t.Fatalf("GPU TurnVis repainted background on same-page s.said tick: delta=%d bytes", mBars2.UploadBytes-mBars1.UploadBytes)
 	}
 
 	// (e) Section 4 Gate #4: Mid-flight GPU helper crash recovery + GPU re-entry!

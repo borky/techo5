@@ -12,30 +12,77 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 )
 
+const fxProgGlowOnly uint32 = 29 // V2 branchless Glow clock (zero Sunrise branch, zero sin())
+
 // Fork-only GPU clock shaders:
-//   - fxGlowShader: GPU Lissajous glow field (exact match to glow.go, with exact full-Unix phases
-//     computed in float64 on Go so blobs never jump on GPU<->CPU transitions or midnight UTC)
-//     composited under a cached premultiplied clock foreground (t2).
+//   - fxGlowShader (slot 5) & fxGlowOnlyShader (v2 slot 29): GPU Lissajous glow field evaluated
+//     via degree-2 Taylor polynomials around the window midpoint (<0.26 px error over 4 s, ZERO
+//     per-pixel sin() calls!) composited under a cached premultiplied clock foreground (t2).
 //   - fxFlipShader: 60 fps GPU cosine-folded flip-clock card turns (up to 5 cards simultaneously)
 //     using pre-rendered cached card faces packed into an atlas (t1) over canvas_tex.
 
-// fxGlowShader uniforms:
+// fxGlowOnlyShader is the v2 branchless Glow clock shader (zero Sunrise branch, zero sin()).
 //
-//	Mode 0 (p[0].w < 0.5, Glow clock):
-//	  p[0] = (groundR, groundG, groundB, 0)
-//	  p[1..3] = blob colors 0..2
-//	  p[4..5] = initial radians for blobs 0..3 at since=0
-//	Mode 1 (p[0].w >= 0.5, Sunrise sky + rising glowing sun + optional face):
+//	p[0] = (groundR, groundG, groundB, tMidSec)
+//	p[1..3] = blob colors 0..2
+//	p[4..5] = c0 positions (b0.xy, b1.xy) and (b2.xy, b3.xy) at tMid
+//	p[6..7] = c1 velocities at tMid
+//	p[8..9] = c2 half-accelerations at tMid
+const fxGlowOnlyShader = `
+vec3 fx(vec2 c) {
+	vec2 uv = c / csize;
+	float asp = csize.x / max(csize.y, 1.0);
+	float dt = since - p[0].w;
+	float dt2 = dt * dt;
+	vec4 b01 = p[4] + p[6] * dt + p[8] * dt2;
+	vec4 b23 = p[5] + p[7] * dt + p[9] * dt2;
+
+	vec2 d0 = (uv - b01.xy) * vec2(asp, 1.0);
+	vec2 d1 = (uv - b01.zw) * vec2(asp, 1.0);
+	vec2 d2 = (uv - b23.xy) * vec2(asp, 1.0);
+	vec2 d3 = (uv - b23.zw) * vec2(asp, 1.0);
+
+	float r0 = 0.42 * 0.42;
+	float r1 = 0.36 * 0.36;
+	float r2 = 0.40 * 0.40;
+	float r3 = 0.30 * 0.30;
+
+	float v0 = r0 / (dot(d0, d0) + r0 * 0.25);
+	float v1 = r1 / (dot(d1, d1) + r1 * 0.25);
+	float v2 = r2 / (dot(d2, d2) + r2 * 0.25);
+	float v3 = r3 / (dot(d3, d3) + r3 * 0.25);
+
+	float w0 = v0 + v3;
+	float w1 = v1;
+	float w2 = v2;
+	float total = max(w0 + w1 + w2, 0.0001);
+	float k = 0.5 * smoothstep(0.35, 1.6, total);
+	vec3 blobCol = (p[1].rgb * w0 + p[2].rgb * w1 + p[3].rgb * w2) / total;
+	vec3 bg = mix(p[0].rgb, blobCol, k);
+
+	vec4 fg = texture2D(t2, uv);
+	return clamp(fg.rgb + bg * (1.0 - fg.a), 0.0, 1.0);
+}
+`
+
+// fxGlowShader uniforms (dual Glow + Sunrise fallback for stock 16-slot helpers, and Sunrise on v2):
+//
+//	Mode 0 (p[1].w < 0.5, Glow clock):
+//	  p[0] = (groundR, groundG, groundB, tMidSec)
+//	  p[1..3] = blob colors 0..2 (p[1].w = 0)
+//	  p[4..9] = quadratic Taylor coefficients (c0, c1, c2) for blobs 0..3 around tMid
+//	Mode 1 (p[1].w >= 0.5, Sunrise sky + rising glowing sun + optional face):
 //	  p[0] = (topR, topG, topB, 1)
-//	  p[1] = (botR, botG, botB, progress)
+//	  p[1] = (botR, botG, botB, 1)
 //	  p[2] = (sunR, sunG, sunB, faceOn)
 //	  p[3] = (cx, cy, rad, 0)
 const fxGlowShader = `
 vec3 fx(vec2 c) {
 	vec2 uv = c / csize;
-	if (p[0].w >= 0.5) {
+	if (p[1].w >= 0.5) {
 		vec3 bg = mix(p[0].rgb, p[1].rgb, uv.y);
 		vec2 sunC = p[3].xy;
 		float rad = max(p[3].z, 1.0);
@@ -71,19 +118,16 @@ vec3 fx(vec2 c) {
 		return clamp(fg.rgb + bg * (1.0 - fg.a), 0.0, 1.0);
 	}
 
-	float t = since;
 	float asp = csize.x / max(csize.y, 1.0);
+	float dt = since - p[0].w;
+	float dt2 = dt * dt;
+	vec4 b01 = p[4] + p[6] * dt + p[8] * dt2;
+	vec4 b23 = p[5] + p[7] * dt + p[9] * dt2;
 
-	// 4 Lissajous blobs matching glow.go's periods, phases, sizes and color indices.
-	vec2 b0 = vec2(0.5 + 0.38 * sin(p[4].x + 6.2831853 * t / 97.0),  0.5 + 0.36 * sin(p[4].y + 6.2831853 * t / 131.0));
-	vec2 b1 = vec2(0.5 + 0.38 * sin(p[4].z + 6.2831853 * t / 151.0), 0.5 + 0.36 * sin(p[4].w + 6.2831853 * t / 89.0));
-	vec2 b2 = vec2(0.5 + 0.38 * sin(p[5].x + 6.2831853 * t / 173.0), 0.5 + 0.36 * sin(p[5].y + 6.2831853 * t / 113.0));
-	vec2 b3 = vec2(0.5 + 0.38 * sin(p[5].z + 6.2831853 * t / 211.0), 0.5 + 0.36 * sin(p[5].w + 6.2831853 * t / 157.0));
-
-	vec2 d0 = (uv - b0) * vec2(asp, 1.0);
-	vec2 d1 = (uv - b1) * vec2(asp, 1.0);
-	vec2 d2 = (uv - b2) * vec2(asp, 1.0);
-	vec2 d3 = (uv - b3) * vec2(asp, 1.0);
+	vec2 d0 = (uv - b01.xy) * vec2(asp, 1.0);
+	vec2 d1 = (uv - b01.zw) * vec2(asp, 1.0);
+	vec2 d2 = (uv - b23.xy) * vec2(asp, 1.0);
+	vec2 d3 = (uv - b23.zw) * vec2(asp, 1.0);
 
 	float r0 = 0.42 * 0.42;
 	float r1 = 0.36 * 0.36;
@@ -107,6 +151,30 @@ vec3 fx(vec2 c) {
 	return clamp(fg.rgb + bg * (1.0 - fg.a), 0.0, 1.0);
 }
 `
+
+func (g *gpuUIState) ensureGlowOnlyV2(dev interface {
+	GPUFXGen() uint64
+	SetFXProgram(slot, kind uint32, src string) error
+}) bool {
+	gen := g.ensurePrograms(dev)
+	if gen == 0 {
+		return false
+	}
+	capper, ok := dev.(interface{ GPUCaps() gpu.Caps })
+	if !ok || capper.GPUCaps().MaxPrograms <= fxProgGlowOnly {
+		return false
+	}
+	if g.glowOnlyTried == gen {
+		return g.glowOnlyOK
+	}
+	g.glowOnlyTried = gen
+	if err := dev.SetFXProgram(fxProgGlowOnly, gpu.FXPresent, fxGlowOnlyShader); err != nil {
+		slog.Warn("gpu ui: specialized glow shader failed", "err", err)
+		return false
+	}
+	g.glowOnlyOK = true
+	return true
+}
 
 // fxFlipShader animates up to 5 turning flip-clock cards simultaneously at 60 fps.
 //
@@ -231,27 +299,33 @@ func (d *Display) releaseFlip(dev interface{ ReleaseFXTexture(uint32) }) {
 	d.gpuUI.releaseOwned(dev, fxTexList, fxOwnerFlip)
 }
 
-// glowBlobPhases computes the 8 exact initial radians (x, y for each of the 4 Lissajous blobs in
-// glow.go) at tSec in float64 modulo 2*pi so the GPU shader matches CPU glowField with zero jump
-// across GPU<->CPU switches or midnight UTC.
-func glowBlobPhases(tSec float64) (p4, p5 [4]float32) {
+// glowBlobPoly computes exact degree-2 Taylor polynomials around tSec+tMid for all 4 Lissajous
+// blob centers in float64 so the fragment shader evaluates 4 MADs with ZERO per-pixel sin() calls
+// and <0.26 px max error across the entire 4 s window.
+func glowBlobPoly(tSec, tMid float64) (p4, p5, p6, p7, p8, p9 [4]float32) {
 	const twoPi = 2 * math.Pi
-	ph := func(period, off float64) float32 {
-		return float32(math.Mod(twoPi*tSec/period+off, twoPi))
+	coeff := func(amp, period, off float64) (c0, c1, c2 float32) {
+		w := twoPi / period
+		ph := math.Mod(w*(tSec+tMid)+off, twoPi)
+		s, c := math.Sin(ph), math.Cos(ph)
+		return float32(0.5 + amp*s), float32(amp * w * c), float32(-0.5 * amp * w * w * s)
 	}
-	p4 = [4]float32{
-		ph(glowBlobs[0].periodX, glowBlobs[0].phase),
-		ph(glowBlobs[0].periodY, glowBlobs[0].phase*1.3),
-		ph(glowBlobs[1].periodX, glowBlobs[1].phase),
-		ph(glowBlobs[1].periodY, glowBlobs[1].phase*1.3),
-	}
-	p5 = [4]float32{
-		ph(glowBlobs[2].periodX, glowBlobs[2].phase),
-		ph(glowBlobs[2].periodY, glowBlobs[2].phase*1.3),
-		ph(glowBlobs[3].periodX, glowBlobs[3].phase),
-		ph(glowBlobs[3].periodY, glowBlobs[3].phase*1.3),
-	}
-	return p4, p5
+	b0x0, b0x1, b0x2 := coeff(0.38, glowBlobs[0].periodX, glowBlobs[0].phase)
+	b0y0, b0y1, b0y2 := coeff(0.36, glowBlobs[0].periodY, glowBlobs[0].phase*1.3)
+	b1x0, b1x1, b1x2 := coeff(0.38, glowBlobs[1].periodX, glowBlobs[1].phase)
+	b1y0, b1y1, b1y2 := coeff(0.36, glowBlobs[1].periodY, glowBlobs[1].phase*1.3)
+	b2x0, b2x1, b2x2 := coeff(0.38, glowBlobs[2].periodX, glowBlobs[2].phase)
+	b2y0, b2y1, b2y2 := coeff(0.36, glowBlobs[2].periodY, glowBlobs[2].phase*1.3)
+	b3x0, b3x1, b3x2 := coeff(0.38, glowBlobs[3].periodX, glowBlobs[3].phase)
+	b3y0, b3y1, b3y2 := coeff(0.36, glowBlobs[3].periodY, glowBlobs[3].phase*1.3)
+
+	p4 = [4]float32{b0x0, b0y0, b1x0, b1y0}
+	p5 = [4]float32{b2x0, b2y0, b3x0, b3y0}
+	p6 = [4]float32{b0x1, b0y1, b1x1, b1y1}
+	p7 = [4]float32{b2x1, b2y1, b3x1, b3y1}
+	p8 = [4]float32{b0x2, b0y2, b1x2, b1y2}
+	p9 = [4]float32{b2x2, b2y2, b3x2, b3y2}
+	return p4, p5, p6, p7, p8, p9
 }
 
 // tryGPUGlowClock animates the Glow clock style's Lissajous blobs on the GPU at 15 fps with
@@ -332,17 +406,6 @@ func (d *Display) tryGPUGlowClock(s scene, now time.Time) (time.Duration, bool) 
 		d.gpuUI.clock.glowTop = max(fgTop, bgMax)
 	}
 
-	c2 := lerp(dim, amber, 0.3)
-	p4, p5 := glowBlobPhases(float64(time.Now().UnixMilli()) / 1000.0)
-	params := [][4]float32{
-		{float32(walnut.R) / 255, float32(walnut.G) / 255, float32(walnut.B) / 255, 0},
-		{float32(amber.R) / 255, float32(amber.G) / 255, float32(amber.B) / 255, 0},
-		{float32(ember.R) / 255, float32(ember.G) / 255, float32(ember.B) / 255, 0},
-		{float32(c2.R) / 255, float32(c2.G) / 255, float32(c2.B) / 255, 0},
-		p4,
-		p5,
-	}
-
 	var nextWait time.Duration
 	if perMinute {
 		nextWait = min(4*time.Second, now.Truncate(time.Minute).Add(time.Minute).Sub(now))
@@ -352,13 +415,33 @@ func (d *Display) tryGPUGlowClock(s scene, now time.Time) (time.Duration, bool) 
 	if nextWait < 50*time.Millisecond {
 		nextWait = 50 * time.Millisecond
 	}
-	everyMs := uint32(66) // ~15 fps smooth slow drift with low memory-bandwidth/power cost
+	tMid := nextWait.Seconds() * 0.5
+	c2 := lerp(dim, amber, 0.3)
+	p4, p5, p6, p7, p8, p9 := glowBlobPoly(float64(time.Now().UnixMilli())/1000.0, tMid)
+	params := [][4]float32{
+		{float32(walnut.R) / 255, float32(walnut.G) / 255, float32(walnut.B) / 255, float32(tMid)},
+		{float32(amber.R) / 255, float32(amber.G) / 255, float32(amber.B) / 255, 0},
+		{float32(ember.R) / 255, float32(ember.G) / 255, float32(ember.B) / 255, 0},
+		{float32(c2.R) / 255, float32(c2.G) / 255, float32(c2.B) / 255, 0},
+		p4, p5, p6, p7, p8, p9,
+	}
+
+	// Adaptive idle cadence: 89-211 s Lissajous blobs move <1 px per 100 ms; step at 10 fps
+	// (8 fps in night dim) to cut idle GPU wakeups and DDR bandwidth without visible stepping.
+	everyMs := uint32(100)
+	if s.nightDim {
+		everyMs = 125
+	}
 	untilMs := uint32(nextWait.Milliseconds()) + 200
 	if d.dev.LiftBusy() {
 		everyMs, untilMs = 0, 0
 		nextWait = min(nextWait, fxLiftPace)
 	}
-	if !d.dev.PresentFX(true, fxProgGlow, params, 1<<fxTexOverlay, everyMs, untilMs, d.gpuUI.clock.glowTop) {
+	prog := fxProgGlow
+	if d.gpuUI.ensureGlowOnlyV2(d.dev) {
+		prog = fxProgGlowOnly
+	}
+	if !d.dev.PresentFX(true, prog, params, 1<<fxTexOverlay, everyMs, untilMs, d.gpuUI.clock.glowTop) {
 		return 0, false
 	}
 	// Preserve alert badge taps drawn by Glow clock while clearing stale overlay hit boxes.
@@ -457,7 +540,7 @@ func (d *Display) tryGPUSunrise(s scene, now time.Time) (time.Duration, bool) {
 	}
 	params := [][4]float32{
 		{float32(topCol.R) / 255, float32(topCol.G) / 255, float32(topCol.B) / 255, 1},
-		{float32(botCol.R) / 255, float32(botCol.G) / 255, float32(botCol.B) / 255, float32(p)},
+		{float32(botCol.R) / 255, float32(botCol.G) / 255, float32(botCol.B) / 255, 1},
 		{float32(sunCol.R) / 255, float32(sunCol.G) / 255, float32(sunCol.B) / 255, faceOn},
 		{cx, cy, rad, 0},
 	}
@@ -597,6 +680,7 @@ func (d *Display) tryGPUFlipClock(s scene, now time.Time) (time.Duration, bool) 
 	d.gpuUI.clock.flipAt = r.flip.at
 	d.gpuUI.clock.flipActive = true
 	d.gpuUI.markCanvasFresh(gen, d.dev.CanvasSeq(), gpuSlideBackdropOK(s))
+	d.gpuUI.setCanvasClockMeta(false, s.now.Truncate(time.Minute))
 	if d.dev.LiftBusy() {
 		return fxLiftPace, true
 	}

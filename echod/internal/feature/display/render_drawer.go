@@ -270,6 +270,7 @@ func (r *renderer) drawer(s scene) {
 
 	r.zmu.Lock()
 	r.zones, r.pending = r.pending, r.zones
+	r.zoneAnim = gpuAnimTouch{}
 	r.cardMax, r.pickMax = maxScroll, pickMax
 	r.zmu.Unlock()
 }

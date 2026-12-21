@@ -25,6 +25,7 @@ func (d *Display) ytappShowing() bool         { return false }
 func (d *Display) ytappScene(*scene)          {}
 func (d *Display) ytappGesture(touch.Gesture) {}
 func (r *renderer) ytappPage(scene)           {}
+func (r *renderer) retimeYTAppAnim(time.Time) {}
 func (d *Display) openYouTube()               {}
 func (d *Display) closeYouTube()              {}
 func ytappDrawerTabEnabled() bool             { return false }

@@ -220,6 +220,6 @@ func (d *Display) stepperTapped() bool {
 func (r *renderer) zoneFrameAt(x, y int) (zone, uint64, bool) {
 	r.zmu.Lock()
 	defer r.zmu.Unlock()
-	z, ok := zoneIn(r.zones, image.Pt(x, y), r.s(zoneSlop))
+	z, ok := zoneInAnimated(r.zones, r.zoneAnim, image.Pt(x, y), r.s(zoneSlop), time.Now())
 	return z, r.sheetFrames, ok
 }

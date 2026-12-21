@@ -132,7 +132,6 @@ const (
 	// smoothed. Milder than the Show's, because the panel's own range is already narrow.
 	darkFraction = 0.6
 	brightLux    = 400.0
-	autoSmooth   = 0.25
 )
 
 type Display struct {
@@ -242,8 +241,10 @@ type Display struct {
 	dashHoldPt    image.Point
 	autoOn        bool
 	level         float64
-	settled       bool    // level has reached the target; settle steps it there between readings
-	dimLux        luxHold // the room's light auto-brightness goes by, held a moment before it dims
+	levelAt       time.Time     // when level was last stepped during an active smooth ramp
+	settled       bool          // level has reached the target; settle steps it there between readings
+	lightWake     chan struct{} // wakes settle into its 30 Hz smooth ramp cadence
+	dimLux        luxHold       // the room's light auto-brightness goes by, held a moment before it dims
 	view          voice.State
 	viewAt        time.Time
 	turnBegan     time.Time // when the current or most recent voice turn started (addonPageInTurn)
@@ -696,16 +697,21 @@ func (d *Display) setAuto(on bool, save bool) {
 // relight works out the backlight from the ceiling, the room and whether the face is on, and
 // applies it. jump skips the smoothing while keeping any active dimLux hold.
 func (d *Display) relight(jump bool) {
-	d.relightMode(jump, false)
+	d.relightMode(jump, false, false)
+}
+
+// relightRamp advances an active smooth ramp from settleStep.
+func (d *Display) relightRamp() {
+	d.relightMode(false, false, true)
 }
 
 // relightNow is relight with jump and a reset dimLux hold, for a setting change that should show
 // itself whole against the room as it is right now rather than waiting out dimHold.
 func (d *Display) relightNow() {
-	d.relightMode(true, true)
+	d.relightMode(true, true, false)
 }
 
-func (d *Display) relightMode(jump, resetHold bool) {
+func (d *Display) relightMode(jump, resetHold, fromSettle bool) {
 	if jump {
 		presence.Hush() // a sudden change of the screen's light, not somebody
 	}
@@ -759,22 +765,40 @@ func (d *Display) relightMode(jump, resetHold bool) {
 		})
 	}
 	target = watchedLight(target, d.on, watched(), backlightMin)
+	now := time.Now()
 	if jump || d.level == 0 {
-		d.level = target
+		d.level, d.settled, d.levelAt = target, true, time.Time{}
 	} else {
-		d.level += (target - d.level) * autoSmooth
+		var dt time.Duration
+		if d.settled || d.levelAt.IsZero() {
+			dt = rampEvery
+		} else {
+			dt = now.Sub(d.levelAt)
+			if fromSettle && d.lightWake == nil && dt < rampEvery {
+				dt = rampEvery
+			}
+		}
+		d.level, d.settled = stepAutoLevel(d.level, target, dt)
+		if d.settled {
+			d.levelAt = time.Time{}
+		} else {
+			d.levelAt = now
+		}
 	}
-	// Close enough is the target itself: smoothing alone would stop up to half a step short, which
-	// rounds a step under it.
-	if math.Abs(target-d.level) < 0.5 {
-		d.level, d.settled = target, true
-	} else {
-		d.settled = false
+	level := d.level
+	var wakeCh chan struct{}
+	if !d.settled {
+		wakeCh = d.lightWake
 	}
-	level := int(math.Round(d.level))
 	d.mu.Unlock()
+	if wakeCh != nil {
+		select {
+		case wakeCh <- struct{}{}:
+		default:
+		}
+	}
 
-	if err := screen.SetBacklight(level); err != nil {
+	if err := screen.SetBacklightFloat(level); err != nil {
 		slog.Warn("setting the backlight failed", "err", err)
 	}
 }

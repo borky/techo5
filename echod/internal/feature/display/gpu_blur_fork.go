@@ -162,7 +162,9 @@ func (g *gpuUIState) ensureBlurV2(dev interface {
 	}
 	if capper, ok := dev.(interface{ GPUCaps() gpu.Caps }); ok {
 		c := capper.GPUCaps()
-		if c.ABIVersion < 1 || c.MaxPrograms <= fxProgCopyPass || !c.ItemsToTex() {
+		// Require ABI >= 2 and CAP_FX_ABORT so failed multi-set flatten uploads can always drain
+		// queued item sets cleanly without leaking into the next frame.
+		if c.ABIVersion < 2 || c.MaxPrograms <= fxProgCopyPass || !c.ItemsToTex() || !c.FXAbort() {
 			return 0
 		}
 	} else {
@@ -214,6 +216,9 @@ func (d *Display) flattenLayerToT3(gen uint64, source, key string, liveSeq uint6
 		return false
 	}
 	if fr.gen != gen || fr.w != w || fr.h != h || d.gpuUI.texOwner[fxSlotFrozen] != fxOwnerFreeze {
+		pin := uint32(1<<fxSlotFrozen) | f.baseReads | f.set0Reads | f.set1Reads
+		unpin := d.gpuUI.pinSlots(pin)
+		defer unpin()
 		d.gpuUI.claimSlot(fxSlotFrozen, fxOwnerFreeze)
 		// Linear filtering is exact at 1:1 and gives smooth 1/4-res Kawase downsampling.
 		if err := d.dev.AllocFXTexture(fxSlotFrozen, w, h, true); err != nil {
@@ -227,9 +232,8 @@ func (d *Display) flattenLayerToT3(gen uint64, source, key string, liveSeq uint6
 	queued := false
 	drainQueued := func() {
 		if queued {
-			// Pass a 1-px-oversized rect with reads=0: passes Go's argument checks and hits the
-			// helper's bounds check before any GL work, resetting g.fx_niasked = 0 cleanly.
-			_ = d.dev.SetFXPassEx(fxProgCopyPass, fxSlotFrozen, nil, 0, image.Rect(0, 0, w+1, h), true, true)
+			d.dev.AbortFX()
+			queued = false
 		}
 	}
 	if len(f.set0Quads) > 0 {
@@ -277,6 +281,7 @@ func (d *Display) flattenLayerToT3(gen uint64, source, key string, liveSeq uint6
 	copyParams := [][4]float32{{f.baseMode, dim, 0, 0}}
 	withItems := len(f.set0Quads) > 0 || len(f.set1Quads) > 0 || len(f.sdfQuads) > 0
 	if err := d.dev.SetFXPassEx(fxProgCopyPass, fxSlotFrozen, copyParams, f.baseReads, image.Rect(0, 0, w, h), true, withItems); err != nil {
+		drainQueued()
 		slog.Warn("gpu ui: flatten pass to t3 failed", "err", err)
 		return false
 	}
@@ -343,6 +348,9 @@ func (g *gpuUIState) prepareKawaseBlur(
 		g.texOwner[fxSlotBlurB] == fxOwnerBlur {
 		return true
 	}
+
+	pin := uint32((1<<fxSlotBlurA)|(1<<fxSlotBlurB)) | srcReads
+	defer g.pinSlots(pin)()
 
 	if b.gen != gen || b.w != bw || b.h != bh || g.texOwner[fxSlotBlurA] != fxOwnerBlur {
 		g.claimSlot(fxSlotBlurA, fxOwnerBlur)

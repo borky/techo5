@@ -340,18 +340,37 @@ func (r *renderer) ytDrawOptionsItems(m ytOptionsMetrics, originX, originY int, 
 
 // ytOptionsRowZones computes visible option tap zones in canvas coordinates at scroll without painting.
 func (r *renderer) ytOptionsRowZones(m ytOptionsMetrics, scroll int, zones *[]ytZone) {
-	y := m.listView.Min.Y + r.s(6) - scroll
+	r.ytOptionsRowZonesRange(m, scroll, scroll, scroll+m.listView.Dy(), true, zones)
+}
+
+// ytOptionsRowZonesRange computes option tap zones in destination canvas coordinates for rows
+// overlapping content [loY, hiY]. When clip is false (during an active GPU scroll animation),
+// full unclipped row rectangles are emitted so mid-ease inverse mapping can hit incoming/outgoing
+// rows and clip them cleanly against listView at touch time.
+func (r *renderer) ytOptionsRowZonesRange(m ytOptionsMetrics, scroll, loY, hiY int, clip bool, zones *[]ytZone) {
+	contentY := r.s(6)
+	dy := m.listView.Min.Y - scroll
 	for si, sec := range m.sections {
 		if si > 0 {
-			y += m.secGap
+			contentY += m.secGap
 		}
-		y += m.secHdrH
+		contentY += m.secHdrH
 		for _, it := range sec.Items {
-			rr := image.Rect(m.listView.Min.X, y, m.rowRight, y+m.rowH)
-			y += m.rowH + m.rowGap
-			if vis := rr.Intersect(m.listView); vis.Dy() >= r.s(12) {
-				*zones = append(*zones, ytZone{r: vis, kind: "option", id: it.ID})
+			rowTop := contentY
+			rowBot := contentY + m.rowH
+			contentY += m.rowH + m.rowGap
+			if rowBot <= loY || rowTop >= hiY {
+				continue
 			}
+			rr := image.Rect(m.listView.Min.X, rowTop+dy, m.rowRight, rowBot+dy)
+			if clip {
+				vis := rr.Intersect(m.listView)
+				if vis.Dy() < r.s(12) {
+					continue
+				}
+				rr = vis
+			}
+			*zones = append(*zones, ytZone{r: rr, kind: "option", id: it.ID})
 		}
 	}
 }

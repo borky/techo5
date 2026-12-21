@@ -11,6 +11,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/talkback"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
 )
 
 // The camera view: the latest frame centered on the panel, the camera's name and the time in the
@@ -34,12 +35,31 @@ func (r *renderer) cameraView(s scene, v home.CameraView) {
 	if s.demo {
 		name = demoCameras[0]
 	}
-	if v.Frame != nil {
+	if v.Frame != nil || v.NV12 != nil {
 		if !r.skipCameraFrame {
-			b := v.Frame.Bounds()
-			x := (r.w - b.Dx()) / 2
-			y := (r.h - b.Dy()) / 2
-			home.ReadFrame(func() { draw.Draw(r.dst, image.Rect(x, y, x+b.Dx(), y+b.Dy()), v.Frame, b.Min, draw.Src) })
+			var drawn bool
+			if v.NV12 != nil {
+				dw := min(max(v.NV12.DispW, 1), r.w)
+				dh := min(max(v.NV12.DispH, 1), r.h)
+				var rgba *image.RGBA
+				v.NV12.ReadPix(func(pix []byte) {
+					rgba = video.NV12ToRGBA(pix, v.NV12.BufW, v.NV12.BufH, v.NV12.CropW, v.NV12.CropH, v.NV12.BT709, v.NV12.FullRange, dw, dh)
+				})
+				if rgba != nil {
+					x := (r.w - dw) / 2
+					y := (r.h - dh) / 2
+					draw.Draw(r.dst, image.Rect(x, y, x+dw, y+dh), rgba, image.Point{}, draw.Src)
+					drawn = true
+				}
+			}
+			if !drawn && v.Frame != nil {
+				home.ReadFrame(func() {
+					b := v.Frame.Bounds()
+					x := (r.w - b.Dx()) / 2
+					y := (r.h - b.Dy()) / 2
+					draw.Draw(r.dst, image.Rect(x, y, x+b.Dx(), y+b.Dy()), v.Frame, b.Min, draw.Src)
+				})
+			}
 		}
 	} else {
 		msg := fmt.Sprintf(tr("drawer_camera_connect"), name)

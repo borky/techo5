@@ -8,14 +8,51 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 )
 
 // Fork-only live frame profiler for diagnosing GPU hits, CPU fallbacks, and slow frames on real
 // hardware. Completely inactive (zero allocations, zero logs) unless /tmp/techo5-gpu-prof exists;
 // checked at most once every 2 seconds so toggling over SSH requires no restart.
 
-const gpuProfFlagPath = "/tmp/techo5-gpu-prof"
+const (
+	gpuProfFlagPath = "/tmp/techo5-gpu-prof"
+	simWeatherPath  = "/tmp/techo5-sim-weather"
+)
+
+var simWeatherState struct {
+	mu        sync.Mutex
+	checkedAt time.Time
+	cond      string
+}
+
+// simWeatherCondition returns an optional local weather override from /tmp/techo5-sim-weather
+// (e.g. "rainy", "pouring", "snowy") for testing weather FX without altering Home Assistant.
+// Checked at most once every 2 seconds; completely inactive when the file does not exist.
+func simWeatherCondition(now time.Time) string {
+	simWeatherState.mu.Lock()
+	defer simWeatherState.mu.Unlock()
+	if !simWeatherState.checkedAt.IsZero() && now.Sub(simWeatherState.checkedAt) < 2*time.Second {
+		return simWeatherState.cond
+	}
+	simWeatherState.checkedAt = now
+	fi, err := os.Stat(simWeatherPath)
+	if err != nil || fi.IsDir() || fi.Size() > 64 {
+		simWeatherState.cond = ""
+		return ""
+	}
+	b, err := os.ReadFile(simWeatherPath)
+	if err != nil {
+		simWeatherState.cond = ""
+		return ""
+	}
+	simWeatherState.cond = strings.TrimSpace(string(b))
+	return simWeatherState.cond
+}
 
 type gpuProfState struct {
 	enabled   bool
@@ -32,6 +69,9 @@ type gpuProfState struct {
 	cpuMaxUs     int64
 	drawMaxUs    int64
 	presentMaxUs int64
+	ovHits       int
+	ovMisses     int
+	ovPaintMaxUs int64
 	paths        map[string]int
 }
 
@@ -46,7 +86,7 @@ func (g *gpuUIState) profActive(now time.Time) bool {
 			p.resetWindow(now)
 			slog.Info("gpu-prof: enabled", "flag", gpuProfFlagPath)
 		} else if !p.enabled && was {
-			p.flush(now)
+			p.flush(now, nil)
 			slog.Info("gpu-prof: disabled")
 		}
 	}
@@ -58,6 +98,7 @@ func (p *gpuProfState) resetWindow(now time.Time) {
 	p.gpuCount, p.gpuSumUs, p.gpuMaxUs = 0, 0, 0
 	p.cpuCount, p.cpuSumUs, p.cpuMaxUs = 0, 0, 0
 	p.drawMaxUs, p.presentMaxUs = 0, 0
+	p.ovHits, p.ovMisses, p.ovPaintMaxUs = 0, 0, 0
 	clear(p.paths)
 }
 
@@ -68,7 +109,7 @@ func (p *gpuProfState) bumpPath(name string) {
 	p.paths[name]++
 }
 
-func (p *gpuProfState) flush(now time.Time) {
+func (p *gpuProfState) flush(now time.Time, dev any) {
 	if p.gpuCount == 0 && p.cpuCount == 0 {
 		p.winStart = now
 		return
@@ -89,7 +130,7 @@ func (p *gpuProfState) flush(now time.Time) {
 	for _, k := range keys {
 		parts = append(parts, fmt.Sprintf("%s:%d", k, p.paths[k]))
 	}
-	slog.Info("gpu-prof: summary",
+	args := []any{
 		"gpu_n", p.gpuCount,
 		"gpu_avg_ms", fmt.Sprintf("%.1f", gpuAvg),
 		"gpu_max_ms", fmt.Sprintf("%.1f", float64(p.gpuMaxUs)/1000.0),
@@ -99,7 +140,54 @@ func (p *gpuProfState) flush(now time.Time) {
 		"draw_max_ms", fmt.Sprintf("%.1f", float64(p.drawMaxUs)/1000.0),
 		"present_max_ms", fmt.Sprintf("%.1f", float64(p.presentMaxUs)/1000.0),
 		"paths", strings.Join(parts, ","),
-	)
+	}
+	if p.ovHits > 0 || p.ovMisses > 0 {
+		args = append(args,
+			"ov_hits", p.ovHits,
+			"ov_misses", p.ovMisses,
+			"ov_paint_max_ms", fmt.Sprintf("%.1f", float64(p.ovPaintMaxUs)/1000.0),
+		)
+	}
+	// Periodic 2 s summary IPC for helper & unified memory telemetry (zero glFinish()).
+	if m, ok := dev.(interface{ GPUMetrics() (gpu.Metrics, error) }); ok {
+		if gm, err := m.GPUMetrics(); err == nil && gm.FlipCount > 0 {
+			args = append(args,
+				"flips", gm.FlipCount,
+				"flip_seq", gm.FlipSeq,
+				"flip_int_us", gm.FlipIntervalUs,
+				"self_redraws", gm.SelfRedraws,
+				"upload_kb", gm.UploadBytes/1024,
+				"p50_us", gm.PresentUsP50,
+				"p95_us", gm.PresentUsP95,
+				"p99_us", gm.PresentUsP99,
+				"drm_timeouts", gm.DRMTimeouts,
+				"fx_errors", gm.FXErrors,
+			)
+		}
+	}
+	if mem, ok := dev.(interface{ GPUMemStats() gpu.MemStats }); ok {
+		ms := mem.GPUMemStats()
+		if ms.BudgetBytes > 0 {
+			args = append(args,
+				"gl_mb", fmt.Sprintf("%.1f", float64(ms.GLBytes)/(1024*1024)),
+				"stage_mb", fmt.Sprintf("%.1f", float64(ms.StagingBytes)/(1024*1024)),
+				"cpu_cache_mb", fmt.Sprintf("%.1f", float64(ms.CPURetainedBytes)/(1024*1024)),
+				"mem_avail_mb", ms.MemAvailable/(1024*1024),
+				"budget_mb", ms.BudgetBytes/(1024*1024),
+			)
+		}
+	}
+	if vs := video.Get().Stats(); vs.Decoded > 0 || vs.Presented > 0 {
+		args = append(args,
+			"vid_dec", vs.Decoded,
+			"vid_deq", vs.Dequeued,
+			"vid_pres", vs.Presented,
+			"vid_drop", vs.Dropped,
+			"vid_dark", vs.DarkDropped,
+			"vid_av_ms", vs.AVErr.Milliseconds(),
+		)
+	}
+	slog.Info("gpu-prof: summary", args...)
 	p.resetWindow(now)
 }
 
@@ -241,7 +329,7 @@ func (g *gpuUIState) profRecordGPU(now time.Time, total time.Duration, path stri
 		)
 	}
 	if now.Sub(p.winStart) >= 2*time.Second {
-		p.flush(now)
+		p.flush(now, dev)
 	}
 }
 
@@ -283,6 +371,6 @@ func (g *gpuUIState) profRecordCPU(now time.Time, total, drawDur, presentDur tim
 		)
 	}
 	if now.Sub(p.winStart) >= 2*time.Second {
-		p.flush(now)
+		p.flush(now, dev)
 	}
 }

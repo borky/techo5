@@ -34,8 +34,7 @@ import (
 const fxCrossfadeShader = `
 vec3 fx(vec2 c) {
 	vec2 uv = c / csize;
-	float dur = max(p[0].y, 0.001);
-	float t = clamp((since + p[0].x) / dur, 0.0, 1.0);
+	float t = p[0].y > 0.001 ? clamp((since + p[0].x) / p[0].y, 0.0, 1.0) : 1.0;
 	float k = t * t * (3.0 - 2.0 * t);
 	vec3 a, b;
 	if (p[1].w >= 0.5) {
@@ -75,15 +74,69 @@ type gpuMediaState struct {
 	saverCanvasSeq uint64
 	saverTop       int
 
-	// Radar loop cache (overlays & scaled frames painted directly into hole-punched t0/t1/t2 memfds)
-	radarGen      uint64
-	radarBaseKey  string
-	radarFrameIdx int
-	radarClockMin time.Time
-	radarSwap     bool
-	radarHasFrame bool
-	radarOvTop    int
-	radarLastAt   time.Time
+	// Radar loop cache (overlays & scaled frames painted directly into hole-punched/warm memfds)
+	radarProgTried uint64
+	radarProgOK    bool
+	radarGen       uint64
+	radarOvSurfGen uint64
+	radarBaseKey   string
+	radarGroundPtr *image.RGBA
+	radarLayered   bool
+	radarFrameIdx  int
+	radarFrameAt   time.Time
+	radarClockMin  time.Time
+	radarSwap      bool
+	radarHasFrame  bool
+	radarOvTop     int
+	radarLastAt    time.Time
+}
+
+// fxProgRadar (V2+ slot 30) composites static 1:1 ground+clouds (t0), linearly-filtered ping-pong
+// premultiplied rain layers (t1, t3), and static UI overlays (t2) with zero fragment branches.
+const fxProgRadar uint32 = 30
+
+// fxRadarShader uniforms:
+//
+//	p[0] = (elapsed0, dur, swapAB, 0)
+const fxRadarShader = `
+vec3 fx(vec2 c) {
+	vec2 uv = c / csize;
+	float t = p[0].y > 0.001 ? clamp((since + p[0].x) / p[0].y, 0.0, 1.0) : 1.0;
+	float k = t * t * (3.0 - 2.0 * t);
+	float w = mix(k, 1.0 - k, p[0].z);
+	vec3 col = texture2D(t0, uv).rgb;
+	vec4 rain = mix(texture2D(t1, uv), texture2D(t3, uv), w);
+	col = clamp(rain.rgb + col * (1.0 - rain.a), 0.0, 1.0);
+	vec4 ov = texture2D(t2, uv);
+	return clamp(ov.rgb + col * (1.0 - ov.a), 0.0, 1.0);
+}
+`
+
+func (g *gpuUIState) ensureRadarProgram(dev interface {
+	GPUFXGen() uint64
+	SetFXProgram(slot, kind uint32, src string) error
+}) uint64 {
+	gen := g.ensurePrograms(dev)
+	if gen == 0 {
+		return 0
+	}
+	capper, ok := any(dev).(interface{ GPUCaps() gpu.Caps })
+	if !ok || capper.GPUCaps().MaxPrograms <= fxProgRadar {
+		return 0
+	}
+	if g.media.radarProgTried == gen {
+		if g.media.radarProgOK {
+			return gen
+		}
+		return 0
+	}
+	g.media.radarProgTried = gen
+	if err := dev.SetFXProgram(fxProgRadar, gpu.FXPresent, fxRadarShader); err != nil {
+		slog.Warn("gpu ui: radar layered shader failed; using crossfade", "err", err)
+		return 0
+	}
+	g.media.radarProgOK = true
+	return gen
 }
 
 func (g *gpuUIState) resetMedia(dev interface{ ReleaseFXTexture(uint32) }) {
@@ -92,17 +145,21 @@ func (g *gpuUIState) resetMedia(dev interface{ ReleaseFXTexture(uint32) }) {
 	if m.slideGen == 0 && m.slideFGKey == "" && m.radarGen == 0 && m.radarBaseKey == "" &&
 		g.texOwner[fxTexChrome] != fxOwnerMedia &&
 		g.texOwner[fxTexList] != fxOwnerMedia &&
+		g.texOwner[fxSlotFrozen] != fxOwnerMedia &&
 		g.texOwner[fxTexOverlay] != fxOwnerMedia {
 		return
 	}
 	m.slideGen, m.slidePrevPtr, m.slideCurPtr, m.slideFGKey = 0, nil, nil, ""
-	m.radarGen, m.radarBaseKey, m.radarHasFrame = 0, "", false
+	m.radarGen, m.radarOvSurfGen, m.radarBaseKey, m.radarHasFrame = 0, 0, "", false
+	m.radarGroundPtr, m.radarLayered = nil, false
 	m.radarFrameIdx = -1
+	m.radarFrameAt = time.Time{}
 	m.radarClockMin = time.Time{}
 	m.radarSwap = false
 	if dev != nil {
 		g.releaseOwned(dev, fxTexChrome, fxOwnerMedia)
 		g.releaseOwned(dev, fxTexList, fxOwnerMedia)
+		g.releaseOwned(dev, fxSlotFrozen, fxOwnerMedia)
 		g.releaseOwned(dev, fxTexOverlay, fxOwnerMedia)
 	}
 }
@@ -134,24 +191,38 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 	}
 
 	m := &d.gpuUI.media
-	// Upload outgoing (t0) and incoming (t1) photos once per transition pair.
+	// Slideshow and Radar share fxOwnerMedia on t0/t1/t2 (plus t3 for layered radar);
+	// invalidate Radar cache and release warm t3 rain texture immediately on switch.
+	if m.radarGen != 0 || m.radarHasFrame || m.radarBaseKey != "" || m.radarGroundPtr != nil || m.radarLayered ||
+		d.gpuUI.texOwner[fxSlotFrozen] == fxOwnerMedia {
+		m.radarGen, m.radarOvSurfGen, m.radarBaseKey, m.radarHasFrame = 0, 0, "", false
+		m.radarGroundPtr, m.radarLayered = nil, false
+		m.radarFrameIdx = -1
+		m.radarFrameAt = time.Time{}
+		m.radarClockMin = time.Time{}
+		m.radarSwap = false
+		m.radarLastAt = time.Time{}
+		d.gpuUI.releaseOwned(d.dev, fxSlotFrozen, fxOwnerMedia)
+	}
+	// Upload outgoing (t0) and incoming (t1) photos once per transition pair via hole-punched memfd
+	// so static slideshow photos do not retain ~8 MB of staging RAM on Show 8.
 	if m.slideGen != gen || m.slidePrevPtr != prev || d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia {
-		d.gpuUI.claimSlot(fxTexChrome, fxOwnerMedia)
-		if err := d.dev.SetFXTexture(fxTexChrome, prev, false, 0, 0); err != nil {
-			if d.gpuUI.texOwner[fxTexChrome] == fxOwnerMedia {
-				d.gpuUI.texOwner[fxTexChrome] = fxOwnerNone
-			}
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexChrome, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			copyRectRows(dst, prev, r.dst.Rect.Min.X, r.dst.Rect.Max.X, r.dst.Rect.Min.Y, r.dst.Rect.Max.Y)
+			return 0, 0, true
+		})
+		if err != nil {
 			slog.Warn("gpu ui: slideshow prev upload failed", "err", err)
 			return 0, false
 		}
 		m.slidePrevPtr = prev
 	}
 	if m.slideGen != gen || m.slideCurPtr != cur || d.gpuUI.texOwner[fxTexList] != fxOwnerMedia {
-		d.gpuUI.claimSlot(fxTexList, fxOwnerMedia)
-		if err := d.dev.SetFXTexture(fxTexList, cur, false, 0, 0); err != nil {
-			if d.gpuUI.texOwner[fxTexList] == fxOwnerMedia {
-				d.gpuUI.texOwner[fxTexList] = fxOwnerNone
-			}
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexList, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			copyRectRows(dst, cur, r.dst.Rect.Min.X, r.dst.Rect.Max.X, r.dst.Rect.Min.Y, r.dst.Rect.Max.Y)
+			return 0, 0, true
+		})
+		if err != nil {
 			slog.Warn("gpu ui: slideshow cur upload failed", "err", err)
 			return 0, false
 		}
@@ -292,7 +363,7 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 		return 0, false
 	}
 
-	nextWait := min(4*time.Second, now.Truncate(time.Minute).Add(time.Minute).Sub(now))
+	nextWait := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
 	if s.saverStep > 0 && s.saverStep < nextWait {
 		nextWait = s.saverStep
 	}
@@ -314,6 +385,7 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 	m.saverBaseOK = true
 	m.saverCanvasSeq = d.dev.CanvasSeq()
 	d.gpuUI.markCanvasFresh(gen, d.dev.CanvasSeq(), gpuSlideBackdropOK(s))
+	d.gpuUI.setCanvasClockMeta(false, s.now.Truncate(time.Minute))
 	d.clockDrawn = ""
 	if d.dev.LiftBusy() {
 		return fxLiftPace, true
@@ -321,21 +393,25 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 	return nextWait, true
 }
 
-// uploadRadarFrame writes src directly into GPU texture slot, scaling on the fly into the
-// hole-punched shared memfd when src's size differs from dstRect (zero Go-heap staging buffer).
-func (d *Display) uploadRadarFrame(slot uint32, src *image.RGBA, dstRect image.Rectangle) error {
-	if src.Rect.Size() == dstRect.Size() {
-		d.gpuUI.claimSlot(slot, fxOwnerMedia)
-		if err := d.dev.SetFXTexture(slot, src, false, 0, 0); err != nil {
-			if d.gpuUI.texOwner[slot] == fxOwnerMedia {
-				d.gpuUI.texOwner[slot] = fxOwnerNone
+// uploadRadarFrame writes src directly into a GPU texture slot via PaintFXSurface (zero Go-heap
+// staging buffer and zero pinned stage_mb when punchAfter is true), scaling on the fly only when
+// src's size differs from dstRect.
+func (d *Display) uploadRadarFrame(slot uint32, src *image.RGBA, dstRect image.Rectangle, linear, punchAfter bool) error {
+	return d.gpuUI.paintOwnedSurface(d.dev, slot, fxOwnerMedia, dstRect.Dx(), dstRect.Dy(), dstRect, linear, punchAfter, func(dst *image.RGBA) (int, int, bool) {
+		if src.Rect.Size() == dstRect.Size() {
+			rowBytes := dstRect.Dx() * 4
+			if src.Stride == rowBytes && dst.Stride == rowBytes {
+				copy(dst.Pix, src.Pix[:dstRect.Dy()*rowBytes])
+			} else {
+				for y := 0; y < dstRect.Dy(); y++ {
+					srcOff := y * src.Stride
+					dstOff := y * dst.Stride
+					copy(dst.Pix[dstOff:dstOff+rowBytes], src.Pix[srcOff:srcOff+rowBytes])
+				}
 			}
-			return err
+		} else {
+			xdraw.ApproxBiLinear.Scale(dst, dstRect, src, cover(src.Rect, dstRect), xdraw.Src, nil)
 		}
-		return nil
-	}
-	return d.gpuUI.paintOwnedSurface(d.dev, slot, fxOwnerMedia, dstRect.Dx(), dstRect.Dy(), dstRect, false, true, func(dst *image.RGBA) (int, int, bool) {
-		xdraw.ApproxBiLinear.Scale(dst, dstRect, src, cover(src.Rect, dstRect), xdraw.Src, nil)
 		return 0, 0, true
 	})
 }
@@ -370,6 +446,10 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 	}
 
 	m := &d.gpuUI.media
+	// Radar and Slideshow share fxOwnerMedia on t0/t1/t2; invalidate Slideshow cache on switch.
+	if m.slideGen != 0 || m.slidePrevPtr != nil || m.slideCurPtr != nil || m.slideFGKey != "" {
+		m.slideGen, m.slidePrevPtr, m.slideCurPtr, m.slideFGKey = 0, nil, nil, ""
+	}
 	var alertSig string
 	for _, a := range s.alerts.Here {
 		alertSig += fmt.Sprintf("|H:%s:%s:%s:%d:%v", a.ID, a.Event, a.Severity, a.Ends.Unix(), a.Color)
@@ -377,10 +457,14 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 	for _, a := range s.alerts.Near {
 		alertSig += fmt.Sprintf("|N:%s:%s:%s:%d:%v", a.ID, a.Event, a.Severity, a.Ends.Unix(), a.Color)
 	}
-	baseKey := fmt.Sprintf("rad|%d|%v|%s|%s|%d|%v|%s|%v|%v|%v|%v|%v|%v|%dx%d|%s%s",
-		n, v.Home, v.Credit, v.Note, len(v.Places),
-		s.muted, s.linkDown, s.addonListening, walnut, amber, cream, dim, r.faceKey(),
-		r.w, r.h, screenLang(), alertSig)
+	var placeSig string
+	for _, pl := range v.Places {
+		placeSig += fmt.Sprintf("|P:%s:%d,%d", pl.Name, pl.At.X, pl.At.Y)
+	}
+	baseKey := fmt.Sprintf("rad|%d|%d|%v|%v|%s|%s|%v|%v|%s|%v|%v|%v|%v|%v|%v|%dx%d|%s%s%s",
+		v.Gen, n, v.Home, v.Origin, v.Credit, v.Note,
+		s.muted, s.micOffSaid(), s.linkDown, s.addonListening, walnut, amber, cream, dim, r.faceKey(),
+		r.w, r.h, screenLang(), alertSig, placeSig)
 	topBandH := min(r.margin+r.s(42), r.h)
 
 	// Build full static premultiplied overlay in hole-punched t2 once per radar view, or
@@ -399,9 +483,10 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 		r.header(s)
 		r.dst = origDst
 	}
-	ovFullRebuild := m.radarGen != gen || m.radarBaseKey != baseKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia
-	if !ovFullRebuild && (m.radarFrameIdx != idx || m.radarClockMin != s.now.Truncate(time.Minute)) {
-		_, err := d.dev.PaintFXSurfaceRows(fxTexOverlay, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+	frameChanged := m.radarFrameIdx != idx || !m.radarFrameAt.Equal(f.At)
+	ovFullRebuild := m.radarGen != gen || m.radarOvSurfGen == 0 || m.radarBaseKey != baseKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia
+	if !ovFullRebuild && (frameChanged || m.radarClockMin != s.now.Truncate(time.Minute)) {
+		_, err := d.dev.PaintFXSurfaceRowsGen(fxTexOverlay, m.radarOvSurfGen, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			paintTopBand(dst)
 			return 0, topBandH, true
 		})
@@ -414,7 +499,7 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 	}
 	if ovFullRebuild {
 		var ovTop int
-		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+		surfGen, err := d.gpuUI.paintOwnedSurfaceGen(d.dev, fxTexOverlay, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			clear(dst.Pix)
 			origDst := r.dst
 			r.dst = dst
@@ -470,40 +555,113 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 			slog.Warn("gpu ui: radar overlay upload failed", "err", err)
 			return 0, false
 		}
+		m.radarOvSurfGen = surfGen
 		m.radarOvTop = ovTop
 		m.radarBaseKey = baseKey
 	}
 	m.radarClockMin = s.now.Truncate(time.Minute)
 
-	// Ping-pong t0/t1 so each radar step uploads only the single new frame instead of both frames,
-	// and blend smoothly over 180 ms on GPU.
+	// Dissolve smoothly over 460 ms of each 600 ms step so the 6-frame RainViewer loop flows
+	// continuously (holding crisp during the newest frame's 3-step pause). On V2+ helpers with
+	// separate Ground+Rain layers, keep the 1:1 map+clouds pinned in t0 and ping-pong only the
+	// compact 1/4-res (~1 MB) premultiplied rain layer between t1 and t3 (linear GPU upscale).
+	const radarFadeSec = 0.46
+	const radarFadeUntilMs = 540
+	elapsed0 := float32(0)
 	fadeDur := float32(0)
 	var everyMs, untilMs uint32
-	if ovFullRebuild || !m.radarHasFrame || d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia ||
-		d.gpuUI.texOwner[fxTexList] != fxOwnerMedia {
-		if err := d.uploadRadarFrame(fxTexChrome, f.Image, r.dst.Rect); err != nil {
-			return 0, false
+
+	layered := v.Ground != nil && f.Rain != nil && d.gpuUI.ensureRadarProgram(d.dev) != 0
+	if layered {
+		needGround := ovFullRebuild || !m.radarLayered || m.radarGroundPtr != v.Ground ||
+			d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia
+		if needGround {
+			if err := d.uploadRadarFrame(fxTexChrome, v.Ground, r.dst.Rect, false, true); err != nil {
+				return 0, false
+			}
+			m.radarGroundPtr = v.Ground
 		}
-		if err := d.uploadRadarFrame(fxTexList, f.Image, r.dst.Rect); err != nil {
-			return 0, false
+		rainRect := image.Rect(0, 0, f.Rain.Rect.Dx(), f.Rain.Rect.Dy())
+		if needGround || !m.radarHasFrame || d.gpuUI.texOwner[fxTexList] != fxOwnerMedia ||
+			d.gpuUI.texOwner[fxSlotFrozen] != fxOwnerMedia {
+			if err := d.uploadRadarFrame(fxTexList, f.Rain, rainRect, true, false); err != nil {
+				return 0, false
+			}
+			if err := d.uploadRadarFrame(fxSlotFrozen, f.Rain, rainRect, true, false); err != nil {
+				return 0, false
+			}
+			m.radarHasFrame = true
+			m.radarLayered = true
+			m.radarFrameIdx = idx
+			m.radarFrameAt = f.At
+			m.radarSwap = false
+			m.radarLastAt = time.Time{}
+		} else if frameChanged {
+			m.radarSwap = !m.radarSwap
+			dstSlot := fxSlotFrozen
+			if m.radarSwap {
+				dstSlot = fxTexList
+			}
+			if err := d.uploadRadarFrame(dstSlot, f.Rain, rainRect, true, false); err != nil {
+				return 0, false
+			}
+			m.radarFrameIdx = idx
+			m.radarFrameAt = f.At
+			m.radarLastAt = now
+			fadeDur = radarFadeSec
+			everyMs = fxRefreshStepMs(d.dev)
+			untilMs = radarFadeUntilMs
+		} else if !m.radarLastAt.IsZero() {
+			if el := now.Sub(m.radarLastAt).Seconds(); el >= 0 && el < radarFadeSec {
+				elapsed0 = float32(el)
+				fadeDur = radarFadeSec
+				everyMs = fxRefreshStepMs(d.dev)
+				untilMs = uint32((radarFadeSec-el)*1000) + fxScrollSlackMs
+			} else {
+				m.radarLastAt = time.Time{}
+			}
 		}
-		m.radarHasFrame = true
-		m.radarFrameIdx = idx
-		m.radarSwap = false
-	} else if m.radarFrameIdx != idx {
-		m.radarSwap = !m.radarSwap
-		dstSlot := fxTexList
-		if m.radarSwap {
-			dstSlot = fxTexChrome
+	} else {
+		if ovFullRebuild || m.radarLayered || !m.radarHasFrame || d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia ||
+			d.gpuUI.texOwner[fxTexList] != fxOwnerMedia {
+			if err := d.uploadRadarFrame(fxTexChrome, f.Image, r.dst.Rect, false, true); err != nil {
+				return 0, false
+			}
+			if err := d.uploadRadarFrame(fxTexList, f.Image, r.dst.Rect, false, true); err != nil {
+				return 0, false
+			}
+			m.radarHasFrame = true
+			m.radarLayered = false
+			m.radarGroundPtr = nil
+			m.radarFrameIdx = idx
+			m.radarFrameAt = f.At
+			m.radarSwap = false
+			m.radarLastAt = time.Time{}
+		} else if frameChanged {
+			m.radarSwap = !m.radarSwap
+			dstSlot := fxTexList
+			if m.radarSwap {
+				dstSlot = fxTexChrome
+			}
+			if err := d.uploadRadarFrame(dstSlot, f.Image, r.dst.Rect, false, true); err != nil {
+				return 0, false
+			}
+			m.radarFrameIdx = idx
+			m.radarFrameAt = f.At
+			m.radarLastAt = now
+			fadeDur = radarFadeSec
+			everyMs = fxRefreshStepMs(d.dev)
+			untilMs = radarFadeUntilMs
+		} else if !m.radarLastAt.IsZero() {
+			if el := now.Sub(m.radarLastAt).Seconds(); el >= 0 && el < radarFadeSec {
+				elapsed0 = float32(el)
+				fadeDur = radarFadeSec
+				everyMs = fxRefreshStepMs(d.dev)
+				untilMs = uint32((radarFadeSec-el)*1000) + fxScrollSlackMs
+			} else {
+				m.radarLastAt = time.Time{}
+			}
 		}
-		if err := d.uploadRadarFrame(dstSlot, f.Image, r.dst.Rect); err != nil {
-			return 0, false
-		}
-		m.radarFrameIdx = idx
-		m.radarLastAt = now
-		fadeDur = 0.18
-		everyMs = fxScrollStepMs
-		untilMs = 260
 	}
 	m.radarGen = gen
 
@@ -514,12 +672,20 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 	if m.radarSwap {
 		swapF = 1
 	}
-	params := [][4]float32{
-		{0, fadeDur, 0, 1},
-		{0, 0, 0, swapF},
+	var presented bool
+	if layered {
+		params := [][4]float32{{elapsed0, fadeDur, swapF, 0}}
+		reads := uint32((1 << fxTexChrome) | (1 << fxTexList) | (1 << fxSlotFrozen) | (1 << fxTexOverlay))
+		presented = d.dev.PresentFX(true, fxProgRadar, params, reads, everyMs, untilMs, max(m.radarOvTop, 224))
+	} else {
+		params := [][4]float32{
+			{elapsed0, fadeDur, 0, 1},
+			{0, 0, 0, swapF},
+		}
+		reads := uint32((1 << fxTexChrome) | (1 << fxTexList) | (1 << fxTexOverlay))
+		presented = d.dev.PresentFX(true, fxProgCrossfade, params, reads, everyMs, untilMs, max(m.radarOvTop, 224))
 	}
-	reads := uint32((1 << fxTexChrome) | (1 << fxTexList) | (1 << fxTexOverlay))
-	if !d.dev.PresentFX(true, fxProgCrossfade, params, reads, everyMs, untilMs, max(m.radarOvTop, 224)) {
+	if !presented {
 		return 0, false
 	}
 	r.clearGPUOverlays(r.portalPillAt(), false)
@@ -528,5 +694,17 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 	if d.dev.LiftBusy() {
 		return fxLiftPace, true
 	}
-	return radarStep, true
+	stepMs := radarStep.Milliseconds()
+	mod := s.now.UnixMilli() % stepMs
+	if mod < 0 {
+		mod += stepMs
+	}
+	rem := time.Duration(stepMs-mod)*time.Millisecond + 10*time.Millisecond
+	if rem < 33*time.Millisecond {
+		rem = 33 * time.Millisecond
+	}
+	if rem > radarStep {
+		rem = radarStep
+	}
+	return rem, true
 }
