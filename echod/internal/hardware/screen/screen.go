@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"image"
 	"log/slog"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -739,6 +740,35 @@ func SetBacklight(level int) error {
 	if layout.Skylight() {
 		raw = skylightRaw(level, top)
 	}
+	return setBacklightRaw(path, top, raw)
+}
+
+// SetBacklightFloat sets the panel's backlight on the 0..BacklightMax scale while preserving
+// sub-integer precision on high-resolution (10-bit/12-bit) hardware PWM drivers so smooth
+// auto-brightness ramps step one raw level at a time instead of quantizing to 0..255.
+func SetBacklightFloat(level float64) error {
+	if math.IsNaN(level) || level <= 0 {
+		level = 0
+	} else if level > BacklightMax {
+		level = BacklightMax
+	}
+	path, top := backlightNode()
+	var raw int
+	switch {
+	case level == 0:
+		raw = 0
+	case layout.Skylight():
+		raw = skylightRaw(int(math.Round(level)), top)
+	default:
+		raw = int(math.Round(level * float64(top) / float64(BacklightMax)))
+		if raw > top {
+			raw = top
+		}
+	}
+	return setBacklightRaw(path, top, raw)
+}
+
+func setBacklightRaw(path string, top, raw int) error {
 	backlightMu.Lock()
 	defer backlightMu.Unlock()
 	if raw > 0 && backlightOff && layout.AthenaMainline() {
