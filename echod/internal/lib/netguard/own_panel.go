@@ -4,6 +4,7 @@ package netguard
 
 import (
 	"net"
+	"net/netip"
 	"runtime"
 
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/metrics"
@@ -38,5 +39,15 @@ func init() {
 			}
 		}
 		return false
+	}
+	stackPrefixes := LocalPrefixes
+	LocalPrefixes = func() []netip.Prefix {
+		if p := metrics.OwnPrefixes(); len(p) > 0 {
+			return p
+		}
+		if runtime.GOOS == "android" {
+			return nil
+		}
+		return stackPrefixes()
 	}
 }

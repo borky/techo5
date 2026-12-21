@@ -25,6 +25,10 @@ import (
 
 const (
 	metaEvery = 15 * time.Second
+	// metaPollMin leaves 2 s of slack under metaEvery so every 15 s ticker firing polls
+	// radiometa.Playing despite request latency or timer jitter, while rapid ICY pokes in between
+	// still skip re-polling the external service.
+	metaPollMin = metaEvery - 2*time.Second
 
 	// thumbSide is the square a picture is also made into, for a screen that shows it as a picture
 	// rather than behind the words (the Spot's round one).
@@ -47,6 +51,14 @@ type meta struct {
 	artLogo bool // the picture is the station's logo, not a cover
 	// fromEntity is the song (and the picture) taken from the radio's "now" entity, not a service.
 	fromEntity bool
+	// fromICY is the song taken from inline ICY StreamTitle metadata on the direct stream.
+	fromICY bool
+	// polledAt is when radiometa.Playing was last asked for this station, so rapid ICY pokes
+	// update inline titles without hammering the external metadata service.
+	polledAt time.Time
+	// pollFailed is true when the most recent radiometa.Playing call returned an error, so fresh
+	// inline ICY titles can take over instead of staying hidden behind a stale service song.
+	pollFailed bool
 }
 
 // artClient fetches station logos and covers, which come from the station's own servers as often as
@@ -56,6 +68,10 @@ var artClient = &http.Client{Timeout: 10 * time.Second, Transport: useragent.Tra
 // mediaLive is whether the track loaded on this player (playing or paused) is live radio
 // (media.Player.Live); a variable for the tests.
 var mediaLive = func() bool { return media.Get().Live() }
+
+// mediaStreamMeta is inline ICY metadata (StreamTitle) reported by the currently playing direct
+// stream; a variable for the tests.
+var mediaStreamMeta = func() media.StreamMeta { return media.Get().StreamMeta() }
 
 // playingStation is the station name to follow, or empty when the radio is not running.
 //
@@ -141,6 +157,7 @@ func (f *Feature) refreshMeta(ctx context.Context) {
 		f.refreshFromEntity(ctx, cur, station, own)
 		return
 	}
+	icy := mediaStreamMeta()
 	next := cur
 	if cur.station != station || cur.fromEntity {
 		// A station that was named by the "now" entity and no longer is, is looked up afresh.
@@ -148,6 +165,11 @@ func (f *Feature) refreshMeta(ctx context.Context) {
 		st, err := radiometa.Resolve(ctx, station)
 		if err != nil {
 			slog.Info("radio: station not found on its service", "station", station, "err", err)
+			if !icy.Empty() {
+				next.now = radiometa.Now{Title: icy.Title, Artist: icy.Artist}
+				next.st = radiometa.Station{Name: station, Music: true}
+				next.fromICY = true
+			}
 			f.mu.Lock()
 			f.meta = next
 			f.mu.Unlock()
@@ -158,10 +180,18 @@ func (f *Feature) refreshMeta(ctx context.Context) {
 		next.st = st
 	}
 	if next.st.ID == "" {
-		// Nothing to ask about it, but it is what plays: the sensors say so rather than go on naming the
-		// station before it.
+		// Nothing to ask about it, but it is what plays: use inline ICY metadata when present, and
+		// keep the sensors updated rather than going on naming the station before it.
+		if !icy.Empty() {
+			next.now = radiometa.Now{Title: icy.Title, Artist: icy.Artist}
+			next.st = radiometa.Station{Name: station, Music: true}
+			next.fromICY = true
+		} else if cur.fromICY {
+			next.now = radiometa.Now{}
+			next.fromICY = false
+		}
 		f.mu.Lock()
-		changed := next.station != cur.station
+		changed := next.station != cur.station || next.now != cur.now || next.fromICY != cur.fromICY
 		f.meta = next
 		f.mu.Unlock()
 		if changed {
@@ -170,11 +200,38 @@ func (f *Feature) refreshMeta(ctx context.Context) {
 		}
 		return
 	}
-	now, err := radiometa.Playing(ctx, next.st)
-	if err != nil {
-		slog.Debug("radio: now playing", "station", station, "err", err)
+	// Only poll the external service on a station change or once per metaPollMin; an ICY-only poke
+	// refreshes inline metadata immediately without hammering radiometa.Playing.
+	if next.polledAt.IsZero() || time.Since(next.polledAt) >= metaPollMin {
+		pollStart := time.Now()
+		if cur.fromICY {
+			// Drop any previous ICY title before polling so a failing lookup never leaves a stale
+			// ICY title masquerading as a service title and blocking later ICY updates.
+			next.now = radiometa.Now{}
+		}
+		now, err := radiometa.Playing(ctx, next.st)
+		next.polledAt = pollStart
+		if err != nil {
+			slog.Debug("radio: now playing", "station", station, "err", err)
+			next.pollFailed = true
+			if !icy.Empty() {
+				// While the external service is failing, prefer fresh inline ICY metadata over a
+				// stale song from an earlier successful poll (and drop stale song cover art).
+				next.now = radiometa.Now{}
+			}
+		} else {
+			next.pollFailed = false
+			next.now = now
+		}
+	} else if cur.fromICY || (cur.pollFailed && !icy.Empty()) {
+		next.now = radiometa.Now{}
+	}
+	if next.now.Title == "" && !icy.Empty() {
+		next.now.Title = icy.Title
+		next.now.Artist = icy.Artist
+		next.fromICY = true
 	} else {
-		next.now = now
+		next.fromICY = false
 	}
 	// The picture: cover if the song has one, else the logo; fetched only when the URL changes.
 	want, logo := next.now.Art, false

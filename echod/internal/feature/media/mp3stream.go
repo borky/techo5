@@ -85,6 +85,11 @@ func streamIsMP3(head []byte, contentType string) bool {
 	if strings.Contains(ct, "aac") {
 		return false
 	}
+	// ADTS AAC frames start with a 12-bit sync (0xFFF) and layer bits 00, which no valid MPEG audio
+	// frame ever has; reject even when a misconfigured server labels the stream audio/mpeg.
+	if len(head) >= 2 && head[0] == 0xFF && head[1]&0xF6 == 0xF0 {
+		return false
+	}
 	sync := head[0] == 0xFF && head[1]&0xE0 == 0xE0 && (head[1]>>1)&0x03 != 0
 	if string(head[:3]) == "ID3" || sync || slices.Contains(mp3Types, ct) {
 		return true

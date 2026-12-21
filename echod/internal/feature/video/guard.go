@@ -14,13 +14,16 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os/exec"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/netguard"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/radiobrowser"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/tlsskip"
 )
 
@@ -35,9 +38,12 @@ import (
 // address ffmpeg is given.
 
 var (
-	guardMu  sync.Mutex
-	guardURL string
-	guardSrv *http.Server
+	guardMu         sync.Mutex
+	guardURL        string
+	guardPublicURL  string
+	guardGuardedURL string
+	guardPort       int
+	guardSrv        *http.Server
 )
 
 // closeGuard stops the proxy, when Video is turned off: nothing is listening for the decoder while no
@@ -51,7 +57,8 @@ func closeGuard() {
 func closeGuardLocked() {
 	if guardSrv != nil {
 		_ = guardSrv.Close()
-		guardSrv, guardURL = nil, ""
+		guardSrv, guardURL, guardPublicURL, guardGuardedURL, guardPort = nil, "", "", "", 0
+		clearFenceProxyPort()
 	}
 }
 
@@ -62,12 +69,32 @@ func closeGuardLocked() {
 var cameraRuns int
 
 // closeGuardIdle closes the proxy once nothing may use it: neither videos nor live cameras may decode,
-// and no camera decoder is still running.
+// and no camera or audio fallback decoder is still running.
 func closeGuardIdle() {
 	guardMu.Lock()
 	defer guardMu.Unlock()
-	if !guardAllowed() && cameraRuns == 0 {
+	if !guardAllowed() && cameraRuns == 0 && audioRuns == 0 {
 		closeGuardLocked()
+	}
+}
+
+// audioRuns is how many audio-only fallback decoders (audio_fork.go) are running, under guardMu.
+var audioRuns int
+
+// holdAudioGuard counts an audio fallback decoder about to start, so the proxy can open even when
+// Video is turned off and closes again once the last audio fallback decoder exits.
+func holdAudioGuard() (release func()) {
+	guardMu.Lock()
+	audioRuns++
+	guardMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			guardMu.Lock()
+			audioRuns--
+			guardMu.Unlock()
+			closeGuardIdle()
+		})
 	}
 }
 
@@ -99,37 +126,73 @@ func releaseWhenDone(d *decoder, release func()) {
 // guardProxy is the proxy's address for ffmpeg's -http_proxy, password and all, starting it the first
 // time it is wanted (and again later, if it could not be started then).
 func guardProxy() (string, error) {
+	return guardProxyFor(false)
+}
+
+type guardMode int
+
+const (
+	guardModeDefault guardMode = iota // home + internet (refuses device/loopback/link-local/multicast)
+	guardModePublic                   // public internet only (also refuses RFC1918/CGNAT at dial time)
+	guardModeGuarded                  // add-on streams: same dial rules as default, no hostname Info logs
+)
+
+func guardProxyFor(forAudio bool) (string, error) {
+	u, _, err := guardProxyMode(forAudio, guardModeDefault)
+	return u, err
+}
+
+func guardProxyMode(forAudio bool, mode guardMode) (string, int, error) {
 	guardMu.Lock()
 	defer guardMu.Unlock()
 	// Under the lock closeGuard takes, after the switch is saved: once Video is off, the proxy either
-	// was open and is closed by it, or is not opened again here.
-	if !guardAllowed() {
-		return "", ErrOff
+	// was open and is closed by it, or is not opened again here (unless an audio fallback holds it).
+	if !guardAllowed() && !(forAudio && audioRuns > 0) {
+		return "", 0, ErrOff
 	}
-	if guardURL != "" {
-		return guardURL, nil
+	if guardSrv == nil {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if errors.Is(err, syscall.EADDRNOTAVAIL) {
+			// An image from before boot brought loopback up (techo5-lib.sh's t5_wifi_up), or a test daemon
+			// run on one: loopback is down, with no 127.0.0.1 on it. Brought up here as well, so the guard
+			// works whatever the image; on a current image this is never reached.
+			loopbackUp()
+			ln, err = net.Listen("tcp", "127.0.0.1:0")
+		}
+		if err != nil {
+			return "", 0, fmt.Errorf("the decoder's proxy: %w", err)
+		}
+		randPass := func() string {
+			var b [16]byte
+			_, _ = rand.Read(b[:])
+			return hex.EncodeToString(b[:])
+		}
+		pass, pubPass, guardedPass := randPass(), randPass(), randPass()
+		g := &guard{
+			auth:        "Basic " + base64.StdEncoding.EncodeToString([]byte("video:"+pass)),
+			publicAuth:  "Basic " + base64.StdEncoding.EncodeToString([]byte("public:"+pubPass)),
+			guardedAuth: "Basic " + base64.StdEncoding.EncodeToString([]byte("guarded:"+guardedPass)),
+		}
+		srv := &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}
+		go func() { _ = srv.Serve(ln) }()
+		addr := ln.Addr().String()
+		_, portStr, _ := net.SplitHostPort(addr)
+		port, _ := strconv.Atoi(portStr)
+		guardSrv = srv
+		guardPort = port
+		guardURL = "http://video:" + pass + "@" + addr
+		guardPublicURL = "http://public:" + pubPass + "@" + addr
+		guardGuardedURL = "http://guarded:" + guardedPass + "@" + addr
+		slog.Info("video: the decoder fetches through a proxy of the daemon's")
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if errors.Is(err, syscall.EADDRNOTAVAIL) {
-		// An image from before boot brought loopback up (techo5-lib.sh's t5_wifi_up), or a test daemon
-		// run on one: loopback is down, with no 127.0.0.1 on it. Brought up here as well, so the guard
-		// works whatever the image; on a current image this is never reached.
-		loopbackUp()
-		ln, err = net.Listen("tcp", "127.0.0.1:0")
+	switch mode {
+	case guardModePublic:
+		return guardPublicURL, guardPort, nil
+	case guardModeGuarded:
+		return guardGuardedURL, guardPort, nil
+	default:
+		return guardURL, guardPort, nil
 	}
-	if err != nil {
-		return "", fmt.Errorf("the decoder's proxy: %w", err)
-	}
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	pass := hex.EncodeToString(b[:])
-	g := &guard{auth: "Basic " + base64.StdEncoding.EncodeToString([]byte("video:"+pass))}
-	srv := &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = srv.Serve(ln) }()
-	guardSrv = srv
-	guardURL = "http://video:" + pass + "@" + ln.Addr().String()
-	slog.Info("video: the decoder fetches through a proxy of the daemon's (no owner match in this kernel)")
-	return guardURL, nil
 }
 
 // loopbackUp brings the loopback interface up with its address; a variable for the tests.
@@ -142,11 +205,46 @@ var loopbackUp = func() {
 }
 
 // guard is the proxy.
-type guard struct{ auth string }
+type guard struct {
+	auth        string
+	publicAuth  string
+	guardedAuth string
+}
 
 // guardDialer makes the guard's connections, refusing one that would reach the device whatever the name
 // or the DNS answer that led there: checked as the connection is made.
 var guardDialer = netguard.Dialer(10 * time.Second)
+
+// publicIPAllowed reports whether ip is permitted for an internet-only HLS decoder (public internet
+// addresses only, refusing RFC1918, CGNAT, loopback, device own IPs, on-link LAN prefixes such as
+// global IPv6 /64 subnets, link-local, and multicast); a variable for the tests.
+var publicIPAllowed = func(ip net.IP) bool {
+	if ip == nil || netguard.Refused(ip) {
+		return false
+	}
+	a, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	a = a.Unmap()
+	return radiobrowser.PublicAddr(a) && !netguard.OnLink(a)
+}
+
+// publicDialer refuses every non-public address at TCP connect time, closing variant playlists,
+// live refreshes, redirects, and DNS rebinding for internet HLS radio streams.
+var publicDialer = &net.Dialer{
+	Timeout: 10 * time.Second,
+	Control: func(_, address string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return err
+		}
+		if !publicIPAllowed(net.ParseIP(host)) {
+			return fmt.Errorf("an internet stream may not reach %s", host)
+		}
+		return nil
+	},
+}
 
 // guardTransport fetches for the decoder, never following a redirect itself: ffmpeg follows it, and its
 // next request comes back here to be checked like the first.
@@ -159,18 +257,42 @@ var guardTransport = tlsskip.Wrap(&http.Transport{
 	IdleConnTimeout:       30 * time.Second,
 })
 
+// publicTransport is guardTransport using publicDialer for internet-only HLS radio streams.
+var publicTransport = tlsskip.Wrap(&http.Transport{
+	Proxy:                 nil,
+	DialContext:           publicDialer.DialContext,
+	ResponseHeaderTimeout: 15 * time.Second,
+	DisableCompression:    true,
+	MaxIdleConnsPerHost:   2,
+	IdleConnTimeout:       30 * time.Second,
+})
+
 // hopHeaders are a proxy's own, not passed on.
 var hopHeaders = []string{"Proxy-Authorization", "Proxy-Connection", "Connection", "Keep-Alive", "Te", "Trailer",
 	"Transfer-Encoding", "Upgrade"}
 
+func (g *guard) authenticate(hdr string) (guardMode, bool) {
+	if subtle.ConstantTimeCompare([]byte(hdr), []byte(g.auth)) == 1 {
+		return guardModeDefault, true
+	}
+	if g.publicAuth != "" && subtle.ConstantTimeCompare([]byte(hdr), []byte(g.publicAuth)) == 1 {
+		return guardModePublic, true
+	}
+	if g.guardedAuth != "" && subtle.ConstantTimeCompare([]byte(hdr), []byte(g.guardedAuth)) == 1 {
+		return guardModeGuarded, true
+	}
+	return 0, false
+}
+
 func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Proxy-Authorization")), []byte(g.auth)) != 1 {
+	mode, ok := g.authenticate(r.Header.Get("Proxy-Authorization"))
+	if !ok {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="techo5"`)
 		http.Error(w, "proxy authorization required", http.StatusProxyAuthRequired)
 		return
 	}
 	if r.Method == http.MethodConnect {
-		g.tunnel(w, r)
+		g.tunnel(w, r, mode)
 		return
 	}
 	if r.URL.Scheme != "http" || r.URL.Host == "" {
@@ -182,9 +304,17 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, h := range hopHeaders {
 		out.Header.Del(h)
 	}
-	resp, err := guardTransport.RoundTrip(out)
+	tr := guardTransport
+	if mode == guardModePublic {
+		tr = publicTransport
+	}
+	resp, err := tr.RoundTrip(out)
 	if err != nil {
-		slog.Info("video: the decoder's fetch was refused or failed", "host", r.URL.Hostname(), "err", err)
+		if mode == guardModeGuarded {
+			slog.Debug("video: guarded decoder fetch was refused or failed")
+		} else {
+			slog.Info("video: the decoder's fetch was refused or failed", "host", r.URL.Hostname(), "err", err)
+		}
 		http.Error(w, "refused", http.StatusBadGateway)
 		return
 	}
@@ -215,12 +345,20 @@ func (g *guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // tunnel is CONNECT, which is how ffmpeg reaches an https address through the guard.
-func (g *guard) tunnel(w http.ResponseWriter, r *http.Request) {
+func (g *guard) tunnel(w http.ResponseWriter, r *http.Request, mode guardMode) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	up, err := guardDialer.DialContext(ctx, "tcp", r.Host)
+	dialer := guardDialer
+	if mode == guardModePublic {
+		dialer = publicDialer
+	}
+	up, err := dialer.DialContext(ctx, "tcp", r.Host)
 	if err != nil {
-		slog.Info("video: the decoder's connection was refused or failed", "to", r.Host, "err", err)
+		if mode == guardModeGuarded {
+			slog.Debug("video: guarded decoder connection was refused or failed")
+		} else {
+			slog.Info("video: the decoder's connection was refused or failed", "to", r.Host, "err", err)
+		}
 		http.Error(w, "refused", http.StatusBadGateway)
 		return
 	}

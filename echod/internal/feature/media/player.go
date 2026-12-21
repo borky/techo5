@@ -263,6 +263,10 @@ type Player struct {
 	// is heard playing again without saying so (senderPlaysAgain). Listeners must not block: it runs
 	// on the goroutine reading the sender's audio.
 	OnReceiverPlays hook.Hook[string]
+
+	// OnStreamMeta fires when inline ICY metadata (StreamTitle) on the loaded direct radio stream
+	// changes. Listeners must not block.
+	OnStreamMeta hook.Hook[StreamMeta]
 }
 
 var (
@@ -587,6 +591,10 @@ func build() *Player {
 	p.stream.senderPlays = p.senderPlaysAgain
 	p.stream.namedEnd = func(t *Title, how End) { p.OnNamedEnd.Emit(NamedEnd{Title: t, How: how}) }
 	p.stream.handOff = p.handOff
+	p.stream.streamMeta = func(m StreamMeta) {
+		p.OnStreamMeta.Emit(m)
+		p.OnNowPlaying.Emit(struct{}{})
+	}
 
 	// Volume acts on every tap and on every repeat, so a held button ramps.
 	buttons.Get().Events.Listen(func(e buttons.Event) {
@@ -1955,6 +1963,15 @@ func (p *Player) PlayNamed(url string, title *Title) {
 // Loaded is the title the loaded track was started with, nil when it was given none or nothing is
 // loaded.
 func (p *Player) Loaded() *Title { return p.stream.Title() }
+
+// StreamMeta is the inline ICY metadata (StreamTitle) last reported by the loaded direct stream, or
+// empty when none has arrived or nothing is loaded.
+func (p *Player) StreamMeta() StreamMeta {
+	if p == nil {
+		return StreamMeta{}
+	}
+	return p.stream.StreamMeta()
+}
 
 // Named is what the track started with title is doing while it is the one loaded (Stream.Named).
 func (p *Player) Named(title *Title) (paused, heard bool, at time.Duration, ok bool) {

@@ -6,6 +6,8 @@ package netguard
 import (
 	"fmt"
 	"net"
+	"net/netip"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -26,6 +28,68 @@ var OwnIP = func(ip net.IP) bool {
 	}
 	for _, a := range addrs {
 		if n, ok := a.(*net.IPNet); ok && n.IP.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// LocalPrefixes returns the device's own on-link interface prefixes (including global IPv6 LAN
+// subnets); a variable for tests and panel builds.
+var LocalPrefixes = interfacePrefixes
+
+var (
+	ifacePrefixesMu    sync.Mutex
+	ifacePrefixesAt    time.Time
+	ifacePrefixesCache []netip.Prefix
+)
+
+func interfacePrefixes() []netip.Prefix {
+	ifacePrefixesMu.Lock()
+	defer ifacePrefixesMu.Unlock()
+	if time.Since(ifacePrefixesAt) < 30*time.Second {
+		return ifacePrefixesCache
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ifacePrefixesCache
+	}
+	var out []netip.Prefix
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet == nil {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(ipNet.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		ones, bits := ipNet.Mask.Size()
+		if ones <= 0 || ones > bits {
+			continue
+		}
+		if (ip.Is4() && ones < 8) || (ip.Is6() && ones < 16) {
+			continue
+		}
+		if p, err := ip.Prefix(ones); err == nil {
+			out = append(out, p)
+		}
+	}
+	ifacePrefixesCache = out
+	ifacePrefixesAt = time.Now()
+	return out
+}
+
+// OnLink reports whether a falls inside one of the device's own on-link interface prefixes (such
+// as a home router's global IPv6 /64 prefix).
+func OnLink(a netip.Addr) bool {
+	a = a.Unmap()
+	if !a.IsValid() {
+		return false
+	}
+	for _, p := range LocalPrefixes() {
+		if p.Contains(a) {
 			return true
 		}
 	}

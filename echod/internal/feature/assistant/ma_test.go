@@ -1,8 +1,11 @@
 package assistant
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/radiobrowser"
 )
 
@@ -66,11 +70,16 @@ func withLibrary(t *testing.T, f *fakeLibrary) {
 	if err := config.Set().MusicAssistant().Server(f.serve(t), &tok); err != nil {
 		t.Fatal(err)
 	}
-	wasID, wasWait, wasPoll, wasReady := playerID, maStartWait, maPoll, libraryReady
+	wasID, wasWait, wasPoll, wasReady, wasExt := playerID, maStartWait, maPoll, libraryReady, externalDecoderReady
 	playerID = func() ([]string, error) { return []string{"aa:bb:cc:dd:ee:ff"}, nil }
 	maStartWait, maPoll = 300*time.Millisecond, 10*time.Millisecond
 	libraryReady = func() bool { return f.available }
-	t.Cleanup(func() { playerID, maStartWait, maPoll, libraryReady = wasID, wasWait, wasPoll, wasReady })
+	externalDecoderReady = func() bool { return false }
+	prevExt := media.SetExternalDecoder(nil)
+	t.Cleanup(func() {
+		playerID, maStartWait, maPoll, libraryReady, externalDecoderReady = wasID, wasWait, wasPoll, wasReady, wasExt
+		media.SetExternalDecoder(prevExt)
+	})
 }
 
 // What the library is asked to play counts only once it is playing here, and a device the library
@@ -172,21 +181,23 @@ func TestALocalStationIsFoundAndPlayedThroughTheLibrary(t *testing.T) {
 	}
 }
 
-// Without a library, only streams the device decodes itself are asked for, and a station from
-// elsewhere is said to be from elsewhere.
+// Without a library or external decoder, only streams the device decodes natively (MP3, Ogg, Opus,
+// FLAC) are kept (AAC is filtered out), and a station from elsewhere is said to be from elsewhere.
 func TestWithoutALibraryOnlyPlayableStreamsAreSought(t *testing.T) {
 	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	wasExt := externalDecoderReady
+	externalDecoderReady = func() bool { return false }
+	prevExt := media.SetExternalDecoder(nil)
+	t.Cleanup(func() {
+		externalDecoderReady = wasExt
+		media.SetExternalDecoder(prevExt)
+	})
 	placeDenver(t)
-	asked := fakeDirectory(t)
+	_ = fakeDirectory(t)
 
 	ss, err := findRadio("Zeppelin", "name")
 	if err != nil {
 		t.Fatal(err)
-	}
-	for _, q := range *asked {
-		if strings.Contains(q, "name=") && !strings.Contains(q, "codec=MP3") {
-			t.Errorf("a search without a library asked for any codec: %s", q)
-		}
 	}
 	if len(ss) != 1 || ss[0].Name != "Zeppelin 106.7" {
 		t.Fatalf("found %+v", ss)
@@ -200,6 +211,13 @@ func TestWithoutALibraryOnlyPlayableStreamsAreSought(t *testing.T) {
 // another station, so not finding it here is the answer, with a way forward.
 func TestAFrequencyStaysLocal(t *testing.T) {
 	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	wasExt := externalDecoderReady
+	externalDecoderReady = func() bool { return false }
+	prevExt := media.SetExternalDecoder(nil)
+	t.Cleanup(func() {
+		externalDecoderReady = wasExt
+		media.SetExternalDecoder(prevExt)
+	})
 	if err := config.Set().Home().Place(config.Place{Name: "Boise, Idaho", Lat: 43.6, Lon: -116.2, Country: "US"}); err != nil {
 		t.Fatal(err)
 	}
@@ -217,5 +235,51 @@ func TestAFrequencyStaysLocal(t *testing.T) {
 		if isFrequency(q) != want {
 			t.Errorf("isFrequency(%q) = %v", q, !want)
 		}
+	}
+}
+
+type failingAACExt struct{}
+
+func (failingAACExt) Ready() bool { return true }
+func (failingAACExt) DecodePipe(context.Context, io.Reader, string) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("")), nil
+}
+func (failingAACExt) DecodeHLS(context.Context, string, bool, bool) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("")), nil
+}
+
+// When the external decoder is installed, playStation tries AAC directly first, and if the device
+// still reports it unplayable, falls back to Music Assistant when connected.
+func TestAACFailureFallsBackToMusicAssistant(t *testing.T) {
+	f := &fakeLibrary{available: true, startsIn: 1}
+	withLibrary(t, f)
+	prevExt := media.SetExternalDecoder(failingAACExt{})
+	wasExt, wasPlay := externalDecoderReady, playStreamChecked
+	externalDecoderReady = func() bool { return true }
+	var directTries int
+	playStreamChecked = func(name, url string, within time.Duration) error {
+		directTries++
+		// Produce a real media.IsUnplayable error via DecodeStream.
+		_, err := media.DecodeStream(bufio.NewReader(bytes.NewReader([]byte{0xFF, 0xF1, 0x50, 0x80, 0, 0, 0, 0})), "audio/aac")
+		return err
+	}
+	t.Cleanup(func() {
+		media.SetExternalDecoder(prevExt)
+		externalDecoderReady, playStreamChecked = wasExt, wasPlay
+	})
+
+	err := playStation(radiobrowser.Station{
+		Name:  "106.7 KBPI",
+		URL:   "https://203.0.113.7/kbpi.aac",
+		Codec: "AAC",
+	})
+	if err != nil {
+		t.Fatalf("playStation fallback to Music Assistant failed: %v", err)
+	}
+	if directTries != 1 {
+		t.Fatalf("directTries = %d, want 1", directTries)
+	}
+	if len(f.played) != 1 || f.played[0] != "https://203.0.113.7/kbpi.aac" {
+		t.Fatalf("Music Assistant played = %v, want [https://203.0.113.7/kbpi.aac]", f.played)
 	}
 }

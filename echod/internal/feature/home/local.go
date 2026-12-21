@@ -339,10 +339,10 @@ func (f *Feature) callFavorite(h config.Radio, station string, watch bool) {
 }
 
 // Radio Browser's own lists for a device without Home Assistant, or whose Home Assistant has no Radio
-// Browser integration: the stations within localRadius of
-// the device's place, and the most listened to in its country. MP3 only where the device has to play
-// them itself, since it decodes nothing else; every station where a music library is set up, since
-// the library plays what the device cannot (media/library.go).
+// Browser integration: the stations within localRadius of the device's place, and the most listened
+// to in its country. Every station when an external decoder (techo5-ffmpeg) or a music library is
+// ready; otherwise filtered to the formats this device decodes natively (MP3, Ogg Vorbis, Ogg Opus,
+// FLAC).
 const localRadius = 100 // km, as Home Assistant's Radio Browser has it
 
 // searchStations is Radio Browser's search, a variable so a test can answer in its place.
@@ -356,10 +356,12 @@ func directStations(source string, p config.Place) ([]station, error) {
 	if country == "" {
 		country = "US"
 	}
-	q := radiobrowser.Query{Codec: "MP3", ByListeners: true, Limit: popularMax}
-	if media.LibraryReady() {
-		q.Codec = ""
+	anyCodec := media.AnyCodecReady()
+	limit := popularMax
+	if !anyCodec {
+		limit = min(popularMax*2, 120)
 	}
+	q := radiobrowser.Query{ByListeners: true, Limit: limit}
 	if source == config.RadioLocal {
 		q.Near, q.Lat, q.Lon, q.RadiusKm = true, p.Lat, p.Lon, localRadius
 	} else {
@@ -378,8 +380,14 @@ func directStations(source string, p config.Place) ([]station, error) {
 		if name == "" || s.URL == "" || seen[strings.ToLower(name)] {
 			continue
 		}
+		if !anyCodec && s.Codec != "" && !media.CanPlayCodec(s.Codec) {
+			continue
+		}
 		seen[strings.ToLower(name)] = true
 		out = append(out, station{Name: name, URL: s.URL})
+		if len(out) == popularMax {
+			break
+		}
 	}
 	return out, nil
 }

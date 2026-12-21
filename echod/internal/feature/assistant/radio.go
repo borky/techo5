@@ -109,31 +109,34 @@ func findRadio(q, by string) ([]radiobrowser.Station, error) {
 	if _, st, ok := strings.Cut(p.Name, ", "); ok {
 		state = st
 	}
-	codec := "MP3"
-	if libraryReady() {
-		codec = ""
+	anyCodec := libraryReady() || externalDecoderReady()
+	queryLimit := func(want int) int {
+		if anyCodec {
+			return want
+		}
+		return max(want*3, 18)
 	}
 	// "106.7 FM" is named "106.7 The Fox" in the directory, which looks for the words as written.
 	q = strings.TrimSpace(frequencySuffix.ReplaceAllString(q, "$1"))
 	var queries []radiobrowser.Query
 	if by == "genre" {
 		if state != "" {
-			queries = append(queries, radiobrowser.Query{Tag: q, CountryCode: country, State: state, Codec: codec, Limit: 6})
+			queries = append(queries, radiobrowser.Query{Tag: q, CountryCode: country, State: state, Limit: queryLimit(6)})
 		}
-		queries = append(queries, radiobrowser.Query{Tag: q, CountryCode: country, Codec: codec, Limit: 8})
+		queries = append(queries, radiobrowser.Query{Tag: q, CountryCode: country, Limit: queryLimit(8)})
 	} else {
 		if p.Set() {
-			queries = append(queries, radiobrowser.Query{Name: q, Codec: codec, Near: true, Lat: p.Lat, Lon: p.Lon, RadiusKm: nearKm, Limit: 6})
+			queries = append(queries, radiobrowser.Query{Name: q, Near: true, Lat: p.Lat, Lon: p.Lon, RadiusKm: nearKm, Limit: queryLimit(6)})
 		}
 		if state != "" {
-			queries = append(queries, radiobrowser.Query{Name: q, CountryCode: country, State: state, Codec: codec, Limit: 6})
+			queries = append(queries, radiobrowser.Query{Name: q, CountryCode: country, State: state, Limit: queryLimit(6)})
 		}
 		// A frequency is a local thing: 106.7 elsewhere is another station altogether, so one is
 		// looked for only here, and not finding it is the answer.
 		if !isFrequency(q) {
 			queries = append(queries,
-				radiobrowser.Query{Name: q, CountryCode: country, Codec: codec, Limit: 6},
-				radiobrowser.Query{Name: q, Codec: codec, Limit: 6})
+				radiobrowser.Query{Name: q, CountryCode: country, Limit: queryLimit(6)},
+				radiobrowser.Query{Name: q, Limit: queryLimit(6)})
 		}
 	}
 	var ss []radiobrowser.Station
@@ -143,6 +146,11 @@ func findRadio(q, by string) ([]radiobrowser.Station, error) {
 		more, err = radiobrowser.Search(ctx, qq)
 		if err != nil {
 			break
+		}
+		if !anyCodec {
+			more = slices.DeleteFunc(more, func(s radiobrowser.Station) bool {
+				return s.Codec != "" && !media.CanPlayCodec(s.Codec)
+			})
 		}
 		ss = mergeStations(ss, more, 6)
 		// Nearer results are enough on their own: farther ones would only outvote them. A genre
@@ -294,14 +302,31 @@ func playRadio(name string) (string, error) {
 // libraryReady is media.LibraryReady; a variable for the tests, which have no player of their own.
 var libraryReady = media.LibraryReady
 
+// externalDecoderReady is media.ExternalDecoderReady; a variable for the tests.
+var externalDecoderReady = media.ExternalDecoderReady
+
+// playStreamChecked is home.Get().PlayStreamChecked; a variable for the tests.
+var playStreamChecked = func(name, url string, within time.Duration) error {
+	return home.Get().PlayStreamChecked(name, url, within)
+}
+
 // radioPatience is the longest a request for a station tries others before saying none played.
 const radioPatience = 35 * time.Second
 
-// playStation plays one directory stream: an MP3 one on the device itself, which decodes it; any other
-// through the music library, which converts it, where there is one.
+// playStation plays one directory stream: any codec the device decodes itself (MP3, Ogg Vorbis,
+// Ogg Opus, FLAC, plus AAC/HE-AAC/HLS when an external decoder is ready, or blank/unknown codecs
+// tried directly first) on the device; falling back to Music Assistant when the device cannot
+// decode it and a music library is connected.
 func playStation(t radiobrowser.Station) error {
-	if strings.EqualFold(t.Codec, "MP3") {
-		return home.Get().PlayStreamChecked(t.Name, t.URL, playCheck)
+	c := strings.TrimSpace(t.Codec)
+	if media.CanPlayCodec(c) || c == "" || strings.EqualFold(c, "UNKNOWN") {
+		err := playStreamChecked(t.Name, t.URL, playCheck)
+		if err == nil || !media.IsUnplayable(err) {
+			return err
+		}
+		if !config.Get().MusicAssistant.Set() || !libraryReady() {
+			return err
+		}
 	}
 	if !config.Get().MusicAssistant.Set() {
 		return fmt.Errorf("its stream is %s, which this device cannot play without a music library", t.Codec)

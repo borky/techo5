@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"net/http"
 	neturl "net/url"
 	"runtime/debug"
 	"strings"
@@ -20,6 +19,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/noise"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/redact"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 )
 
@@ -68,6 +68,9 @@ type Stream struct {
 	// library to play instead (library.go), and whether that is still wanted: it is not once anything
 	// else was played or the stream stopped. nil leaves it failed.
 	handOff func(url string, wanted func() bool)
+
+	// streamMeta is told when inline ICY metadata (StreamTitle) on the loaded track changes.
+	streamMeta func(StreamMeta)
 
 	// asks counts what was asked of the stream (a play, a stop), so that a hand-off still on its way
 	// can tell it has been overtaken. Under mu.
@@ -161,6 +164,9 @@ type track struct {
 	// title is what Home Assistant named it before it was played (media_title), nil for none. It is the
 	// track's, so it goes when the track does.
 	title *Title
+
+	// meta is inline ICY metadata (StreamTitle) last reported by this track's stream, if any.
+	meta atomic.Pointer[StreamMeta]
 
 	// ask is the stream's asks when this track was started.
 	ask uint64
@@ -288,6 +294,36 @@ func (m *Stream) Title() *Title {
 		return nil
 	}
 	return m.track.title
+}
+
+// StreamMeta is the inline ICY metadata (StreamTitle) last reported by the loaded track's stream, or
+// empty when none has arrived or nothing is loaded.
+func (m *Stream) StreamMeta() StreamMeta {
+	if m == nil {
+		return StreamMeta{}
+	}
+	m.mu.Lock()
+	t := m.track
+	m.mu.Unlock()
+	if t == nil {
+		return StreamMeta{}
+	}
+	if sm := t.meta.Load(); sm != nil {
+		return *sm
+	}
+	return StreamMeta{}
+}
+
+func (m *Stream) setStreamMeta(t *track, sm StreamMeta) {
+	cp := sm
+	t.meta.Store(&cp)
+	m.mu.Lock()
+	current := m.track == t
+	cb := m.streamMeta
+	m.mu.Unlock()
+	if current && cb != nil {
+		cb(sm)
+	}
 }
 
 // PlayChecked starts a url as Play does and waits, up to within, for audio the device can play to arrive
@@ -832,35 +868,82 @@ func (m *Stream) run(ctx context.Context, t *track, url string) error {
 		return stall
 	}
 
-	req, err := http.NewRequestWithContext(fetch, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-
 	client := streamClient
 	if t.guarded {
 		client = guardedClient
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
+	wantICY := t.title == nil && !t.guarded
+	onMeta := func(sm StreamMeta) { m.setStreamMeta(t, sm) }
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: %s", url, resp.Status)
-	}
-
-	body := bufio.NewReaderSize(resp.Body, chunk)
-	waited := limit()
-	watchdog := time.AfterFunc(waited, giveUp) // an MP3's first frame is read here, before the loop's own
-	src, err := pcmSource(body, resp.Header.Get("Content-Type"))
+	// Use the full stall budget (30 s) for initial connect, headers, and playlist fallback across
+	// mirrors, even for live stations; once a hop's 200 headers arrive, openStream bounds its first
+	// body bytes with limit() (liveStall = 8 s for live radio), and pcmSource + the read loop use
+	// limit() as well.
+	waited := stall
+	watchdog := time.AfterFunc(waited, giveUp)
+	opened, err := openStream(fetch, client, url, t.guarded, wantICY, limit, onMeta)
 	watchdog.Stop()
 	if err != nil {
 		if fetch.Err() != nil && ctx.Err() == nil {
 			return fmt.Errorf("nothing arrived for %s", waited)
 		}
 		return err
+	}
+	defer opened.close()
+
+	var (
+		src        io.Reader
+		extCloser  io.Closer
+		usedExt    bool
+		contentTyp = opened.contentType
+	)
+	if opened.hls {
+		ext := externalDecoder()
+		if ext == nil || !ext.Ready() {
+			return unplayable{"application/vnd.apple.mpegurl"}
+		}
+		extSrc, derr := ext.DecodeHLS(fetch, opened.finalURL, opened.allowHome, t.guarded)
+		if derr != nil {
+			if ctx.Err() == nil && fetch.Err() == nil {
+				if t.guarded {
+					slog.Debug("media of a program on the device could not start external HLS decode")
+				} else {
+					slog.Warn("external HLS audio decoder could not start", "err", safeErr(derr, url))
+				}
+				return unplayable{"application/vnd.apple.mpegurl"}
+			}
+			return derr
+		}
+		src, extCloser, usedExt = extSrc, extSrc, true
+	} else {
+		head, _ := opened.body.Peek(4)
+		oggStream := streamIsOgg(head, opened.contentType)
+		waited = limit()
+		watchdog = time.AfterFunc(waited, giveUp) // an MP3's first frame is read here, before the loop's own
+		src, err = pcmSource(opened.body, opened.contentType)
+		watchdog.Stop()
+		if err != nil {
+			if fetch.Err() != nil && ctx.Err() == nil {
+				return fmt.Errorf("nothing arrived for %s", waited)
+			}
+			// Only pipe to the external decoder when pcmSource did not consume header bytes:
+			// Ogg streams that failed as unplayable have already read past their BOS header.
+			if IsUnplayable(err) && !oggStream {
+				if ext := externalDecoder(); ext != nil && ext.Ready() {
+					extSrc, derr := ext.DecodePipe(fetch, opened.body, opened.contentType)
+					if derr != nil {
+						return err
+					}
+					src, extCloser, usedExt, err = extSrc, extSrc, true, nil
+				}
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if extCloser != nil {
+		defer extCloser.Close()
 	}
 
 	buf := make([]byte, chunk)
@@ -889,11 +972,29 @@ func (m *Stream) run(ctx context.Context, t *track, url string) error {
 		}
 		switch {
 		case err == nil:
-		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-			return m.settle(ctx)
 		case fetch.Err() != nil && ctx.Err() == nil:
+			// Check watchdog cancellation before EOF: killing ffmpeg on a stall makes pipe reads
+			// return io.EOF, which is a transient stall (resumable), not an unplayable format.
 			return fmt.Errorf("nothing arrived for %s", waited)
+		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+			// Once the track has produced audio at least once (t.heard closed), the format is
+			// proven playable: an EOF on a later live resume is a transient drop, never unplayable.
+			if usedExt && !arrived && !trackHeard(t) {
+				return unplayable{cleanContentType(contentTyp)}
+			}
+			return m.settle(ctx)
 		default:
+			if usedExt && !arrived && !trackHeard(t) && ctx.Err() == nil {
+				if isExternalNetworkErr(err) {
+					return err
+				}
+				if t.guarded {
+					slog.Debug("media of a program on the device failed external decode")
+				} else {
+					slog.Warn("external audio decoder failed before any audio arrived", "err", safeErr(err, url))
+				}
+				return unplayable{cleanContentType(contentTyp)}
+			}
 			return err
 		}
 	}
@@ -1185,6 +1286,50 @@ func supported(fmtChunk []byte) error {
 	return nil
 }
 
+// trackHeard reports whether t has already produced playable audio on this track (including before
+// a live resume).
+func trackHeard(t *track) bool {
+	if t == nil || t.heard == nil {
+		return false
+	}
+	select {
+	case <-t.heard:
+		return true
+	default:
+		return false
+	}
+}
+
+// isExternalNetworkErr reports whether an external decoder (ffmpeg) failure message describes a
+// network/HTTP/TLS problem (a station that is down or unreachable) rather than an unsupported codec.
+func isExternalNetworkErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"server returned",
+		"http error",
+		"connection refused",
+		"connection reset",
+		"timed out",
+		"timeout",
+		"name or service not known",
+		"failed to resolve",
+		"network is unreachable",
+		"no route to host",
+		"input/output error",
+		"i/o error",
+		"tls",
+		"broken pipe",
+	} {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // safeURL is a media address as the log says it: without a login, a query or a fragment, where a
 // token or a password is carried. Anything that is not an address (a sound's name) is as it is.
 func safeURL(raw string) string {
@@ -1200,10 +1345,19 @@ func safeURL(raw string) string {
 	return u.String()
 }
 
-// safeErr is err's words with the address in them said as safeURL says it.
+// safeErr is err's words with raw, any *url.Error URL (such as a redirect target), and any embedded
+// URL query strings/credentials redacted.
 func safeErr(err error, raw string) string {
-	if raw == "" {
-		return err.Error()
+	if err == nil {
+		return ""
 	}
-	return strings.ReplaceAll(err.Error(), raw, safeURL(raw))
+	s := err.Error()
+	var ue *neturl.Error
+	if errors.As(err, &ue) && ue.URL != "" {
+		s = strings.ReplaceAll(s, ue.URL, safeURL(ue.URL))
+	}
+	if raw != "" {
+		s = strings.ReplaceAll(s, raw, safeURL(raw))
+	}
+	return redact.URLSecrets(s)
 }

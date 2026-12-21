@@ -413,6 +413,7 @@ func Get() *Feature {
 		})
 		media.Get().OnEnd.Listen(shared.ended)
 		media.Get().OnUnplayable.Listen(shared.unplayable)
+		media.Get().OnStreamMeta.Listen(func(media.StreamMeta) { shared.pokeMeta() })
 		media.Get().OnNowPlaying.Listen(func(struct{}) {
 			shared.pokeNowPlaying()
 			// If a station was being followed and the player stopped or switched to something that is

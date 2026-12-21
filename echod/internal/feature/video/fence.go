@@ -24,6 +24,11 @@ import (
 // fenceChain is the decoder's chain, jumped to from OUTPUT for its user.
 const fenceChain = "TECHO5-VIDEO"
 
+// fenceProxyChain is a dedicated sub-chain jumped at rule 1 of TECHO5-VIDEO holding at most one
+// ACCEPT rule for the daemon's current loopback guard proxy port. Flushing it on startup and on
+// each port change ensures stale port rules can never accumulate across daemon crashes or restarts.
+const fenceProxyChain = "TECHO5-VIDEO-PROXY"
+
 // fence makes sure the decoder's user is fenced; a variable for the tests, which have no iptables.
 var fence = ensureFence
 
@@ -71,12 +76,74 @@ func ownerMissing(err error) bool {
 // fence is not tried again (guard.go is used instead).
 var noOwner error
 
+// fenceProxyPort is the loopback TCP port currently permitted through TECHO5-VIDEO-PROXY (for the
+// daemon's own authenticated public-only guard proxy), 0 when none. proxyChainCleaned tracks whether
+// stale rules from an earlier daemon run have been flushed. Both under fenceMu.
+var (
+	fenceProxyPort    int
+	proxyChainCleaned bool
+)
+
+func fenceProxyRule(port int) []string {
+	return []string{"-o", "lo", "-d", "127.0.0.1/32", "-p", "tcp", "--dport", strconv.Itoa(port), "-j", "ACCEPT"}
+}
+
+// allowFenceProxyPort ensures TECHO5-VIDEO jumps to TECHO5-VIDEO-PROXY above the -o lo REJECT rules,
+// flushes any previous/stale rules from TECHO5-VIDEO-PROXY, and adds a single narrow ACCEPT rule
+// for 127.0.0.1:port.
+func allowFenceProxyPort(port int) error {
+	fenceMu.Lock()
+	defer fenceMu.Unlock()
+	if port <= 0 || noOwner != nil {
+		return nil
+	}
+	_ = iptables("iptables-legacy", "-N", fenceProxyChain)
+	if iptables("iptables-legacy", "-C", fenceChain, "-j", fenceProxyChain) != nil {
+		if err := iptables("iptables-legacy", "-I", fenceChain, "1", "-j", fenceProxyChain); err != nil {
+			return fmt.Errorf("linking the decoder's guard proxy chain: %w", err)
+		}
+	}
+	rule := fenceProxyRule(port)
+	if fenceProxyPort == port && proxyChainCleaned {
+		if iptables("iptables-legacy", append([]string{"-C", fenceProxyChain}, rule...)...) == nil {
+			return nil
+		}
+	}
+	if err := iptables("iptables-legacy", "-F", fenceProxyChain); err != nil {
+		return fmt.Errorf("flushing the decoder's guard proxy chain: %w", err)
+	}
+	if err := iptables("iptables-legacy", append([]string{"-A", fenceProxyChain}, rule...)...); err != nil {
+		fenceProxyPort = 0
+		return fmt.Errorf("permitting the decoder's guard proxy port: %w", err)
+	}
+	fenceProxyPort = port
+	proxyChainCleaned = true
+	return nil
+}
+
+// clearFenceProxyPort flushes TECHO5-VIDEO-PROXY so no loopback proxy port stays open when idle.
+func clearFenceProxyPort() {
+	fenceMu.Lock()
+	defer fenceMu.Unlock()
+	if fenceProxyPort == 0 && proxyChainCleaned {
+		return
+	}
+	_ = iptables("iptables-legacy", "-F", fenceProxyChain)
+	fenceProxyPort = 0
+	proxyChainCleaned = true
+}
+
 // ensureFence adds what is missing of the fence for uid, and says whether it is all there.
 func ensureFence(uid uint32) error {
 	fenceMu.Lock()
 	defer fenceMu.Unlock()
 	if noOwner != nil {
 		return noOwner
+	}
+	if !proxyChainCleaned {
+		// Flush any stale loopback proxy port rule left behind by a prior daemon crash/restart.
+		_ = iptables("iptables-legacy", "-F", fenceProxyChain)
+		proxyChainCleaned = true
 	}
 	owner := []string{"-m", "owner", "--uid-owner", strconv.FormatUint(uint64(uid), 10), "-j", fenceChain}
 	for _, tool := range []string{"iptables-legacy", "ip6tables-legacy"} {

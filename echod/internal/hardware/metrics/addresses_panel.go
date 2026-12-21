@@ -5,6 +5,7 @@ package metrics
 import (
 	"bufio"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -24,7 +25,8 @@ var netPath = layout.StateDir + "/net"
 
 type iface struct {
 	net.Interface
-	addrs []net.IP
+	addrs    []net.IP
+	prefixes []netip.Prefix
 }
 
 func readInterfaces() []iface {
@@ -51,6 +53,18 @@ func readInterfaces() []iface {
 		for _, a := range fields[4:] {
 			if ip, _, err := net.ParseCIDR(a); err == nil {
 				i.addrs = append(i.addrs, ip)
+			}
+			if p, err := netip.ParsePrefix(a); err == nil {
+				ip := p.Addr().Unmap()
+				bits := p.Bits()
+				if p.Addr().Is4In6() && bits >= 96 {
+					bits -= 96
+				}
+				if bits > 0 && !(ip.Is4() && bits < 8) && !(ip.Is6() && bits < 16) {
+					if mp, err := ip.Prefix(bits); err == nil {
+						i.prefixes = append(i.prefixes, mp)
+					}
+				}
 			}
 		}
 		out = append(out, i)
@@ -97,6 +111,17 @@ func OwnAddresses() []net.IP {
 		ips = append(ips, i.addrs...)
 	}
 	return ips
+}
+
+// OwnPrefixes is every on-link subnet prefix the app last reported on any interface (including
+// global IPv6 LAN prefixes), for netguard.LocalPrefixes on Android 11+ where net.InterfaceAddrs
+// returns nothing.
+func OwnPrefixes() []netip.Prefix {
+	var out []netip.Prefix
+	for _, i := range readInterfaces() {
+		out = append(out, i.prefixes...)
+	}
+	return out
 }
 
 // tethered is whether an interface is Android's USB tethering link (rndis0, usb0): it reaches only the
