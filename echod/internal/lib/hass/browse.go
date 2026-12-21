@@ -60,18 +60,22 @@ func (c *Client) wsOpen(ctx context.Context) (*wsSession, error) {
 	// failing once those thirty were up.
 	caller, _ := ctx.Deadline()
 	// The dial and the handshake get their own thirty seconds, or the caller's if that is shorter.
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	dialCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	dl, _ := ctx.Deadline()
+	dl, _ := dialCtx.Deadline()
 
 	url := "ws" + strings.TrimPrefix(acc.URL, "http") + "/api/websocket"
-	conn, resp, err := websocket.DefaultDialer.DialContext(ctx, url, http.Header{})
+	conn, resp, err := websocket.DefaultDialer.DialContext(dialCtx, url, http.Header{})
 	if resp != nil && resp.Body != nil {
 		resp.Body.Close()
 	}
 	if err != nil {
 		return nil, fmt.Errorf("hass: websocket: %w", err)
 	}
+	// Interrupt blocking authentication reads/writes immediately if the caller cancels ctx.
+	stopCancel := context.AfterFunc(dialCtx, func() {
+		_ = conn.Close()
+	})
 	// One message from Home Assistant is read whole into memory, and any of its users or integrations
 	// can make one big (a state with a huge attribute, an event). A media browse of a large folder is
 	// the biggest that is meant, well under this.
@@ -85,23 +89,43 @@ func (c *Client) wsOpen(ctx context.Context) (*wsSession, error) {
 		Message string `json:"message"`
 	}
 	if err := conn.ReadJSON(&hello); err != nil {
+		stopCancel()
 		conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if err := conn.WriteJSON(map[string]string{"type": "auth", "access_token": acc.Token}); err != nil {
+		stopCancel()
 		conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if err := conn.ReadJSON(&hello); err != nil {
+		stopCancel()
 		conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
 	}
 	if hello.Type == "auth_ok" || hello.Type == "auth_invalid" {
 		c.heard(acc.Token, hello.Type == "auth_ok")
 	}
 	if hello.Type != "auth_ok" {
+		stopCancel()
 		conn.Close()
 		return nil, fmt.Errorf("hass: websocket auth: %s %s", hello.Type, hello.Message)
+	}
+	if !stopCancel() || ctx.Err() != nil {
+		conn.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, dialCtx.Err()
 	}
 	return &wsSession{conn: conn, deadline: caller, acc: acc}, nil
 }

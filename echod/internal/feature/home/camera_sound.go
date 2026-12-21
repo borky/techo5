@@ -140,11 +140,14 @@ func parseCameraSound(arg string, def bool) cameraAudio {
 // belongs to which view, what a tap does to it, and when one is asked for again, are all decisions about
 // tokens rather than about audio.
 type overPlayer struct {
-	Ask     func() media.OverToken
-	State   func(media.OverToken) media.OverState
-	Mute    func(media.OverToken, bool)
-	Stop    func(media.OverToken)
+	Ask   func() media.OverToken
+	State func(media.OverToken) media.OverState
+	Mute  func(media.OverToken, bool)
+	Stop  func(media.OverToken)
+	// Drop marks an ask dropped while retaining it briefly so an already-sent HA URL is discarded;
+	// Discard removes a local-only ask immediately when no HA call was issued for it yet.
 	Drop    func(media.OverToken)
+	Discard func(media.OverToken)
 	Settled func(media.OverToken)
 
 	// Answer plays a sound made here under an ask's token (media.AnswerOver); nil where there is none.
@@ -160,7 +163,20 @@ var over = overPlayer{
 	Mute:    func(t media.OverToken, on bool) { media.Get().MuteOver(t, on) },
 	Stop:    func(t media.OverToken) { media.Get().StopOver(t) },
 	Drop:    func(t media.OverToken) { media.Get().ForgetOverNext(t) },
+	Discard: func(t media.OverToken) { media.Get().DiscardOverNext(t) },
 	Settled: func(t media.OverToken) { media.Get().OverSettled(t) },
+}
+
+// discardLocal drops an ask for which no Home Assistant service call was ever issued. When Discard
+// is wired (production media.Player), the slot is removed immediately so it cannot consume a fast
+// fallback URL belonging to a renewed ask right behind it.
+func discardLocal(env soundEnv, t media.OverToken) {
+	if env.player.Discard != nil {
+		env.player.Discard(t)
+		return
+	}
+	env.player.Drop(t)
+	env.player.Settled(t)
 }
 
 // soundEnv is what a view's sound needs from the rest of the program, taken once when the work starts.
@@ -187,26 +203,35 @@ func thisDevice() soundEnv {
 // — the service is answered only once the stream has been set up and sent — and a url that arrives with
 // no ask of its own would be played as a track, over the music it was meant to be heard over.
 func (f *Feature) startCameraSound(entity string, env soundEnv) {
+	f.startCameraSoundFor(entity, 0, env)
+}
+
+func (f *Feature) startCameraSoundFor(entity string, gen uint64, env soundEnv) {
 	if entity == LocalCamera {
 		// The device's own camera has no audio to play, and it is not a Home Assistant camera to ask
 		// about.
 		return
 	}
-	token := env.player.Ask()
 	f.mu.Lock()
-	f.camSound, f.camOver = entity, token
+	if gen != 0 && (!f.viewIsUp(entity) || f.cam.gen != gen) {
+		f.mu.Unlock()
+		return
+	}
+	token := env.player.Ask()
 	muted := f.camMuted
-	f.mu.Unlock()
-
-	// A view asked for muted is silenced before its call is made, so not a moment of it is heard: the
-	// stream arrives and is read and thrown away, exactly as a tap on Mute leaves it, and a tap on
-	// Unmute brings in this same request.
 	if muted {
+		// Mute before publishing f.camOver so a concurrent toggle cannot be overwritten.
 		env.player.Mute(token, true)
 	}
-
+	prevOver := f.camOver
+	f.camSound, f.camOver, f.camSoundGen, f.camWebRTCOver = entity, token, f.cam.gen, 0
 	f.spawn(func() { f.watchCameraSound(entity, token, env) })
 	f.spawn(func() { f.askCameraSound(entity, token, env) })
+	f.mu.Unlock()
+
+	if prevOver != 0 {
+		env.player.Stop(prevOver)
+	}
 }
 
 // playStream is the call that asks Home Assistant for a camera's stream on this device. It is a variable
@@ -233,28 +258,28 @@ func (f *Feature) askCameraSound(entity string, token media.OverToken, env sound
 	// nothing: a stream with no sound in it, or one that cannot be read, would otherwise leave the view
 	// silent where camera.play_stream had sound.
 	if env.player.Answer != nil {
-		ways := soundSources(entity)
-		for i, open := range ways {
+		tried := 0
+		tryLocal := func(open func(context.Context) (io.ReadCloser, error), way int, webrtcSlot *webrtcAudioSlot) (finished bool) {
+			tried++
 			if !f.cameraSoundMine(entity, token) {
 				// The view ended, or gave its sound up, while an earlier way was tried: nothing more is
 				// started for it, not Home Assistant's stream nor its call.
-				env.player.Drop(token)
-				env.player.Settled(token)
-				return
+				discardLocal(env, token)
+				return true
 			}
 			// The ask as it is now, copied: what watches it can still be looking as startSound returns,
 			// while token is given a fresh ask below.
 			asked := token
 			src, why := startSound(open, func() bool { return f.cameraSoundMine(entity, asked) }, env.poll)
 			if src == nil {
-				slog.Info("camera sound: none this way, trying the next", "entity", entity, "way", i+1, "why", why)
-				continue
+				slog.Info("camera sound: none this way, trying the next", "entity", entity, "way", way, "why", why)
+				return false
 			}
 			// Starting it can take as long as an ask waits (media's overAskFor), and the view can end or
 			// give its sound up meanwhile: it is played under a fresh ask, or not at all.
 			if token = f.renewAsk(entity, token, env); token == 0 {
 				src.Close()
-				return
+				return true
 			}
 			// The player's context ending is the sound being over: silenced, or a read that brought nothing
 			// for its stall time. Closing it then ends its decoder, which a read blocked on it waits for.
@@ -263,23 +288,56 @@ func (f *Feature) askCameraSound(entity string, token media.OverToken, env sound
 				return src, nil
 			}
 			if env.player.Answer(token, answer) {
-				slog.Info("camera sound on, decoded here", "entity", entity, "way", i+1)
+				slog.Info("camera sound on, decoded here", "entity", entity, "way", way)
 				env.player.Settled(token)
 				f.spawn(func() { f.closeWhenOver(entity, token, src, env) })
-				return
+				if webrtcSlot != nil {
+					f.acceptWebRTCSound(entity, token, webrtcSlot)
+				}
+				return true
 			}
 			src.Close()
-			break
+			return true
 		}
-		if len(ways) > 0 {
-			// That took a while: Home Assistant's call gets an ask that stands for the whole of it, so that
-			// its url is not let through as a track.
+
+		// Try active WebRTC in-band audio FIRST before evaluating legacy soundSources (which may
+		// invoke an HA state HTTP lookup on the fallback path).
+		if op, slot := f.webrtcSoundOpener(entity); op != nil {
+			if tryLocal(op, 1, slot) {
+				return
+			}
+		}
+		if !f.cameraSoundMine(entity, token) {
+			discardLocal(env, token)
+			return
+		}
+		ways := soundSources(entity)
+		for i, open := range ways {
+			if tryLocal(open, i+1, nil) {
+				return
+			}
+		}
+		if tried > 0 {
+			// Local probing can take seconds: Home Assistant's call gets a fresh ask so its URL is
+			// not let through as a track, while the abandoned local-only ask is discarded immediately
+			// so it cannot consume a fast camera.play_stream response.
 			if token = f.renewAsk(entity, token, env); token == 0 {
 				return
 			}
 		}
 	}
-	err := env.call(entity, speakerEntity())
+	if !f.cameraSoundMine(entity, token) {
+		discardLocal(env, token)
+		return
+	}
+	// Resolve speakerEntity() BEFORE the final ownership check so a dismissal arriving during a
+	// blocking HA speaker lookup never dispatches camera.play_stream.
+	speaker := speakerEntity()
+	if !f.cameraSoundMine(entity, token) {
+		discardLocal(env, token)
+		return
+	}
+	err := env.call(entity, speaker)
 	if err != nil {
 		// A stream can be on its way even when the call that started it fails: the service is answered
 		// only once the stream has been sent, so a slow one times out with the sound already playing. A
@@ -362,7 +420,7 @@ func (f *Feature) ToggleCameraSound() {
 	// sound again, and it is wanted, so the request is not a muted one.
 	f.camMuted = false
 	token = env.player.Ask()
-	f.camOver = token
+	f.camOver, f.camWebRTCOver = token, 0
 	f.spawn(func() { f.watchCameraSound(entity, token, env) })
 	f.mu.Unlock()
 
@@ -378,18 +436,15 @@ func (f *Feature) askAgain(entity string, watched media.OverToken, env soundEnv)
 	// finding its sound taken and asking for it again, and asking anyway would put two requests out for one
 	// control — the second url with no ask of its own, played as a track.
 	f.mu.Lock()
-	if f.camSound != entity || f.camOver != watched {
+	if f.camSound != entity || f.camOver != watched || !f.viewIsUp(entity) || f.cam.gen != f.camSoundGen {
 		f.mu.Unlock()
 		return 0
 	}
 	token := env.player.Ask()
-	f.camOver = token
 	muted := f.camMuted
-	f.mu.Unlock()
-
-	// A sound silenced from the screen is asked for again silenced, and kept connected: it is asked for so
-	// that it is there to bring back, not so that it starts talking after an announcement.
 	env.player.Mute(token, muted)
+	f.camOver, f.camWebRTCOver = token, 0
+	f.mu.Unlock()
 
 	slog.Info("camera sound asked for again after it was taken", "entity", entity, "silenced", muted)
 	f.spawn(func() { f.askCameraSound(entity, token, env) })
@@ -400,15 +455,24 @@ func (f *Feature) askAgain(entity string, watched media.OverToken, env soundEnv)
 func (f *Feature) cameraViewUp(entity string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.cam.Entity == entity && time.Now().Before(f.cam.Until)
+	return f.viewIsUp(entity)
 }
 
-// cameraSoundMine is whether the view's sound is still the one this request was made for: the view has
-// not given its sound up, and no newer request has taken its place.
-func (f *Feature) cameraSoundMine(entity string, token media.OverToken) bool {
+// checkCameraSound atomically evaluates token ownership and active view/generation liveness under
+// one lock so dismissal between checks can never leave a watcher exiting without stopping audio.
+func (f *Feature) checkCameraSound(entity string, token media.OverToken) (mine, viewUp bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.camSound == entity && f.camOver == token
+	mine = f.camSound == entity && f.camOver == token
+	viewUp = f.viewIsUp(entity) && f.cam.gen == f.camSoundGen
+	return mine, viewUp
+}
+
+// cameraSoundMine is whether the view's sound is still the one this request was made for and its
+// camera view generation is still active: dismissed or replaced views never launch fallback audio.
+func (f *Feature) cameraSoundMine(entity string, token media.OverToken) bool {
+	mine, viewUp := f.checkCameraSound(entity, token)
+	return mine && viewUp
 }
 
 // cameraSoundOff is the view being over: its sound goes with it, and the view forgets it had one, so the
@@ -418,7 +482,7 @@ func (f *Feature) cameraSoundOff(entity string, token media.OverToken, env sound
 	env.player.Stop(token)
 	f.mu.Lock()
 	if f.camSound == entity && f.camOver == token {
-		f.camSound, f.camOver = "", 0
+		f.camSound, f.camOver, f.camSoundGen, f.camWebRTCOver = "", 0, 0, 0
 	}
 	f.mu.Unlock()
 }
@@ -433,13 +497,14 @@ func (f *Feature) watchCameraSound(entity string, token media.OverToken, env sou
 	for {
 		time.Sleep(env.poll)
 
-		if !f.cameraViewUp(entity) {
-			// The view is over, whoever has the screen now: this sound goes with it.
+		mine, viewUp := f.checkCameraSound(entity, token)
+		if !mine {
+			return // already stopped, or replaced by a newer request/view
+		}
+		if !viewUp {
+			// The view ended (or moved to a newer generation) while this token was still active.
 			f.cameraSoundOff(entity, token, env)
 			return
-		}
-		if !f.cameraSoundMine(entity, token) {
-			return // the view is up, but this request has been given up on or replaced
 		}
 		if env.player.State(token) == media.OverTaken {
 			// A reply or an announcement claimed the speaker, so the sound went with it. The view still
@@ -459,21 +524,57 @@ func (f *Feature) watchCameraSound(entity string, token media.OverToken, env sou
 // asked for it anew.
 func (f *Feature) renewAsk(entity string, old media.OverToken, env soundEnv) media.OverToken {
 	f.mu.Lock()
-	if f.camSound != entity || f.camOver != old {
+	if f.camSound != entity || f.camOver != old || !f.viewIsUp(entity) || f.cam.gen != f.camSoundGen {
 		f.mu.Unlock()
-		env.player.Drop(old)
-		env.player.Settled(old)
+		discardLocal(env, old)
 		return 0
 	}
 	token := env.player.Ask()
-	f.camOver = token
 	muted := f.camMuted
+	env.player.Mute(token, muted)
+	f.camOver, f.camWebRTCOver = token, 0
 	f.spawn(func() { f.watchCameraSound(entity, token, env) })
 	f.mu.Unlock()
-	env.player.Drop(old)
-	env.player.Settled(old)
-	env.player.Mute(token, muted)
+	discardLocal(env, old)
 	return token
+}
+
+// recoverWebRTCSoundSlot initiates an exactly-once fallback audio request (preserving muted state)
+// when an accepted WebRTC audio hub or session drops while its camera view is still active.
+// Dismissed, replaced, or already-preempted views are left untouched.
+func (f *Feature) recoverWebRTCSoundSlot(slot *webrtcAudioSlot) {
+	if slot == nil {
+		return
+	}
+	env := thisDevice()
+	f.mu.Lock()
+	if slot.recovered || !f.viewIsUp(slot.entity) || f.cam.gen != slot.gen ||
+		f.camSound != slot.entity || f.camSoundGen != slot.gen || f.camOver == 0 ||
+		f.camOver != slot.token || f.camOver != f.camWebRTCOver {
+		f.mu.Unlock()
+		return
+	}
+	old := f.camOver
+	if env.player.State(old) == media.OverTaken {
+		// Preempted by TTS/announcement: watchCameraSound handles askAgain.
+		slot.recovered = true
+		f.camWebRTCOver = 0
+		f.mu.Unlock()
+		return
+	}
+	slot.recovered = true
+	f.camWebRTCOver = 0
+	token := env.player.Ask()
+	muted := f.camMuted
+	// Apply captured mute state BEFORE publishing f.camOver so a concurrent toggle is never overwritten.
+	env.player.Mute(token, muted)
+	f.camOver = token
+	f.spawn(func() { f.watchCameraSound(slot.entity, token, env) })
+	f.mu.Unlock()
+
+	env.player.Stop(old)
+	slog.Info("camera sound switching to fallback after webrtc loss", "entity", slot.entity, "silenced", muted)
+	f.spawn(func() { f.askCameraSound(slot.entity, token, env) })
 }
 
 // closeWhenOver closes a sound made here once the ask it answered is over, which ends its decoder. The

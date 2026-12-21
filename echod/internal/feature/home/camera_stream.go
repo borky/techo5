@@ -48,13 +48,16 @@ var shapeWait = 5 * time.Second
 // viewPoll is how often a stream looks to see whether its view is still up.
 var viewPoll = 500 * time.Millisecond
 
-// cameraStreamURL is Home Assistant's HLS playlist for entity, and canStream whether it says it can
-// stream it; variables for the tests.
+// cameraStreamURL is Home Assistant's HLS playlist for entity, canStream whether it says it can
+// stream it, and cameraNV12 whether the GPU NV12 camera stream path is ready; variables for tests.
 var (
 	cameraStreamURL = func(ctx context.Context, entity string) (string, error) {
 		return hass.Get().CameraStream(ctx, entity)
 	}
-	canStream = haCanStream
+	canStream      = haCanStream
+	cameraNV12     = video.CameraNV12Ready
+	videoInstalled = video.Installed
+	cameraSnapshot = func(f *Feature, entity string) (*image.RGBA, error) { return f.snapshot(entity) }
 )
 
 // failedStreams is when each camera's stream last failed.
@@ -84,11 +87,13 @@ func streamFailedLately(entity string) bool {
 // streamFrames shows entity's live stream while its view gen is up, for a view put up with Live camera
 // video on. It reports whether the view was seen to its end that way; false leaves it to snapshots, from
 // wherever the stream got to.
-func (f *Feature) streamFrames(ctx context.Context, entity string, gen uint64) bool {
-	if isReolink(entity) || !cameraStreamHere || !video.Installed() || streamFailedLately(entity) {
+func (f *Feature) streamFrames(ctx context.Context, entity string, gen uint64, wantAudio bool, audioSlot *webrtcAudioSlot) bool {
+	if isReolink(entity) || !cameraStreamHere || !videoInstalled() {
+		f.clearWebRTCAudioSlot(audioSlot)
 		return false
 	}
-	picAddr, user, pass, rtsp := pictureAddress(entity)
+	picAddr, user, pass, hasConfiguredRTSP := pictureAddress(entity)
+	rtsp := hasConfiguredRTSP
 	hls := false
 	if isGo2RTC(entity) {
 		// go2rtc serves every stream on RTSP, with no camera's login: that address, and nothing else,
@@ -99,7 +104,10 @@ func (f *Feature) streamFrames(ctx context.Context, entity string, gen uint64) b
 		hls = canStream(entity)
 	}
 	rtsp = rtsp && video.CanRTSP()
-	if !rtsp && !hls {
+	legacyBlocked := streamFailedLately(entity)
+	webrtcEligible := !isGo2RTC(entity) && !hasConfiguredRTSP && hls && webrtcSupported && !webrtcFailedLately(entity)
+	if !webrtcEligible && (legacyBlocked || (!rtsp && !hls)) {
+		f.clearWebRTCAudioSlot(audioSlot)
 		return false
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -119,7 +127,7 @@ func (f *Feature) streamFrames(ctx context.Context, entity string, gen uint64) b
 	f.spawn(func() {
 		told := false
 		for !streaming.Load() && f.viewUp(ctx, entity, gen) {
-			frame, err := f.snapshot(entity)
+			frame, err := cameraSnapshot(f, entity)
 			if streaming.Load() {
 				return
 			}
@@ -132,16 +140,47 @@ func (f *Feature) streamFrames(ctx context.Context, entity string, gen uint64) b
 				shape <- frame.Bounds().Size()
 				told = true
 			}
-			f.showFrame(entity, gen, frame, nil)
+			f.showStartupFrame(entity, gen, frame, &streaming)
 		}
 	})
+
+	// Native Home Assistant WebRTC first for eligible HA camera entities (when no direct RTSP
+	// address is configured): sub-second startup feeding our existing NV12/RGBA pipeline, with
+	// automatic clean fallback to HLS (without tainting HLS cooldown) if unavailable or timed out.
+	var (
+		gotShape     bool
+		learnedShape image.Point
+	)
+	if webrtcEligible {
+		var done, shown bool
+		done, shown, gotShape, learnedShape = f.tryWebRTCStream(ctx, entity, gen, shape, wantAudio, audioSlot, &streaming)
+		if done {
+			return true
+		}
+		if shown {
+			return false
+		}
+		if !f.viewUp(ctx, entity, gen) {
+			return true
+		}
+	} else {
+		f.clearWebRTCAudioSlot(audioSlot)
+	}
+	if legacyBlocked || (!rtsp && !hls) {
+		return false
+	}
+
 	w, h := cameraFrameSize()
-	select {
-	case p := <-shape:
-		w, h = p.X, p.Y
-	case <-time.After(shapeWait):
-	case <-ctx.Done():
-		return true
+	if gotShape {
+		w, h = learnedShape.X, learnedShape.Y
+	} else {
+		select {
+		case p := <-shape:
+			w, h = p.X, p.Y
+		case <-time.After(shapeWait):
+		case <-ctx.Done():
+			return true
+		}
 	}
 	if !f.viewUp(ctx, entity, gen) {
 		return true // it ended while the stream waited for its shape: no decoder for a view that is gone
@@ -150,14 +189,34 @@ func (f *Feature) streamFrames(ctx context.Context, entity string, gen uint64) b
 
 	// The camera's own address first, given for its picture: live, where Home Assistant's HLS of it is
 	// a keyframe interval and more behind. If it cannot be read, or brings no picture, HLS.
+	covering := CameraFit() == "fill"
 	if rtsp {
-		open := video.OpenCameraRTSP
-		if CameraFit() == "fill" {
-			open = video.OpenCameraRTSPCovering
+		var done, shown bool
+		var opened bool
+		if cameraNV12() {
+			if camNV, err := video.OpenCameraRTSPNV12(ctx, picAddr, user, pass, w, h, covering); err == nil {
+				done, shown = f.showStreamNV12(ctx, entity, gen, camNV, "rtsp", &streaming)
+				if done || shown {
+					opened = true
+				} else {
+					slog.Info("camera: nv12 rtsp brought no picture, retrying rgba", "entity", entity)
+				}
+			}
 		}
-		cam, err := open(ctx, picAddr, user, pass, w, h)
-		if err == nil {
-			done, shown := f.showStream(ctx, entity, gen, cam, w, h, "rtsp", &streaming)
+		if !opened && f.viewUp(ctx, entity, gen) {
+			open := video.OpenCameraRTSP
+			if covering {
+				open = video.OpenCameraRTSPCovering
+			}
+			cam, err := open(ctx, picAddr, user, pass, w, h)
+			if err == nil {
+				opened = true
+				done, shown = f.showStream(ctx, entity, gen, cam, w, h, "rtsp", &streaming)
+			} else {
+				slog.Info("camera: its address not opened, trying Home Assistant's stream", "entity", entity, "err", err)
+			}
+		}
+		if opened {
 			if done {
 				return true
 			}
@@ -166,8 +225,6 @@ func (f *Feature) streamFrames(ctx context.Context, entity string, gen uint64) b
 				return false
 			}
 			slog.Info("camera: no picture from its address, trying Home Assistant's stream", "entity", entity)
-		} else {
-			slog.Info("camera: its address not opened, trying Home Assistant's stream", "entity", entity, "err", err)
 		}
 		if !hls {
 			streamFailed(ctx, entity)
@@ -183,8 +240,24 @@ func (f *Feature) streamFrames(ctx context.Context, entity string, gen uint64) b
 		streamFailed(ctx, entity)
 		return false
 	}
+	if cameraNV12() {
+		if camNV, err := video.OpenCameraNV12(ctx, url, w, h, covering); err == nil {
+			done, shown := f.showStreamNV12(ctx, entity, gen, camNV, "hls", &streaming)
+			if done {
+				return true
+			}
+			if shown {
+				streamFailed(ctx, entity)
+				return false
+			}
+			if !f.viewUp(ctx, entity, gen) {
+				return true
+			}
+			slog.Info("camera: nv12 hls brought no picture, retrying rgba", "entity", entity)
+		}
+	}
 	openHLS := video.OpenCamera
-	if CameraFit() == "fill" {
+	if covering {
 		openHLS = video.OpenCameraCovering
 	}
 	cam, err := openHLS(ctx, url, w, h)
@@ -200,15 +273,79 @@ func (f *Feature) streamFrames(ctx context.Context, entity string, gen uint64) b
 	return done
 }
 
+// showStreamNV12 publishes zero-copy GPU NV12 frames directly from the decoder's leased persistent
+// shared memfd ring. On stream failure while the view is still open, it converts the final valid
+// frame to a stale RGBA fallback and publishes it atomically BEFORE closing the ring slots.
+func (f *Feature) showStreamNV12(ctx context.Context, entity string, gen uint64, cam *video.CameraNV12, how string, streaming *atomic.Bool) (done, shown bool) {
+	return f.showStreamNV12WithStart(ctx, entity, gen, cam, how, streaming, streamStart, nil)
+}
+
+func (f *Feature) showStreamNV12WithStart(ctx context.Context, entity string, gen uint64, cam *video.CameraNV12, how string, streaming *atomic.Bool, startWait time.Duration, onFirstFrame func()) (done, shown bool) {
+	var lastFr *video.CameraNV12Frame
+	var failErr error
+	defer func() {
+		var fallback *image.RGBA
+		if failErr != nil && lastFr != nil {
+			lastFr.ReadPix(func(pix []byte) {
+				fallback = video.NV12ToRGBA(pix, lastFr.BufW, lastFr.BufH, lastFr.CropW, lastFr.CropH,
+					lastFr.BT709, lastFr.FullRange, lastFr.DispW, lastFr.DispH)
+			})
+		}
+		f.endNV12Stream(entity, gen, fallback, failErr)
+		cam.Close()
+	}()
+	began, frames := time.Now(), 0
+	wait := startWait
+	if wait <= 0 {
+		wait = streamStart
+	}
+	for f.viewUp(ctx, entity, gen) {
+		fr, err := cam.Next(wait)
+		if err != nil {
+			if !f.viewUp(ctx, entity, gen) {
+				break
+			}
+			slog.Warn("camera: stream ended", "entity", entity, "from", how, "frames", frames, "err", err)
+			if frames > 0 {
+				failErr = err
+			}
+			return false, frames > 0
+		}
+		if frames == 0 {
+			streaming.Store(true)
+			if onFirstFrame != nil {
+				onFirstFrame()
+			}
+			slog.Info("camera: streaming", "entity", entity, "from", how, "nv12", true,
+				"size", fmt.Sprintf("%dx%d", fr.CropW, fr.CropH),
+				"first frame in", time.Since(began).Round(100*time.Millisecond))
+		}
+		frames++
+		lastFr = fr
+		wait = streamStall
+		f.showNV12Frame(entity, gen, fr)
+	}
+	slog.Info("camera: stream closed", "entity", entity, "nv12", true, "frames", frames,
+		"for", time.Since(began).Round(time.Second))
+	return true, frames > 0
+}
+
 // showStream shows a stream's frames while view gen is up. done is whether the view was seen to its
 // end; shown whether any frame came, which tells a stream that never started from one that stalled.
 func (f *Feature) showStream(ctx context.Context, entity string, gen uint64, cam *video.Camera, w, h int, how string, streaming *atomic.Bool) (done, shown bool) {
+	return f.showStreamWithStart(ctx, entity, gen, cam, w, h, how, streaming, streamStart, nil)
+}
+
+func (f *Feature) showStreamWithStart(ctx context.Context, entity string, gen uint64, cam *video.Camera, w, h int, how string, streaming *atomic.Bool, startWait time.Duration, onFirstFrame func()) (done, shown bool) {
 	defer cam.Close()
 	began, frames := time.Now(), 0
 	// The view's picture: each frame is copied into it from the decoder's (which the next frame is
 	// read into) while the screen is kept from reading it (ReadFrame), one picture for the whole stream.
 	pic := image.NewRGBA(image.Rect(0, 0, w, h))
-	wait := streamStart
+	wait := startWait
+	if wait <= 0 {
+		wait = streamStart
+	}
 	for f.viewUp(ctx, entity, gen) {
 		frame, err := cam.Next(wait)
 		if err != nil {
@@ -220,6 +357,9 @@ func (f *Feature) showStream(ctx context.Context, entity string, gen uint64, cam
 		}
 		if frames == 0 {
 			streaming.Store(true)
+			if onFirstFrame != nil {
+				onFirstFrame()
+			}
 			slog.Info("camera: streaming", "entity", entity, "from", how, "size", fmt.Sprintf("%dx%d", w, h),
 				"first frame in", time.Since(began).Round(100*time.Millisecond))
 		}
@@ -231,7 +371,7 @@ func (f *Feature) showStream(ctx context.Context, entity string, gen uint64, cam
 		frameMu.Lock()
 		copy(pic.Pix, frame.Pix)
 		frameMu.Unlock()
-		f.showFrame(entity, gen, pic, nil)
+		f.showStreamRGBAFrame(entity, gen, pic)
 	}
 	slog.Info("camera: stream closed", "entity", entity, "frames", frames,
 		"for", time.Since(began).Round(time.Second))

@@ -246,11 +246,14 @@ type Feature struct {
 	nowSourceTxt, nowTitleTxt, nowArtistTxt, nowAlbumTxt, nowStateTxt *esphome.TextSensor
 	nowPoke                                                           chan struct{}
 
-	camSound      string
-	camOver       media.OverToken
-	camMuted      bool
-	cameraSoundSw *esphome.Switch
-	cameraLiveSw  *esphome.Switch
+	camSound       string
+	camOver        media.OverToken
+	camSoundGen    uint64
+	camMuted       bool
+	camWebRTCAudio *webrtcAudioSlot
+	camWebRTCOver  media.OverToken
+	cameraSoundSw  *esphome.Switch
+	cameraLiveSw   *esphome.Switch
 
 	// slideshowSel picks the display mode, slideshowOverlaySel the screensaver's clock/date size,
 	// slideshowIdleNum the screensaver's idle wait; slideshow is the fetch state. See slideshow.go.

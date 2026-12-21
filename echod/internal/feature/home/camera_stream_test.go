@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
 )
 
 // A camera with a stream is heard from it: its ask is answered here, and Home Assistant is not asked to
@@ -214,5 +215,50 @@ func TestAFrameShowsOnlyInTheViewItWasFetchedFor(t *testing.T) {
 	cancel()
 	if f.viewUp(ctx, "camera.porch", 2) {
 		t.Error("a view whose fetching was called off still counts as up")
+	}
+}
+
+// Publishing NV12 drops any obsolete startup snapshot, and stream failure atomically preserves
+// the final decoded frame as stale RGBA with Error set, FrameSeq incremented, and Changed emitted.
+func TestNV12FailurePreservesFinalFrameAsStaleNotOldSnapshot(t *testing.T) {
+	f := &Feature{}
+	var emits atomic.Int32
+	unsub := f.Changed.Listen(func(struct{}) { emits.Add(1) })
+	defer unsub()
+
+	f.cam = CameraView{Entity: "camera.porch", Until: time.Now().Add(time.Minute), span: time.Minute, gen: 3}
+	var streaming atomic.Bool
+	oldSnap := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	f.showStartupFrame("camera.porch", 3, oldSnap, &streaming)
+	if f.cam.Frame != oldSnap || f.cam.FrameSeq != 1 {
+		t.Fatalf("startup snapshot setup unexpected: frame=%v seq=%d", f.cam.Frame, f.cam.FrameSeq)
+	}
+
+	nv := &video.CameraNV12Frame{BufW: 16, BufH: 8, CropW: 16, CropH: 8, DispW: 16, DispH: 8}
+	f.showNV12Frame("camera.porch", 3, nv)
+	if f.cam.NV12 != nv || f.cam.Frame != nil || f.cam.FrameSeq != 2 {
+		t.Fatalf("showNV12Frame did not clear startup snapshot: frame=%v nv12=%v seq=%d", f.cam.Frame, f.cam.NV12, f.cam.FrameSeq)
+	}
+	// A delayed startup snapshot arriving after NV12 started (even if streaming flag raced) MUST be dropped.
+	lateSnap := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	f.showStartupFrame("camera.porch", 3, lateSnap, &streaming)
+	if f.cam.NV12 != nv || f.cam.Frame != nil {
+		t.Fatalf("delayed startup snapshot overwrote live NV12 frame: frame=%v nv12=%v", f.cam.Frame, f.cam.NV12)
+	}
+
+	emitsBefore := emits.Load()
+	finalRGBA := image.NewRGBA(image.Rect(0, 0, 16, 8))
+	f.endNV12Stream("camera.porch", 3, finalRGBA, errors.New("stream stalled"))
+	if f.cam.NV12 != nil || f.cam.Frame != finalRGBA || f.cam.Frame == oldSnap {
+		t.Fatalf("endNV12Stream frame=%v nv12=%v, want preserved finalRGBA (not oldSnap)", f.cam.Frame, f.cam.NV12)
+	}
+	if f.cam.Error == "" || f.cam.FrameSeq != 3 || emits.Load() <= emitsBefore {
+		t.Fatalf("endNV12Stream did not mark stale/bump seq/emit: err=%q seq=%d emits=%d->%d",
+			f.cam.Error, f.cam.FrameSeq, emitsBefore, emits.Load())
+	}
+	// Even after stream failure, a delayed startup snapshot MUST NOT overwrite the preserved final frame or clear its stale Error.
+	f.showStartupFrame("camera.porch", 3, lateSnap, &streaming)
+	if f.cam.Frame != finalRGBA || f.cam.Error == "" {
+		t.Fatalf("delayed startup snapshot overwrote stale final frame: frame=%v err=%q", f.cam.Frame, f.cam.Error)
 	}
 }

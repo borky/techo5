@@ -8,12 +8,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	esphome "github.com/ygelfand/go-esphome-device"
 	xdraw "golang.org/x/image/draw"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/video"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/camera"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/picscale"
@@ -48,10 +50,12 @@ func (f *Feature) spawn(fn func()) {
 
 // CameraView is what the screen shows.
 type CameraView struct {
-	Entity string
-	Name   string
-	Until  time.Time
-	Frame  *image.RGBA // the latest frame, scaled to fit; nil until the first arrives
+	Entity   string
+	Name     string
+	Until    time.Time
+	Frame    *image.RGBA            // the latest frame, scaled to fit; nil until the first arrives
+	NV12     *video.CameraNV12Frame // latest zero-copy GPU NV12 live stream frame, when active
+	FrameSeq uint64                 // monotonic counter bumped whenever Frame or NV12 receives a new picture
 	// Error is why the last frame asked for did not come. With no Frame it is why there is none; with
 	// one, the picture is the last that came and no longer live, until the next clears it.
 	Error string
@@ -69,8 +73,9 @@ type CameraView struct {
 	// notification's picture over it gets a new one.
 	View uint64
 
-	span time.Duration // how long it was asked for; Until is restarted from the first frame
-	gen  uint64        // which camera view this is: frames fetched for an earlier one are not shown in it
+	span     time.Duration // how long it was asked for; Until is restarted from the first frame
+	gen      uint64        // which camera view this is: frames fetched for an earlier one are not shown in it
+	streamed bool          // true once a live stream frame has published for this view (blocks late startup snapshots)
 }
 
 // frameMu keeps a streamed camera's picture still while the screen draws it: a stream's frames are
@@ -275,6 +280,10 @@ func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound came
 			name, listed = cam.Name, true
 		}
 	}
+	live := CameraLive() // read here, not by the fetch: a test swaps the config once this returns
+	wantAudio := sound != audioOff
+	webrtcAudioEligible := canPrepareWebRTCAudio(entity, live, wantAudio)
+
 	f.mu.Lock()
 	now := time.Now()
 	fresh := f.cam.Entity != entity || now.After(f.cam.Until)
@@ -302,30 +311,36 @@ func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound came
 	if c != nil {
 		f.dropWaiting("replaced") // a newer notification's picture: one still waiting was replaced by it
 	}
-	f.cam = CameraView{Entity: entity, Name: name, Until: until, Frame: f.cam.Frame, Caption: c, OverPlain: overPlain, span: d, View: view, gen: f.cam.gen}
+	f.cam = CameraView{Entity: entity, Name: name, Until: until, Frame: f.cam.Frame, NV12: f.cam.NV12, FrameSeq: f.cam.FrameSeq, Caption: c, OverPlain: overPlain, span: d, View: view, gen: f.cam.gen, streamed: f.cam.streamed}
 	var ctx context.Context
+	var audioSlot *webrtcAudioSlot
 	if fresh {
 		f.cam.Frame = nil
+		f.cam.NV12 = nil
+		f.cam.FrameSeq = 0
+		f.cam.streamed = false
 		// A fresh view starts audible if its sound was asked for, and silenced if it was asked for muted.
 		f.camMuted = sound == audioMuted
 		// A view of its own, ending what fetched for the one before: a camera closed while its stream
 		// was starting and opened again must not end up with two decoders.
 		ctx = f.newCameraFetch()
+		if webrtcAudioEligible {
+			audioSlot = f.registerWebRTCAudioSlotLocked(entity, f.cam.gen)
+		}
 	}
 	gen := f.cam.gen
 	f.mu.Unlock()
-	live := CameraLive() // read here, not by the fetch: a test swaps the config once this returns
-	slog.Info("camera up", "entity", entity, "for", d, "sound", fresh && sound != audioOff, "muted", fresh && sound == audioMuted)
+	slog.Info("camera up", "entity", entity, "for", d, "sound", fresh && wantAudio, "muted", fresh && sound == audioMuted)
 	if fresh {
 		if entity == LocalCamera {
 			f.spawn(func() { f.localFrames() })
 		} else {
-			f.spawn(func() { f.fetchFrames(ctx, entity, gen, live) })
+			f.spawn(func() { f.fetchFrames(ctx, entity, gen, live, wantAudio, audioSlot) })
 		}
-		if sound != audioOff && !isReolink(entity) && !isGo2RTC(entity) {
+		if wantAudio && !isReolink(entity) && !isGo2RTC(entity) {
 			// The sound is asked of Home Assistant and taken off the speaker when this view ends; a
 			// view already up keeps the sound it was started with (camera_sound.go).
-			f.spawn(func() { f.startCameraSound(entity, thisDevice()) })
+			f.spawn(func() { f.startCameraSoundFor(entity, gen, thisDevice()) })
 		}
 	}
 	if !listed && name == entity && entity != LocalCamera && !isReolink(entity) && !isGo2RTC(entity) {
@@ -432,6 +447,7 @@ func (f *Feature) stopCameraFetch() {
 		f.camCancel()
 		f.camCancel = nil
 	}
+	f.failWebRTCAudioSlotLocked()
 }
 
 // sameCaption is whether two captions are the same notification's (or both none).
@@ -511,10 +527,12 @@ func (f *Feature) viewIsUp(entity string) bool {
 
 // fetchFrames shows the camera while its view, gen, is up: its live stream where it has one and live
 // video is on (camera_stream.go), else, or once that fails, snapshots one after another.
-func (f *Feature) fetchFrames(ctx context.Context, entity string, gen uint64, live bool) {
-	if live && f.streamFrames(ctx, entity, gen) {
+func (f *Feature) fetchFrames(ctx context.Context, entity string, gen uint64, live, wantAudio bool, audioSlot *webrtcAudioSlot) {
+	defer f.clearWebRTCAudioSlot(audioSlot)
+	if live && f.streamFrames(ctx, entity, gen, wantAudio, audioSlot) {
 		return
 	}
+	f.clearWebRTCAudioSlot(audioSlot)
 	for f.viewUp(ctx, entity, gen) {
 		frame, err := f.snapshot(entity)
 		f.showFrame(entity, gen, frame, err)
@@ -547,16 +565,100 @@ func (f *Feature) showFrame(entity string, gen uint64, frame *image.RGBA, err er
 			// The time on screen counts from the first picture, not from the request: some
 			// cameras take a while to start a stream, and a view that closes as it opens
 			// is no view at all.
-			if f.cam.Frame == nil {
+			if f.cam.Frame == nil && f.cam.NV12 == nil {
 				if until := time.Now().Add(f.cam.span); until.After(f.cam.Until) {
 					f.cam.Until = until // never shorter than a hold asked for (HoldCamera)
 				}
 			}
-			f.cam.Frame, f.cam.Error = frame, ""
+			f.cam.Frame, f.cam.NV12, f.cam.Error = frame, nil, ""
+			f.cam.FrameSeq++
 		}
 	}
 	f.mu.Unlock()
 	f.Changed.Emit(struct{}{})
+}
+
+// showStartupFrame publishes an initial snapshot fetched while a live stream is starting,
+// rejecting it atomically under f.mu if the live stream has already published (or failed after
+// starting) so a delayed startup snapshot can never overwrite a live or stale stream frame.
+func (f *Feature) showStartupFrame(entity string, gen uint64, frame *image.RGBA, streaming *atomic.Bool) {
+	published := false
+	f.mu.Lock()
+	if f.viewIsUp(entity) && f.cam.gen == gen && !f.cam.streamed && (streaming == nil || !streaming.Load()) {
+		if f.cam.Frame == nil && f.cam.NV12 == nil {
+			if until := time.Now().Add(f.cam.span); until.After(f.cam.Until) {
+				f.cam.Until = until
+			}
+		}
+		f.cam.Frame, f.cam.NV12, f.cam.Error = frame, nil, ""
+		f.cam.FrameSeq++
+		published = true
+	}
+	f.mu.Unlock()
+	if published {
+		f.Changed.Emit(struct{}{})
+	}
+}
+
+// showStreamRGBAFrame publishes a decoded RGBA stream frame and latches f.cam.streamed under f.mu.
+func (f *Feature) showStreamRGBAFrame(entity string, gen uint64, frame *image.RGBA) {
+	f.mu.Lock()
+	if f.viewIsUp(entity) && f.cam.gen == gen {
+		if f.cam.Frame == nil && f.cam.NV12 == nil {
+			if until := time.Now().Add(f.cam.span); until.After(f.cam.Until) {
+				f.cam.Until = until
+			}
+		}
+		f.cam.Frame, f.cam.NV12, f.cam.Error = frame, nil, ""
+		f.cam.streamed = true
+		f.cam.FrameSeq++
+	}
+	f.mu.Unlock()
+	f.Changed.Emit(struct{}{})
+}
+
+// showNV12Frame publishes a zero-copy GPU NV12 live stream frame for view gen, dropping any
+// earlier startup snapshot and latching f.cam.streamed under f.mu so late startup snapshots
+// or stream failures can never silently resurrect an old image.
+func (f *Feature) showNV12Frame(entity string, gen uint64, nv12 *video.CameraNV12Frame) {
+	f.mu.Lock()
+	if f.viewIsUp(entity) && f.cam.gen == gen {
+		if f.cam.Frame == nil && f.cam.NV12 == nil {
+			if until := time.Now().Add(f.cam.span); until.After(f.cam.Until) {
+				f.cam.Until = until
+			}
+		}
+		f.cam.Frame, f.cam.NV12, f.cam.Error = nil, nv12, ""
+		f.cam.streamed = true
+		f.cam.FrameSeq++
+	}
+	f.mu.Unlock()
+	f.Changed.Emit(struct{}{})
+}
+
+// endNV12Stream atomically detaches NV12 on stream failure, preserving the final valid frame as
+// a stale RGBA picture (with Error set and FrameSeq incremented) so the display never flashes
+// blank or resurrects an obsolete startup snapshot before the fallback snapshot arrives.
+func (f *Feature) endNV12Stream(entity string, gen uint64, fallback *image.RGBA, err error) {
+	changed := false
+	f.mu.Lock()
+	if f.cam.gen == gen {
+		if f.viewIsUp(entity) && err != nil {
+			if fallback != nil {
+				f.cam.Frame = fallback
+			}
+			f.cam.NV12 = nil
+			f.cam.Error = cameraTrouble(entity, f.cam.Error, err)
+			f.cam.FrameSeq++
+			changed = true
+		} else {
+			f.cam.NV12 = nil
+		}
+	}
+	f.mu.Unlock()
+	if changed {
+		f.Changed.Emit(struct{}{})
+	}
 }
 
 // cameraTrouble is why entity has no picture, as the view keeps it: the error with its addresses'
@@ -606,12 +708,13 @@ func (f *Feature) localFrames() {
 			copy(shown.Pix, dst.Pix)
 			f.mu.Lock()
 			if f.viewIsUp(LocalCamera) {
-				if f.cam.Frame == nil {
+				if f.cam.Frame == nil && f.cam.NV12 == nil {
 					if until := time.Now().Add(f.cam.span); until.After(f.cam.Until) {
 						f.cam.Until = until // never shorter than a hold asked for (HoldCamera)
 					}
 				}
-				f.cam.Frame, f.cam.Error = shown, ""
+				f.cam.Frame, f.cam.NV12, f.cam.Error = shown, nil, ""
+				f.cam.FrameSeq++
 			}
 			f.mu.Unlock()
 			f.Changed.Emit(struct{}{})

@@ -163,6 +163,20 @@ func (p *Player) ForgetOverNext(t OverToken) {
 	}
 }
 
+// DiscardOverNext removes an unanswered ask immediately when no external URL request (such as
+// camera.play_stream) was ever issued for it, so its abandoned slot cannot consume and discard a
+// URL arriving for a freshly renewed ask right behind it.
+func (p *Player) DiscardOverNext(t OverToken) {
+	p.overMu.Lock()
+	defer p.overMu.Unlock()
+	for i := range p.overAsks {
+		if p.overAsks[i].token == t {
+			p.overAsks = append(p.overAsks[:i], p.overAsks[i+1:]...)
+			return
+		}
+	}
+}
+
 // OverSettled is the call that made a request having returned, whichever way it went. A request that was
 // given up on is forgotten a few seconds after that: what it was waiting for can still be just behind the
 // call, but not much, and from then on a url is likelier to be somebody's music than the sound nobody
