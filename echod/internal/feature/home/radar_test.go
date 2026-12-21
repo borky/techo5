@@ -182,4 +182,40 @@ func TestTheRadarBuildsAndReusesItsFrames(t *testing.T) {
 	if fr.count("frame5") != five || len(f.radar.view.Frames) != radarFrames {
 		t.Errorf("the retry fetched a frame it had, or has %d frames", len(f.radar.view.Frames))
 	}
+	genBefore := f.radar.view.Gen
+	if genBefore == 0 || f.radar.view.Ground == nil {
+		t.Fatalf("published radar view missing Gen (%d) or Ground (%v)", genBefore, f.radar.view.Ground)
+	}
+
+	// Moving to a new location whose frame fetch fails must NOT pair old location's rain with the
+	// new location's Ground/Origin/Places.
+	fr.mu.Lock()
+	fr.fail = "frame5"
+	fr.mu.Unlock()
+	if err := f.buildRadarAt(40, 10); err == nil {
+		t.Fatal("failed location-change radar build unexpectedly succeeded")
+	}
+	if len(f.radar.view.Frames) != 0 || f.radar.view.Ground != nil {
+		t.Fatalf("failed location change left mismatched frames=%d ground=%v", len(f.radar.view.Frames), f.radar.view.Ground)
+	}
+	fr.mu.Lock()
+	fr.fail = ""
+	fr.mu.Unlock()
+	if err := f.buildRadarAt(40, 10); err != nil {
+		t.Fatalf("recovered location change failed: %v", err)
+	}
+	if f.radar.view.Gen <= genBefore || f.radar.view.Ground == nil || len(f.radar.view.Frames) != radarFrames {
+		t.Fatalf("recovered location change did not publish atomic view: gen=%d->%d frames=%d ground=%v",
+			genBefore, f.radar.view.Gen, len(f.radar.view.Frames), f.radar.view.Ground)
+	}
+
+	// Screen resize must clear BOTH Frames and Ground and bump r.gen so an in-flight old-size fetch cannot publish.
+	prevScreen := screenSize.Load()
+	t.Cleanup(func() { screenSize.Store(prevScreen) })
+	genBeforeResize := f.radar.gen
+	f.screenSized(800, 480)
+	if f.radar.view.Ground != nil || len(f.radar.view.Frames) != 0 || f.radar.gen <= genBeforeResize {
+		t.Fatalf("screenSized left stale radar state: ground=%v frames=%d gen=%d->%d",
+			f.radar.view.Ground, len(f.radar.view.Frames), genBeforeResize, f.radar.gen)
+	}
 }

@@ -51,7 +51,7 @@ func (f *Feature) screenSized(w, h int) {
 
 	r := &f.radar
 	r.mu.Lock()
-	r.base, r.made, r.view.Frames = nil, nil, nil
+	r.base, r.made, r.view.Frames, r.view.Ground = nil, nil, nil, nil
 	r.fetched = time.Time{}
 	r.gen++ // a fetch under way is at the old size: fetch again once it is done
 	r.mu.Unlock()

@@ -65,12 +65,16 @@ var radarIndex = "https://api.rainviewer.com/public/weather-maps.json"
 // RadarFrame is one picture of the loop and when the rain was measured.
 type RadarFrame struct {
 	Image *image.RGBA
-	At    time.Time
+	// Rain is the compact premultiplied RGBA rain-only layer for GPU compositing over Ground.
+	Rain *image.RGBA
+	At   time.Time
 }
 
 // RadarView is what the radar page draws.
 type RadarView struct {
+	Gen     uint64 // monotonic generation bumped whenever matching Ground, Frames, and map metadata publish
 	Frames  []RadarFrame
+	Ground  *image.RGBA // static tinted map + satellite clouds shared across Frames
 	Loading bool
 	Problem string
 	Home    image.Point // where home is on the picture
@@ -114,6 +118,7 @@ type radarState struct {
 	base     *image.RGBA // the tinted map, for lat/lon
 	source   string      // the source the frames in made came from
 	gen      int         // bumped when the source setting changes; a fetch begun before it is stale
+	viewGen  uint64      // monotonic generation for published RadarView snapshots
 
 	// made are the frames already drawn, by their source's key for them, for the frames still current.
 	made map[string]RadarFrame
@@ -273,21 +278,28 @@ func (f *Feature) buildRadarAt(lat, lon float64) error {
 	began := time.Now()
 	var newestAfter time.Duration // how long until the newest frame was there to show
 
+	r := &f.radar
+	r.mu.Lock()
+	fetchGen := r.gen
 	radarW, radarH := radarSize()
+	r.mu.Unlock()
 	cx, cy := worldPixel(lat, lon, mapZoom)
 	x0, y0 := int(cx)-radarW/2, int(cy)-radarH/2
 
 	src, note := radarSourceFor(lat, lon)
-	r := &f.radar
 	r.mu.Lock()
+	if r.gen != fetchGen {
+		r.mu.Unlock()
+		return nil
+	}
 	base := r.base
 	if r.lat != lat || r.lon != lon || (base != nil && base.Bounds().Size() != image.Pt(radarW, radarH)) {
 		// Somewhere else, or a panel whose screen has said its size since: a new map and new frames.
-		base, r.made = nil, nil
+		base, r.made, r.view.Frames, r.view.Ground = nil, nil, nil, nil
 	}
 	if r.source != src.name {
 		// A different source: its frames replace the old ones rather than looping with them.
-		r.made, r.view.Frames = nil, nil
+		r.made, r.view.Frames, r.view.Ground = nil, nil, nil
 	}
 	r.mu.Unlock()
 	if base == nil {
@@ -302,12 +314,16 @@ func (f *Feature) buildRadarAt(lat, lon float64) error {
 		tintBase(base)
 		saveMap(lat, lon, base)
 	}
+	homePt := image.Pt(radarW/2, radarH/2)
+	credit, shortCredit := radarCredit(src, lon), src.name+" · NASA"
+	places := placesIn(x0, y0, radarW, radarH)
+	origin := image.Pt(x0, y0)
 	r.mu.Lock()
+	if r.gen != fetchGen {
+		r.mu.Unlock()
+		return nil
+	}
 	r.base, r.lat, r.lon, r.source = base, lat, lon, src.name
-	r.view.Home = image.Pt(radarW/2, radarH/2)
-	r.view.Credit, r.view.Short, r.view.Note = radarCredit(src, lon), src.name+" · NASA", note
-	r.view.Places = placesIn(x0, y0, radarW, radarH)
-	r.view.Origin = image.Pt(x0, y0)
 	r.mu.Unlock()
 
 	// The clouds change slowly next to the rain, so one picture of them sits under every frame. They
@@ -332,6 +348,23 @@ func (f *Feature) buildRadarAt(lat, lon float64) error {
 		return err
 	}
 
+	// Publish matching map metadata, Ground, and Frames atomically under r.mu ONLY if no resize
+	// or source change (r.gen) invalidated this fetch in flight.
+	publishLocked := func(frames []RadarFrame) bool {
+		if r.gen != fetchGen {
+			return false
+		}
+		r.viewGen++
+		r.view.Gen = r.viewGen
+		r.view.Frames = frames
+		r.view.Ground = ground
+		r.view.Home = homePt
+		r.view.Credit, r.view.Short, r.view.Note = credit, shortCredit, note
+		r.view.Places = places
+		r.view.Origin = origin
+		return true
+	}
+
 	// One frame: the source's radar at its zoom, turned back into dBZ and painted over the ground.
 	var fctx context.Context = ctx // the fetches' own, once they start side by side
 	scale := 1 << (mapZoom - src.zoom)
@@ -342,17 +375,25 @@ func (f *Feature) buildRadarAt(lat, lon float64) error {
 		if err != nil {
 			return RadarFrame{}, fmt.Errorf("radar: %w", err)
 		}
+		rw, rh := rain.Bounds().Dx(), rain.Bounds().Dy()
+		val, has := blurRain(reflectivity(rain, src.colors), rw, rh, radarW)
 		img := image.NewRGBA(image.Rect(0, 0, radarW, radarH))
 		draw.Draw(img, img.Bounds(), ground, image.Point{}, draw.Src)
-		paintRain(img, reflectivity(rain, src.colors), rain.Bounds().Dx(), rain.Bounds().Dy())
-		return RadarFrame{Image: img, At: p.at}, nil
+		paintRainBlurred(img, val, has, rw, rh)
+		layerW, layerH := min(rw, max(radarW/2, 1)), min(rh, max(radarH/2, 1))
+		layer := rainLayerBlurred(val, has, rw, rh, layerW, layerH)
+		return RadarFrame{Image: img, Rain: layer, At: p.at}, nil
 	}
 
 	r.mu.Lock()
+	if r.gen != fetchGen {
+		r.mu.Unlock()
+		return nil
+	}
 	made := make(map[string]RadarFrame, len(past))
 	for _, p := range past {
-		// Only frames at today's size: one built before the screen said its size may land here late.
-		if fr, ok := r.made[p.key]; ok && fr.Image.Rect.Size() == image.Pt(radarSize()) {
+		// Only frames at this fetch's size: one built before the screen said its size may land here late.
+		if fr, ok := r.made[p.key]; ok && fr.Image.Rect.Size() == image.Pt(radarW, radarH) {
 			made[p.key] = fr
 		}
 	}
@@ -371,7 +412,7 @@ func (f *Feature) buildRadarAt(lat, lon float64) error {
 		fetched++
 		r.mu.Lock()
 		if len(r.view.Frames) == 0 {
-			r.view.Frames = []RadarFrame{fr}
+			publishLocked([]RadarFrame{fr})
 		}
 		r.mu.Unlock()
 		newestAfter = time.Since(began)
@@ -423,7 +464,9 @@ func (f *Feature) buildRadarAt(lat, lon float64) error {
 	wg.Wait()
 	if first != nil {
 		r.mu.Lock()
-		r.made = made
+		if r.gen == fetchGen {
+			r.made = made
+		}
 		r.mu.Unlock()
 		return first
 	}
@@ -433,7 +476,9 @@ func (f *Feature) buildRadarAt(lat, lon float64) error {
 		frames = append(frames, made[p.key])
 	}
 	r.mu.Lock()
-	r.view.Frames, r.made = frames, made
+	if publishLocked(frames) {
+		r.made = made
+	}
 	r.mu.Unlock()
 	slog.Info("radar: frames ready", "source", src.name, "frames", len(frames), "fetched", fetched,
 		"latest", frames[len(frames)-1].At.Local().Format(time.Kitchen),

@@ -92,6 +92,23 @@ var rainRamp = []rainStop{
 	{65, 230, 120, 240, 245},
 }
 
+// blurRain smooths a w by h reflectivity field at its own size before stretching, weighting only
+// pixels with an echo so rain does not bleed dark into the ground.
+func blurRain(field []float32, w, h, dstW int) (val, has []float32) {
+	val = make([]float32, w*h)
+	has = make([]float32, w*h)
+	for i, v := range field {
+		if v > noRain+1 {
+			val[i], has[i] = v, 1
+		}
+	}
+	// 2.2 pixels at the picture's size, whatever the field's.
+	sigma := max(2.2*float64(w)/float64(max(dstW, 1)), 0.6)
+	blur(val, w, h, sigma)
+	blur(has, w, h, sigma)
+	return val, has
+}
+
 // paintRain smooths a w by h reflectivity field and paints it through the ramp into a picture of
 // dst's size, the field stretched to fit. Radar is blocky close up; the smoothing (a blur that only
 // counts pixels with an echo, so rain does not bleed dark into the ground) gives the soft edges.
@@ -100,18 +117,12 @@ var rainRamp = []rainStop{
 // RainViewer field, and the same look, since stretching a blurred field smoothly is itself a blur. It
 // is then read at each of dst's pixels between its four nearest points.
 func paintRain(dst *image.RGBA, field []float32, w, h int) {
+	val, has := blurRain(field, w, h, dst.Bounds().Dx())
+	paintRainBlurred(dst, val, has, w, h)
+}
+
+func paintRainBlurred(dst *image.RGBA, val, has []float32, w, h int) {
 	W, H := dst.Bounds().Dx(), dst.Bounds().Dy()
-	val := make([]float32, w*h)
-	has := make([]float32, w*h)
-	for i, v := range field {
-		if v > noRain+1 {
-			val[i], has[i] = v, 1
-		}
-	}
-	// 2.2 pixels at the picture's size, whatever the field's.
-	sigma := max(2.2*float64(w)/float64(W), 0.6)
-	blur(val, w, h, sigma)
-	blur(has, w, h, sigma)
 	sx, sy := float32(w)/float32(W), float32(h)/float32(H)
 	for y := 0; y < H; y++ {
 		fy := max((float32(y)+0.5)*sy-0.5, 0)
@@ -142,6 +153,66 @@ func paintRain(dst *image.RGBA, field []float32, w, h int) {
 			p[2] = uint8(float32(p[2])*(1-a) + c.b*a)
 		}
 	}
+}
+
+// rainLayerBlurred turns a pre-blurred reflectivity field into a compact premultiplied RGBA rain
+// layer for GPU compositing over the static ground map (1/4 the pixels of full-res frames).
+func rainLayerBlurred(val, has []float32, w, h, outW, outH int) *image.RGBA {
+	out := image.NewRGBA(image.Rect(0, 0, outW, outH))
+	if w <= 0 || h <= 0 || outW <= 0 || outH <= 0 {
+		return out
+	}
+	if w == outW && h == outH {
+		for y := 0; y < h; y++ {
+			row := out.Pix[y*out.Stride:]
+			base := y * w
+			for x := 0; x < w; x++ {
+				hv := has[base+x]
+				if hv < 0.25 {
+					continue
+				}
+				c := rampAt(val[base+x] / hv)
+				a := c.a * min(1, hv*1.4) / 255
+				if a <= 0 {
+					continue
+				}
+				p := row[x*4 : x*4+4 : x*4+4]
+				p[0] = uint8(min(c.r*a+0.5, 255))
+				p[1] = uint8(min(c.g*a+0.5, 255))
+				p[2] = uint8(min(c.b*a+0.5, 255))
+				p[3] = uint8(min(a*255+0.5, 255))
+			}
+		}
+		return out
+	}
+	sx, sy := float32(w)/float32(outW), float32(h)/float32(outH)
+	for y := 0; y < outH; y++ {
+		fy := max((float32(y)+0.5)*sy-0.5, 0)
+		y0 := min(int(fy), h-1)
+		y1, ty := min(y0+1, h-1), fy-float32(y0)
+		row := out.Pix[y*out.Stride:]
+		for x := 0; x < outW; x++ {
+			fx := max((float32(x)+0.5)*sx-0.5, 0)
+			x0 := min(int(fx), w-1)
+			x1, tx := min(x0+1, w-1), fx-float32(x0)
+			hv := (has[y0*w+x0]*(1-tx)+has[y0*w+x1]*tx)*(1-ty) + (has[y1*w+x0]*(1-tx)+has[y1*w+x1]*tx)*ty
+			if hv < 0.25 {
+				continue
+			}
+			vv := (val[y0*w+x0]*(1-tx)+val[y0*w+x1]*tx)*(1-ty) + (val[y1*w+x0]*(1-tx)+val[y1*w+x1]*tx)*ty
+			c := rampAt(vv / hv)
+			a := c.a * min(1, hv*1.4) / 255
+			if a <= 0 {
+				continue
+			}
+			p := row[x*4 : x*4+4 : x*4+4]
+			p[0] = uint8(min(c.r*a+0.5, 255))
+			p[1] = uint8(min(c.g*a+0.5, 255))
+			p[2] = uint8(min(c.b*a+0.5, 255))
+			p[3] = uint8(min(a*255+0.5, 255))
+		}
+	}
+	return out
 }
 
 func rampAt(v float32) rainStop {

@@ -199,3 +199,62 @@ func TestMapPositionsWrapAtTheDateline(t *testing.T) {
 		t.Errorf("a place a degree across the dateline is at x=%d on a %d-wide map", east.X, radarW)
 	}
 }
+
+// rainLayerBlurred outputs strictly premultiplied RGBA (transparent where dry) that matches
+// paintRain when alpha-composited over the ground map.
+func TestRainLayerBlurredPremultipliedAndMatchesPaintRain(t *testing.T) {
+	w, h := 40, 20
+	field := make([]float32, w*h)
+	for i := range field {
+		field[i] = noRain
+	}
+	for y := 4; y < 16; y++ {
+		for x := 22; x < 36; x++ {
+			field[y*w+x] = 45
+		}
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	for i := 0; i < len(dst.Pix); i += 4 {
+		dst.Pix[i], dst.Pix[i+1], dst.Pix[i+2], dst.Pix[i+3] = 40, 60, 80, 255
+	}
+	val, has := blurRain(field, w, h, w)
+	paintRainBlurred(dst, val, has, w, h)
+	layer := rainLayerBlurred(val, has, w, h, w, h)
+
+	// Dry pixel must be fully transparent (0,0,0,0).
+	if p := layer.RGBAAt(2, 10); p.R != 0 || p.G != 0 || p.B != 0 || p.A != 0 {
+		t.Fatalf("dry rain layer pixel = %+v, want transparent zero", p)
+	}
+	// Every pixel in layer must satisfy premultiplied invariant (R,G,B <= A).
+	rainPx := 0
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			p := layer.RGBAAt(x, y)
+			if p.R > p.A || p.G > p.A || p.B > p.A {
+				t.Fatalf("non-premultiplied rain pixel at (%d,%d): %+v", x, y, p)
+			}
+			if p.A > 0 {
+				rainPx++
+			}
+			// Premultiplied over ground (40,60,80) must match paintRainBlurred within rounding (<=2).
+			a := float64(p.A) / 255.0
+			gotR := int(float64(p.R) + 40*(1-a) + 0.5)
+			gotG := int(float64(p.G) + 60*(1-a) + 0.5)
+			gotB := int(float64(p.B) + 80*(1-a) + 0.5)
+			want := dst.RGBAAt(x, y)
+			diff := func(a, b int) int {
+				if a < b {
+					return b - a
+				}
+				return a - b
+			}
+			if diff(gotR, int(want.R)) > 2 || diff(gotG, int(want.G)) > 2 || diff(gotB, int(want.B)) > 2 {
+				t.Fatalf("composite mismatch at (%d,%d): layer over ground=(%d,%d,%d), paintRain=(%d,%d,%d)",
+					x, y, gotR, gotG, gotB, want.R, want.G, want.B)
+			}
+		}
+	}
+	if rainPx < 40 {
+		t.Fatalf("expected substantial rain area in layer, got %d pixels", rainPx)
+	}
+}
