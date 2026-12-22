@@ -11,7 +11,9 @@ import (
 	"math"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 )
 
@@ -84,6 +86,7 @@ type gpuOverlayState struct {
 	cachedPortal  image.Rectangle
 	cachedCallBar image.Rectangle
 	cachedHang    image.Rectangle
+	cachedTimers  image.Rectangle
 }
 
 func (g *gpuUIState) invalidateOverlay() {
@@ -128,6 +131,16 @@ func gpuTakeoverBlocked(s scene) bool {
 		s.appsPop || s.showWifi || s.photoHide != nil
 }
 
+// dashTimersOverlayActive reports whether the GPU Drawn Dashboard should composite the
+// bottom-right running timers chip (#1152) in Mode B Set 3. Matches renderer.drawnDashboard's
+// guards so sheets, drawers, keyboards, and corner overlays suppress the chip identically.
+func dashTimersOverlayActive(s scene) bool {
+	return s.showDash && s.dashMode == config.DashboardDrawn &&
+		!s.dashSheetUp() && !s.dashKbd.up && !s.showDrawer && !s.showSheet &&
+		!s.showVolume && !s.announceRecording && !s.showAnnouncement && !s.appsPop &&
+		len(nowPlayingTimers(s)) > 0
+}
+
 // gpuOverlayActive reports transient overlays that composite cleanly onto the Mode B transparent
 // overlay canvas over any GPU scrolling page (preserving exact render.go z-order and tap targets).
 // Pulsing critical notifications keep their static card + buttons + red border in Mode B Set 3
@@ -135,7 +148,7 @@ func gpuTakeoverBlocked(s scene) bool {
 func gpuOverlayActive(s scene) bool {
 	return s.streaming || s.listening || s.updateActive || s.showVolume || s.callOverPage() ||
 		s.announceRecording || s.showAnnouncement || s.showReminder ||
-		s.showNotification || s.popup != nil
+		s.showNotification || s.popup != nil || dashTimersOverlayActive(s)
 }
 
 // overlayDescKey builds a deterministic pre-rasterization key covering EVERY input read by
@@ -181,9 +194,19 @@ func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includ
 		hdrLine = headerLine(s)
 		addonPill = r.addonPillAt(s)
 	}
+	var dashTmrStr string
+	if !critPulse && dashTimersOverlayActive(s) {
+		run := nowPlayingTimers(s)
+		c0 := run[0]
+		frac := 0
+		if c0.Total > 0 {
+			frac = int(math.Round((1 - timerFrac(c0)) * 360))
+		}
+		dashTmrStr = fmt.Sprintf("dt|%s|%s|%d|%d", timerName(c0), timer.LeftText(c0.Left), frac, len(run))
+	}
 	sk := skin()
 	pack := skinPackOf(sk)
-	return fmt.Sprintf("ov|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%s|%v|%v|%v|%d/%d|%v|%d|%s|%s|%s|%s|%v|%v|%d|%v|%v|%v|%v|%d|%s|%s|%s|%x|%s|%v|%dx%d|%v|%d|%s|%v|%v|%v|%s|%p|%v|%v|%v|%v|%v|%v",
+	return fmt.Sprintf("ov|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%s|%v|%v|%v|%d/%d|%v|%d|%s|%s|%s|%s|%v|%v|%d|%v|%v|%v|%v|%d|%s|%s|%s|%x|%s|%s|%v|%dx%d|%v|%d|%s|%v|%v|%v|%s|%p|%v|%v|%v|%v|%v|%v",
 		// Privacy indicators & resolved header mode (always checked synchronously):
 		s.streaming, s.listening, heardCol,
 		s.showSheet, s.muted, s.unlitMute, s.micOffSaid(), s.linkDown, s.addonListening, s.addonMicShown(),
@@ -195,6 +218,8 @@ func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includ
 		s.callOverPage(), s.atDoor, callDurSec, s.call, s.callBar,
 		// Firmware update dialog:
 		s.updateActive, s.ring.any(), updTick, s.updatePhase, s.updateTarget, s.updateMessage, math.Float32bits(s.updateProgress),
+		// Dashboard running timers chip:
+		dashTmrStr,
 		// Press & layout/theme:
 		pressStr, portalPill, r.w, r.h, r.faceKey(), r.textSize, screenLang(),
 		dark(), s.nightDim, cardsUnder(s), sk, pack, walnut, amber, cream, dim, ember, danger)
@@ -378,6 +403,9 @@ func (r *renderer) drawModeBOverlays(s scene, includeHeader bool) {
 func (r *renderer) drawModeBOverlaysWith(s scene, includeHeader bool, heardCol color.RGBA) {
 	critPulse := s.showNotification && s.notifyPulse > 0
 	if !critPulse {
+		if dashTimersOverlayActive(s) {
+			r.drawNowPlayingTimers(r.planDashTimers(s, r.h))
+		}
 		if s.showVolume {
 			r.volumeBar(s)
 		}
@@ -421,11 +449,19 @@ type preparedModeB struct {
 	hang       image.Rectangle
 	popup      image.Rectangle
 	portal     image.Rectangle
+	timers     image.Rectangle
 }
 
 func (r *renderer) popupAtRect() image.Rectangle {
 	r.zmu.Lock()
 	b := r.popupAt
+	r.zmu.Unlock()
+	return b
+}
+
+func (r *renderer) timersAtRect() image.Rectangle {
+	r.zmu.Lock()
+	b := r.timersAt
 	r.zmu.Unlock()
 	return b
 }
@@ -499,6 +535,7 @@ func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rect
 			hang:       ov.cachedHang,
 			popup:      ov.cachedPopup,
 			portal:     ov.cachedPortal,
+			timers:     ov.cachedTimers,
 		}, true
 	}
 
@@ -518,11 +555,15 @@ func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rect
 	}
 
 	origPress := r.press
+	prevTimers := r.timersAtRect()
 	r.press = s.press
 	r.callBarNext, r.hangNext = image.Rectangle{}, image.Rectangle{}
 	r.setPopupAt(image.Rectangle{})
 	r.setPortalPill(portalPill)
+	r.setTimersAt(image.Rectangle{})
 	r.drawModeBOverlaysWith(s, true, heardCol)
+	drawnTimers := r.timersAtRect()
+	r.setTimersAt(prevTimers)
 	r.press = origPress
 
 	bands, hash, ovTop := scanOverlayBands(r.dst, &ov.zeroRow)
@@ -563,6 +604,7 @@ func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rect
 		hang:       r.hangNext,
 		popup:      r.popupAtRect(),
 		portal:     r.portalPillAt(),
+		timers:     drawnTimers,
 	}, true
 }
 
@@ -600,6 +642,7 @@ func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, po
 		ov.cachedHang = prep.hang
 		ov.cachedPopup = prep.popup
 		ov.cachedPortal = prep.portal
+		ov.cachedTimers = prep.timers
 	}
 
 	r.seekBars.begin()
@@ -610,6 +653,7 @@ func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, po
 	r.ytappDrawn.Store(ytappActive)
 	if clearAlerts {
 		r.clearAlertTaps()
+		r.setTimersAt(prep.timers)
 	}
 	r.publishCallBar()
 	d.clockDrawn = ""
@@ -623,6 +667,8 @@ func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, po
 	case s.showVolume || s.callOverPage() || s.announceRecording || s.showAnnouncement ||
 		s.showReminder || s.showNotification || s.popup != nil:
 		nextCap = 500 * time.Millisecond
+	case dashTimersOverlayActive(s):
+		nextCap = idleFrame
 	}
 	return nextCap
 }

@@ -803,9 +803,9 @@ func (d *Display) tryGPUSpotCue(s roundScene, now time.Time) (time.Duration, boo
 	}
 	d.gpuSpot.resetTextures(d.dev)
 
-	key := fmt.Sprintf("scue|%d|%s|%s|%s|%.3f|%v|%v|%v|%p|%p|%s|%s|%s|%v|%v",
+	key := fmt.Sprintf("scue|%d|%s|%s|%s|%.3f|%v|%v|%v|%v|%p|%p|%s|%s|%s|%v|%v",
 		s.now.Unix(), s.cue, s.heard, s.reply, s.said, s.nightClockFace(),
-		s.nowPlaying, s.sunrise > 0, s.slideshow, s.slideshowScreensaver,
+		s.nowPlaying, s.faved, s.sunrise > 0, s.slideshow, s.slideshowScreensaver,
 		s.radio.Title, s.radio.Artist, s.linkDown, s.style.style(), s.noIdleRing)
 
 	skipCanvas := d.gpuSpot.cueBaseOK && d.gpuSpot.cueBaseKey == key && d.dev.CanvasSeq() == d.gpuSpot.cueSeq

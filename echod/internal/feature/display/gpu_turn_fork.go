@@ -73,7 +73,7 @@ type cueGPUKey struct {
 	cue, heard, reply, failed, linkDown, skin        string
 	muted, unlitMute, addonListening, dark, redClock bool
 	dash, dashSheet, sheet, drawer, weather, cal     bool
-	deck, alert, strip, nowPlaying, lcars            bool
+	deck, alert, strip, nowPlaying, faved, lcars     bool
 	notif, remind, announce, hasPopup                bool
 	streaming, listening, updateActive, callOver     bool
 	dashScroll, deckPage, w, h                       int
@@ -784,7 +784,7 @@ func cueGPUKeyOf(s scene, r *renderer) cueGPUKey {
 		addonListening: s.addonListening, dark: dark(), redClock: s.redClockFace(),
 		dash: s.showDash, dashSheet: s.dashSheetUp(), sheet: s.showSheet, drawer: s.showDrawer,
 		weather: s.showWeather, cal: s.showCalendar, deck: s.showDeck, alert: s.showAlert,
-		strip: s.strip, nowPlaying: s.nowPlaying, lcars: r.lcarsDrawn,
+		strip: s.strip, nowPlaying: s.nowPlaying, faved: s.faved, lcars: r.lcarsDrawn,
 		notif: s.showNotification, remind: s.showReminder, announce: s.showAnnouncement,
 		hasPopup: s.popup != nil, streaming: s.streaming, listening: s.listening,
 		updateActive: s.updateActive, callOver: s.callOverPage(),

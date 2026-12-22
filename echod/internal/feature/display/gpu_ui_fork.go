@@ -1014,6 +1014,7 @@ func (r *renderer) clearGPUOverlaysEx(portalPill image.Rectangle, clearAlerts, y
 	r.ytappDrawn.Store(ytappActive)
 	if clearAlerts {
 		r.clearAlertTaps()
+		r.setTimersAt(image.Rectangle{})
 	}
 }
 

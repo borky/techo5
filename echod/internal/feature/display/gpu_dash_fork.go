@@ -313,7 +313,14 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	}
 	var pressWake time.Duration
 	pressTail := 0
-	if s.press.on {
+	var pressOnTimer bool
+	if dashTimersOverlayActive(s) && !(s.showNotification && s.notifyPulse > 0) {
+		origPress := r.press
+		r.press = s.press
+		pressOnTimer = r.pressOnTimers(r.planDashTimers(s, r.h))
+		r.press = origPress
+	}
+	if s.press.on && !pressOnTimer {
 		for _, t := range shifted {
 			if s.press.at.In(t.r) && t.page == 0 {
 				if s.press.down && !s.press.since.IsZero() && now.Sub(s.press.since) < fxRowPressDelay {
@@ -361,6 +368,11 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		return 0, false
 	}
 	next := time.Second
+	if dashTimersOverlayActive(s) {
+		if wait := time.Until(now.Truncate(idleFrame).Add(idleFrame)); wait > 0 && wait < next {
+			next = wait
+		}
+	}
 	if nextCap > 0 && nextCap < next {
 		next = nextCap
 	}

@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/alarm"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
 
@@ -349,5 +351,75 @@ func TestModeBPrePaintDescKeyPrivacyAndBandUnion(t *testing.T) {
 	// Empty inputs return (0, 0).
 	if y0, y1 := unionBandY(nil, nil, 480); y0 != 0 || y1 != 0 {
 		t.Fatalf("unionBandY(nil,nil) = (%d, %d), want (0, 0)", y0, y1)
+	}
+}
+
+func TestModeBDashTimersAndCueFavedKey(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 960, 480))
+	r := newRenderer(img)
+	at := time.Date(2026, 12, 22, 14, 0, 0, 0, time.UTC)
+
+	dash := scene{
+		now:      at,
+		phase:    "idle",
+		showDash: true,
+		dashMode: config.DashboardDrawn,
+		timers: []timer.Timer{
+			{ID: "t1", Name: "Pasta", Total: 10 * time.Minute, Left: 5 * time.Minute},
+		},
+	}
+	if !dashTimersOverlayActive(dash) || !gpuOverlayActive(dash) {
+		t.Fatal("drawn dashboard with running timer must activate Mode B overlay")
+	}
+
+	// Sheet, drawer, volume, or announcement suppress the dashboard timer chip.
+	suppressed := dash
+	suppressed.showDrawer = true
+	if dashTimersOverlayActive(suppressed) {
+		t.Fatal("drawer open must suppress dashboard timer chip")
+	}
+
+	// Descriptor key must change when remaining time or timer count changes.
+	k1 := overlayDescKey(dash, r, image.Rectangle{}, false)
+	dashTick := dash
+	dashTick.timers = []timer.Timer{{ID: "t1", Name: "Pasta", Total: 10 * time.Minute, Left: 4*time.Minute + 59*time.Second}}
+	if overlayDescKey(dashTick, r, image.Rectangle{}, false) == k1 {
+		t.Fatal("countdown tick did not invalidate overlayDescKey for dashboard timer chip")
+	}
+	dashTwo := dash
+	dashTwo.timers = append(append([]timer.Timer(nil), dash.timers...),
+		timer.Timer{ID: "t2", Name: "Tea", Total: 3 * time.Minute, Left: 2 * time.Minute})
+	if overlayDescKey(dashTwo, r, image.Rectangle{}, false) == k1 {
+		t.Fatal("adding a second running timer did not invalidate overlayDescKey")
+	}
+
+	// Drawing Mode B overlays paints the chip and registers timersAt; clearGPUOverlays(..., true)
+	// clears it while clearGPUOverlays(..., false) (Glow clock) preserves it.
+	clear(img.Pix)
+	r.setTimersAt(image.Rectangle{})
+	r.drawModeBOverlays(dash, false)
+	box := r.timersAtRect()
+	if box.Empty() {
+		t.Fatal("drawModeBOverlays did not register timersAt for running dashboard timer")
+	}
+	bands, _, _ := scanOverlayBands(img, nil)
+	if len(bands) == 0 {
+		t.Fatal("drawModeBOverlays painted no pixels for dashboard timer chip")
+	}
+	r.clearGPUOverlays(image.Rectangle{}, false)
+	if r.timersAtRect() != box {
+		t.Fatalf("clearGPUOverlays(clearAlerts=false) clobbered timersAt: got %v, want %v", r.timersAtRect(), box)
+	}
+	r.clearGPUOverlays(image.Rectangle{}, true)
+	if !r.timersAtRect().Empty() {
+		t.Fatalf("clearGPUOverlays(clearAlerts=true) left timersAt=%v", r.timersAtRect())
+	}
+
+	// Show cue GPU key must distinguish Music Assistant favorite star state (#1120).
+	np := scene{now: at, phase: "idle", nowPlaying: true, cue: "listening"}
+	kUnfav := cueGPUKeyOf(np, r)
+	np.faved = true
+	if cueGPUKeyOf(np, r) == kUnfav {
+		t.Fatal("cueGPUKeyOf did not distinguish s.faved state")
 	}
 }

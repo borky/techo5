@@ -524,9 +524,9 @@ func (d *Display) tryGPUClimateSheet(s scene) (time.Duration, bool) {
 	if po := c.PresetOn(); po != "" {
 		presetSig += "|on:" + po + "=" + c.PresetWord(po)
 	}
-	climateKey := fmt.Sprintf("clim|%s|%s|%s|%v|%.2f|%v|%.2f|%v|%.2f|%.2f|%q|%s|%s|%d|%v|%v|%v|%s|%p|%s|%dx%d|%v|%s|%d",
+	climateKey := fmt.Sprintf("clim|%s|%s|%s|%v|%.2f|%v|%.2f|%v|%.2f|%.2f|%q|%s|%s|%s|%d|%v|%v|%v|%s|%p|%s|%dx%d|%v|%s|%d",
 		c.Entity, c.Name, c.State, c.HasCurrent, c.Current, c.HasTarget, c.Target,
-		c.HasRange, c.Low, c.High, c.Modes, presetSig, c.Preset, v.presetPage,
+		c.HasRange, c.Low, c.High, c.Modes, presetSig, c.Preset, v.lit, v.presetPage,
 		s.drawn.Theme, pal, dark(), sk, pack, pressSig, r.w, r.h, r.faceKey(), screenLang(), r.textSize)
 
 	cs := &d.gpuUI.controls
