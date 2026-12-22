@@ -286,8 +286,8 @@ func TestModeBPrePaintDescKeyPrivacyAndBandUnion(t *testing.T) {
 	// M9: listening indicator color (babymon.Dim() snapshot) must invalidate overlayDescKey independently.
 	sListen := base
 	sListen.listening = true
-	kBright := overlayDescKeyWith(sListen, r, image.Rectangle{}, true, colRoomHeard)
-	kDimmed := overlayDescKeyWith(sListen, r, image.Rectangle{}, true, color.RGBA{colRoomHeard.R / 3, colRoomHeard.G / 3, colRoomHeard.B / 3, colRoomHeard.A})
+	kBright := overlayDescKeyWith(sListen, r, image.Rectangle{}, true, true, colRoomHeard)
+	kDimmed := overlayDescKeyWith(sListen, r, image.Rectangle{}, true, true, color.RGBA{colRoomHeard.R / 3, colRoomHeard.G / 3, colRoomHeard.B / 3, colRoomHeard.A})
 	if kBright == kDimmed {
 		t.Fatal("M9 regression: overlayDescKeyWith did not change when roomHeard color dimmed")
 	}
@@ -371,12 +371,30 @@ func TestModeBDashTimersAndCueFavedKey(t *testing.T) {
 	if !dashTimersOverlayActive(dash) || !gpuOverlayActive(dash) {
 		t.Fatal("drawn dashboard with running timer must activate Mode B overlay")
 	}
+	if gpuTransientOverlayActive(dash) {
+		t.Fatal("running dashboard timer alone must not count as a transient overlay blocking drawer close")
+	}
 
-	// Sheet, drawer, volume, or announcement suppress the dashboard timer chip.
+	// Sheet, drawer, volume, announcement, or drawer-close suppression hide the timer chip.
 	suppressed := dash
 	suppressed.showDrawer = true
 	if dashTimersOverlayActive(suppressed) {
 		t.Fatal("drawer open must suppress dashboard timer chip")
+	}
+	if overlayDescKeyWith(dash, r, image.Rectangle{}, false, false, colRoomHeard) == overlayDescKey(dash, r, image.Rectangle{}, false) {
+		t.Fatal("allowDashTimers=false must differ from active dashboard timer overlay key")
+	}
+
+	// Critical notification pulse suppresses the timer chip and its tap box.
+	crit := dash
+	crit.showNotification = true
+	crit.notifyPulse = 0.5
+	crit.notification = notify.Notification{Title: "Alert", Critical: true}
+	clear(img.Pix)
+	r.setTimersAt(image.Rectangle{})
+	r.drawModeBOverlays(crit, false)
+	if !r.timersAtRect().Empty() {
+		t.Fatalf("critical pulse should not register dashboard timersAt, got %v", r.timersAtRect())
 	}
 
 	// Descriptor key must change when remaining time or timer count changes.

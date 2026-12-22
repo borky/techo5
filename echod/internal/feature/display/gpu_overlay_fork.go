@@ -132,8 +132,9 @@ func gpuTakeoverBlocked(s scene) bool {
 }
 
 // dashTimersOverlayActive reports whether the GPU Drawn Dashboard should composite the
-// bottom-right running timers chip (#1152) in Mode B Set 3. Matches renderer.drawnDashboard's
-// guards so sheets, drawers, keyboards, and corner overlays suppress the chip identically.
+// bottom-right running timers chip (#1152) in Mode B Set 3. Suppresses the chip when dashboard
+// sheets, keyboards, settings, corner overlays, or the frosted drawer are open (on GPU the
+// drawer dims/blurs the frozen backdrop without baking Set 3 overlays into it).
 func dashTimersOverlayActive(s scene) bool {
 	return s.showDash && s.dashMode == config.DashboardDrawn &&
 		!s.dashSheetUp() && !s.dashKbd.up && !s.showDrawer && !s.showSheet &&
@@ -141,23 +142,30 @@ func dashTimersOverlayActive(s scene) bool {
 		len(nowPlayingTimers(s)) > 0
 }
 
-// gpuOverlayActive reports transient overlays that composite cleanly onto the Mode B transparent
-// overlay canvas over any GPU scrolling page (preserving exact render.go z-order and tap targets).
-// Pulsing critical notifications keep their static card + buttons + red border in Mode B Set 3
-// while the base/Set 2 paints the red screen pulse underneath.
-func gpuOverlayActive(s scene) bool {
+// gpuTransientOverlayActive reports transient global overlays (everything in Mode B except the
+// Drawn Dashboard's running-timer chip) that block drawer slide-out animations.
+func gpuTransientOverlayActive(s scene) bool {
 	return s.streaming || s.listening || s.updateActive || s.showVolume || s.callOverPage() ||
 		s.announceRecording || s.showAnnouncement || s.showReminder ||
-		s.showNotification || s.popup != nil || dashTimersOverlayActive(s)
+		s.showNotification || s.popup != nil
+}
+
+// gpuOverlayActive reports transient overlays (plus the Drawn Dashboard's running-timer chip)
+// that composite cleanly onto the Mode B transparent overlay canvas over any GPU scrolling page
+// (preserving exact render.go z-order and tap targets). Pulsing critical notifications keep their
+// static card + buttons + red border in Mode B Set 3 while the base/Set 2 paints the red screen
+// pulse underneath.
+func gpuOverlayActive(s scene) bool {
+	return gpuTransientOverlayActive(s) || dashTimersOverlayActive(s)
 }
 
 // overlayDescKey builds a deterministic pre-rasterization key covering EVERY input read by
 // drawModeBOverlays, including resolved header mode, indicator colors, dynamic labels, and styling.
 func overlayDescKey(s scene, r *renderer, portalPill image.Rectangle, includeHeader bool) string {
-	return overlayDescKeyWith(s, r, portalPill, includeHeader, roomHeard(colRoomHeard))
+	return overlayDescKeyWith(s, r, portalPill, includeHeader, true, roomHeard(colRoomHeard))
 }
 
-func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includeHeader bool, heardCol color.RGBA) string {
+func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includeHeader, allowDashTimers bool, heardCol color.RGBA) string {
 	critPulse := s.showNotification && s.notifyPulse > 0
 	var callDurSec int64
 	if s.callOverPage() && !s.atDoor && s.call.Phase == phone.Talking && !s.call.Since.IsZero() {
@@ -195,7 +203,7 @@ func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includ
 		addonPill = r.addonPillAt(s)
 	}
 	var dashTmrStr string
-	if !critPulse && dashTimersOverlayActive(s) {
+	if !critPulse && allowDashTimers && dashTimersOverlayActive(s) {
 		run := nowPlayingTimers(s)
 		c0 := run[0]
 		frac := 0
@@ -397,13 +405,13 @@ func scanOverlayBands(img *image.RGBA, zeroRow *[]byte) (bands []image.Rectangle
 //	volumeBar -> recording/announcement strip -> reminder/notify/popup card -> header ->
 //	callBarDraw -> updateOverlay -> streamingDot.
 func (r *renderer) drawModeBOverlays(s scene, includeHeader bool) {
-	r.drawModeBOverlaysWith(s, includeHeader, roomHeard(colRoomHeard))
+	r.drawModeBOverlaysWith(s, includeHeader, true, roomHeard(colRoomHeard))
 }
 
-func (r *renderer) drawModeBOverlaysWith(s scene, includeHeader bool, heardCol color.RGBA) {
+func (r *renderer) drawModeBOverlaysWith(s scene, includeHeader, allowDashTimers bool, heardCol color.RGBA) {
 	critPulse := s.showNotification && s.notifyPulse > 0
 	if !critPulse {
-		if dashTimersOverlayActive(s) {
+		if allowDashTimers && dashTimersOverlayActive(s) {
 			r.drawNowPlayingTimers(r.planDashTimers(s, r.h))
 		}
 		if s.showVolume {
@@ -460,9 +468,9 @@ func (r *renderer) popupAtRect() image.Rectangle {
 }
 
 func (r *renderer) timersAtRect() image.Rectangle {
-	r.zmu.Lock()
+	r.weatherMu.Lock()
 	b := r.timersAt
-	r.zmu.Unlock()
+	r.weatherMu.Unlock()
 	return b
 }
 
@@ -495,9 +503,9 @@ func unionBandY(a, b []image.Rectangle, h int) (y0, y1 int) {
 // prepareModeBOverlay either hits the pre-paint descriptor cache (0 CPU paint, 0 canvas scan,
 // 0 upload) or rasterizes + scans only the changed overlays and computes the minimal dirty row
 // span for CAP_CANVAS_BANDS partial canvas upload.
-func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rectangle, forceHeader bool) (preparedModeB, bool) {
+func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rectangle, forceHeader, allowDashTimers bool) (preparedModeB, bool) {
 	r := d.r
-	ovActive := gpuOverlayActive(s)
+	ovActive := gpuTransientOverlayActive(s) || (allowDashTimers && dashTimersOverlayActive(s))
 	if !ovActive && !forceHeader {
 		return preparedModeB{skipCanvas: true}, true
 	}
@@ -507,7 +515,7 @@ func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rect
 	ov := &d.gpuUI.overlay
 	seq := d.dev.CanvasSeq()
 	heardCol := roomHeard(colRoomHeard)
-	descKey := overlayDescKeyWith(s, r, portalPill, true, heardCol)
+	descKey := overlayDescKeyWith(s, r, portalPill, true, allowDashTimers, heardCol)
 	texFresh := d.gpuUI.canvasKind == canvasKindOverlay && d.gpuUI.canvasFreshGen == gen &&
 		d.gpuUI.canvasFreshSeq == seq && ov.texHashValid
 	dstClean := ov.dstValid && ov.dstGen == gen && ov.dstSeq == seq &&
@@ -560,10 +568,14 @@ func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rect
 	r.callBarNext, r.hangNext = image.Rectangle{}, image.Rectangle{}
 	r.setPopupAt(image.Rectangle{})
 	r.setPortalPill(portalPill)
-	r.setTimersAt(image.Rectangle{})
-	r.drawModeBOverlaysWith(s, true, heardCol)
-	drawnTimers := r.timersAtRect()
-	r.setTimersAt(prevTimers)
+	r.drawModeBOverlaysWith(s, true, allowDashTimers, heardCol)
+	var drawnTimers image.Rectangle
+	if allowDashTimers && dashTimersOverlayActive(s) && !(s.showNotification && s.notifyPulse > 0) {
+		drawnTimers = r.timersAtRect()
+	}
+	if r.timersAtRect() != prevTimers {
+		r.setTimersAt(prevTimers)
+	}
 	r.press = origPress
 
 	bands, hash, ovTop := scanOverlayBands(r.dst, &ov.zeroRow)
@@ -688,7 +700,7 @@ func (d *Display) presentFXModeB(
 	forceHeader bool,
 	ytappActive bool,
 ) (time.Duration, bool) {
-	prep, ok := d.prepareModeBOverlay(s, gen, portalPill, forceHeader)
+	prep, ok := d.prepareModeBOverlay(s, gen, portalPill, forceHeader, true)
 	if !ok {
 		return 0, false
 	}

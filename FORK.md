@@ -187,8 +187,8 @@ files it touches, so it can be carried across upstream updates.
     - *Unified layer runtime, Mode B overlays & Kawase blur freeze (`gpu_runtime_fork.go`,
       `gpu_overlay_fork.go`, `gpu_blur_fork.go`, `gpu_anim_touch_fork.go`):* premultiplied-alpha
       Mode B transparent overlay compositor (`fxProgOverlay`) covering headers, call bar, strips,
-      notification/reminder/popup cards, update dialog and privacy/streaming dots across Settings,
-      Drawer, YouTube, Dashboard, Pickers and Music Library; v2/v3 live-page freeze (`t3`) +
+      dashboard running timers, notification/reminder/popup cards, update dialog and
+      privacy/streaming dots across Settings, Drawer, YouTube, Dashboard, Pickers and Music Library; v2/v3 live-page freeze (`t3`) +
       1/4-res Kawase blur (`t8`) for zero-CPU frosted Drawer, Thermostat sheet (`dashClimate`) and
       YouTube Options modal with capture-time static eligibility (`canvasStatic`, `canvasMin`) and
       crisp `forceHeader` privacy pills; atomic tap-zone + slide-animation publishing.

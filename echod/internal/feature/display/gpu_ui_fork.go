@@ -1773,7 +1773,7 @@ func drawerLiveSource(s scene) string {
 
 func (d *Display) canStartDrawerClose(s scene, now time.Time) bool {
 	if d.dev == nil || d.r == nil || s.showDrawer || s.showSheet || s.press.on ||
-		gpuTakeoverBlocked(s) || gpuOverlayActive(s) || s.headerShown() ||
+		gpuTakeoverBlocked(s) || gpuTransientOverlayActive(s) || s.headerShown() ||
 		cueLit(s.cue) || d.r.rainbow.Busy() {
 		return false
 	}
@@ -1851,38 +1851,39 @@ func (d *Display) tryGPUDrawerClose(s scene, now time.Time) (time.Duration, bool
 
 	rem := fullDur - elapsed
 	_, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseProg:     baseProg,
-		baseMode:     baseMode,
-		baseReads:    baseReads,
-		dim0:         float32(1 - underDim),
-		dim1:         1,
-		dimDur:       float32(fullDur),
-		slideDistX:   -shiftX,
-		slideDur:     float32(fullDur),
-		slideElapsed: float32(elapsed),
-		list:         dc.list,
-		fromScroll:   float64(dc.scroll),
-		toScroll:     dc.scroll,
-		maxScroll:    dc.maxScroll,
-		fadePx:       dc.fadePx,
-		thumbH:       dc.thumbH,
-		thumbPadY:    float32(d.r.s(4)),
-		set0Prog:     fxProgQuadT4,
-		set0Reads:    1 << fxSlotDrawer,
-		set0TexW:     dc.panelRect.Dx(),
-		set0TexH:     dc.panelRect.Dy(),
-		set0Quads:    panelQuads,
-		set1Prog:     fxProgQuadT5,
-		set1Reads:    1 << fxSlotDrawerRow,
-		set1TexW:     dl.ring.texW,
-		set1TexH:     dl.ring.texH,
-		set1Quads:    rowQuads,
-		sdfQuads:     sdfQuads,
-		everyMs:      fxScrollStepMs,
-		untilMs:      uint32(rem*1000) + fxScrollSlackMs,
-		baseTop:      dc.top,
-		portalPill:   image.Rectangle{},
-		clearAlerts:  true,
+		baseProg:           baseProg,
+		baseMode:           baseMode,
+		baseReads:          baseReads,
+		dim0:               float32(1 - underDim),
+		dim1:               1,
+		dimDur:             float32(fullDur),
+		slideDistX:         -shiftX,
+		slideDur:           float32(fullDur),
+		slideElapsed:       float32(elapsed),
+		list:               dc.list,
+		fromScroll:         float64(dc.scroll),
+		toScroll:           dc.scroll,
+		maxScroll:          dc.maxScroll,
+		fadePx:             dc.fadePx,
+		thumbH:             dc.thumbH,
+		thumbPadY:          float32(d.r.s(4)),
+		set0Prog:           fxProgQuadT4,
+		set0Reads:          1 << fxSlotDrawer,
+		set0TexW:           dc.panelRect.Dx(),
+		set0TexH:           dc.panelRect.Dy(),
+		set0Quads:          panelQuads,
+		set1Prog:           fxProgQuadT5,
+		set1Reads:          1 << fxSlotDrawerRow,
+		set1TexW:           dl.ring.texW,
+		set1TexH:           dl.ring.texH,
+		set1Quads:          rowQuads,
+		sdfQuads:           sdfQuads,
+		everyMs:            fxScrollStepMs,
+		untilMs:            uint32(rem*1000) + fxScrollSlackMs,
+		baseTop:            dc.top,
+		portalPill:         image.Rectangle{},
+		clearAlerts:        true,
+		suppressDashTimers: true,
 	})
 	if !ok {
 		return 0, false

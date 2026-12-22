@@ -314,7 +314,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	var pressWake time.Duration
 	pressTail := 0
 	var pressOnTimer bool
-	if dashTimersOverlayActive(s) && !(s.showNotification && s.notifyPulse > 0) {
+	if s.press.on && dashTimersOverlayActive(s) && !(s.showNotification && s.notifyPulse > 0) {
 		origPress := r.press
 		r.press = s.press
 		pressOnTimer = r.pressOnTimers(r.planDashTimers(s, r.h))
@@ -369,9 +369,8 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	}
 	next := time.Second
 	if dashTimersOverlayActive(s) {
-		if wait := time.Until(now.Truncate(idleFrame).Add(idleFrame)); wait > 0 && wait < next {
-			next = wait
-		}
+		wait := time.Until(now.Truncate(idleFrame).Add(idleFrame))
+		next = min(next, max(wait, 10*time.Millisecond))
 	}
 	if nextCap > 0 && nextCap < next {
 		next = nextCap

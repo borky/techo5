@@ -402,8 +402,8 @@ func (d *Display) tryGPUSeekbarDrag(s scene) (time.Duration, bool) {
 	}
 	toSec := int64(min(max(s.musicSeek.to, 0), s.musicSeek.dur) / time.Second)
 	cs := &d.gpuUI.controls
-	key := fmt.Sprintf("seek|%v|%s|%s|%s|%v|%v|%s|%s|%d|%d|%dx%d|%v|%v|%s|%v|%s|%v|%v",
-		s.modernMusic, s.radio.Title, s.radio.Artist, s.radio.Now, s.radio.Logo,
+	key := fmt.Sprintf("seek|%v|%v|%s|%s|%s|%v|%v|%s|%s|%d|%d|%dx%d|%v|%v|%s|%v|%s|%v|%v",
+		s.modernMusic, s.faved, s.radio.Title, s.radio.Artist, s.radio.Now, s.radio.Logo,
 		s.hasLyric, s.lyric.Line, s.lyric.Next,
 		s.now.Truncate(time.Minute).Unix(), toSec,
 		r.w, r.h, s.paused, r.faceKey(), screenLang(),

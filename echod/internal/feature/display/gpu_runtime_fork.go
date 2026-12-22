@@ -933,6 +933,7 @@ type gpuLayerFrame struct {
 	portalPill          image.Rectangle
 	clearAlerts         bool
 	forceHeader         bool
+	suppressDashTimers  bool
 	ytappActive         bool
 	snapshotSource      string // optional ("dash" or "ytapp") to retain settled frame for v2 t3 flatten
 	snapshotDropSDFTail int    // trailing SDF quads (e.g. tile press tint) excluded from snapshot
@@ -959,7 +960,7 @@ func (r *renderer) retimeAnim(target uint8, at time.Time) {
 func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (time.Duration, bool) {
 	// Prepare Mode B overlays first (pre-paint descriptor cache -> 0 CPU paint/scan/upload on hit).
 	// Preparing up front also verifies overlay shader availability before touching GPU state.
-	prep, ok := d.prepareModeBOverlay(s, gen, f.portalPill, f.forceHeader)
+	prep, ok := d.prepareModeBOverlay(s, gen, f.portalPill, f.forceHeader, !f.suppressDashTimers)
 	if !ok {
 		return 0, false
 	}
