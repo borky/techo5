@@ -3,10 +3,19 @@
 package all
 
 import (
+	"runtime"
+
+	"github.com/HuskerMinion/techo5/echod/internal/feature/clockdisplay"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/buttons"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 )
+
+// The clock display's entities are put up where the Echo Dot 4th gen with clock's readout is found at run
+// time (feature/clockdisplay), on any Dot build. A test machine has none: the inventory is taken as on a
+// unit that has one, so a clock display that stopped registering is caught.
+func init() { clockdisplay.Here = func() bool { return true } }
 
 // notOnThisDevice is what the Echo Dot does not put up: it has no screen and no camera.
 var notOnThisDevice = append([]string{
@@ -31,7 +40,12 @@ var notOnThisDevice = append([]string{
 // all_test.go's stand-in for a missing TAS5805M comes too late for the media player, built before it.
 // louder_top_volume is put up where a tuning set has a lift for it (hardware/speaker/louder_top.go):
 // the Dot 2nd gen's, not the Dot 3rd gen's (donut), which plays untuned.
-var deviceSpecific = append(append(append(append(append(append(append(actionButton(), "airplay", "airplay_sets_volume", "spotify_connect"), speakerGain()...), louderTop()...), jackSleep()...), audioOutput()...), presence()...), boardTemp()...)
+var deviceSpecific = append(append(append(append(append(append(append(append(actionButton(), "airplay", "airplay_sets_volume", "spotify_connect"), speakerGain()...), louderTop()...), jackSleep()...), audioOutput()...), presence()...), boardTemp()...), clockDisplay...)
+
+// clockDisplay is the Echo Dot 4th gen with clock's readout (feature/clockdisplay): on, brightness,
+// adaptive brightness, and its 12 or 24 hours, the screen's setting, which the Dot has no
+// screen_clock_format for.
+var clockDisplay = []string{"clock_display", "clock_display_brightness", "clock_display_adaptive_brightness", "clock_display_format"}
 
 // speakerGain is speaker_gain where the build's path carries it. On the Echo Dot 4th gen it is the
 // TAS5805M's own control (hardware/speaker/gain.go), put up only where the amplifier is listed on i2c,
@@ -54,10 +68,10 @@ func actionButton() []string {
 	return nil
 }
 
-// bluetooth_secure_connections is not put up on the Echo Pop, which has them off for good
-// (feature/btaudio/secureconn.go).
+// bluetooth_secure_connections is not put up on the Echo Pop, nor on the Echo Dot 4th gen on mainline
+// 6.18 (arm64), which have them off for good (feature/btaudio/secureconn.go).
 func noSecureConnections() []string {
-	if layout.Churro() {
+	if layout.Churro() || layout.Brownie() && runtime.GOARCH == "arm64" {
 		return []string{"bluetooth_secure_connections"}
 	}
 	return nil
@@ -90,16 +104,21 @@ func noProxyConnections() []string {
 }
 
 // presence, presence_detection and presence_sensitivity are put up where the speaker and the microphones
-// can see motion by ultrasound (feature/ultrasound): the Echo Dot 5th gen. So are wake_direction and its
-// switch, send_wake_direction, which need the array's measured geometry (feature/detect/direction.go).
+// can see motion by ultrasound (feature/ultrasound): the Echo Dot 5th gen's family. wake_direction and its
+// switch, send_wake_direction, are put up where the array's geometry was measured (mic.HasDirection,
+// feature/detect/direction.go): not on the Echo 4th gen yet.
 //
 // The Echo Pop has neither: its speaker and microphones run at 48 kHz, too low for the tone
 // (feature/ultrasound), and its microphones' positions have not been measured.
 func presence() []string {
+	var ids []string
 	if layout.Cannoli() && !layout.Churro() {
-		return []string{"presence", "presence_detection", "presence_sensitivity", "wake_direction", "send_wake_direction"}
+		ids = append(ids, "presence", "presence_detection", "presence_sensitivity")
 	}
-	return nil
+	if mic.HasDirection() {
+		ids = append(ids, "wake_direction", "send_wake_direction")
+	}
+	return ids
 }
 
 // headphone_jack_sleep is put up where there is a jack (hardware/speaker/jack.go): not on the Echo Input.

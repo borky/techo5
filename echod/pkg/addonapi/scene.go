@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -192,6 +193,10 @@ const (
 	// it is refused for: ten of them, 0 to 9, are a PIN pad, which is the device's own and must not be
 	// passed for on a page or a card.
 	MaxDigitRun = 10
+	// MaxPressedImages is the most canvas image slots that take a tap (Slot.Press, look2) one scene may
+	// have. The device cannot read a picture, so each is taken for a key drawn like a digit by the PIN-pad
+	// checks below as well: a handful of the add-on's own controls, never a keypad of pictures.
+	MaxPressedImages = 4
 	// MaxKeypadRows and MinKeypadDigits: a scene is refused for MaxKeypadRows rows of three keys
 	// (buttons or chips of one or two characters) in one column, card or list section, at least
 	// MinKeypadDigits of whose keys read as digits (digitLike). Nine keys in three columns, mostly
@@ -375,13 +380,14 @@ var iconName = iconPattern
 
 // sceneCheck is one scene being checked: its target's limits, and what it has counted so far.
 type sceneCheck struct {
-	card   bool
-	line   bool // the card in FormLine
-	timer  func(string) bool
-	ids    map[string]bool
-	slotID string // direct canvas slot's id, so slot.id == slot.block.id is not flagged as duplicate
-	blocks int
-	images int
+	card    bool
+	line    bool // the card in FormLine
+	timer   func(string) bool
+	ids     map[string]bool
+	slotID  string // direct canvas slot's id, so slot.id == slot.block.id is not flagged as duplicate
+	blocks  int
+	images  int
+	pressed int // canvas image slots that take a tap (look2)
 }
 
 func tooLarge(format string, a ...any) *Error { return Errorf(CodeTooLarge, format, a...) }
@@ -758,18 +764,19 @@ func isBidiControl(r rune) bool {
 //     or mark drawn like one ("O" for 0, "l" for 1);
 //   - no keypad of digits: MaxKeypadRows rows of three keys each, in one column, card or list section,
 //     every key a button or chip labeled with one or two characters (keyLabel), with MinKeypadDigits or
-//     more of the keys digit-like. Icon-only keys (no label) are not keys. A page's name bar chips
+//     more of the keys digit-like. Icon-only keys (no label) are not keys,
+//     unless the icon draws a digit (digitIcon), which counts as one in both checks. A page's name bar chips
 //     (Block.Bar) are a row of keys ahead of the root's own (barFirst): where they do not fit in the bar
 //     they are drawn as a row at the top of the page, over the root's rows.
 func digitKeys(root *Block) error {
 	n := 0
 	var walk func(b *Block) error
 	walk = func(b *Block) error {
-		if (b.Type == BlockButton || b.Type == BlockChip) && digitLike(b.Label) {
+		if (b.Type == BlockButton || b.Type == BlockChip) && digitKey(b) {
 			n++
 		}
 		for i := range b.Bar {
-			if digitLike(b.Bar[i].Label) {
+			if digitKey(&b.Bar[i]) {
 				n++
 			}
 		}
@@ -782,6 +789,9 @@ func digitKeys(root *Block) error {
 			}
 		}
 		for i := range b.Slots {
+			if b.Slots[i].Press {
+				n++ // a picture may be drawn like a digit
+			}
 			if err := walk(&b.Slots[i].Block); err != nil {
 				return err
 			}
@@ -832,11 +842,11 @@ func digitKeypad(blocks []Block) bool {
 		for _, k := range blocks[i].Children {
 			isKey := k.Type == BlockButton || k.Type == BlockChip
 			switch {
-			case k.Type == BlockSpacer, isKey && len(bareLabel(k.Label)) == 0:
+			case k.Type == BlockSpacer, isKey && len(bareLabel(k.Label)) == 0 && !digitKey(&k):
 				continue
-			case isKey && keyLabel(k.Label):
+			case isKey && (keyLabel(k.Label) || digitKey(&k)):
 				keys++
-				if digitLike(k.Label) {
+				if digitKey(&k) {
 					inRow++
 				}
 			default:
@@ -863,7 +873,7 @@ func canvasDigitKeypad(slots []Slot) bool {
 	var keys []Slot
 	for _, s := range slots {
 		b := &s.Block
-		if (b.Type == BlockButton || b.Type == BlockChip) && keyLabel(b.Label) {
+		if (b.Type == BlockButton || b.Type == BlockChip) && (keyLabel(b.Label) || digitKey(b)) || s.Press {
 			keys = append(keys, s)
 		}
 	}
@@ -886,7 +896,8 @@ func canvasDigitKeypad(slots []Slot) bool {
 		if j-i >= 3 {
 			rows++
 			for _, k := range keys[i:j] {
-				if digitLike(k.Block.Label) {
+				// A picture that takes a tap is taken for a digit: the device cannot read it.
+				if k.Press || digitKey(&k.Block) {
 					digits++
 				}
 			}
@@ -922,6 +933,15 @@ var nearDigits = map[rune]bool{
 	'\u039f': true, '\u03bf': true, // Greek omicron
 	'\u041e': true, '\u043e': true, // Cyrillic o
 	'\u0399': true, '\u0406': true, '\u04c0': true, // Greek iota, Cyrillic i and palochka
+}
+
+// digitIcon is an icon that draws one digit ("mdi:numeric-7-circle") or a letter that passes for one
+// ("mdi:alpha-o" for 0).
+var digitIcon = regexp.MustCompile(`^mdi:(numeric-[0-9]|roman-numeral-([1-9]|10)|alpha-[oqdil])(-(box|circle|multiple|outline))*$`)
+
+// digitKey is whether a button or chip reads as one digit: by its label, or with no label by its icon.
+func digitKey(b *Block) bool {
+	return digitLike(b.Label) || len(bareLabel(b.Label)) == 0 && digitIcon.MatchString(b.Icon)
 }
 
 // digitLike is a label that reads as one digit on a key: a digit or other number character in any
@@ -1236,7 +1256,17 @@ func (b *Block) TapTarget(id string) bool {
 	if f, ok := b.Find(id); ok && (f.Type == BlockButton || f.Type == BlockChip) {
 		return true
 	}
-	return b.isItem(id)
+	return b.isItem(id) || b.pressedSlot(id)
+}
+
+// pressedSlot is whether id is one of the canvas's image slots that take a tap (Slot.Press, look2).
+func (b *Block) pressedSlot(id string) bool {
+	for i := range b.Slots {
+		if b.Slots[i].Press && b.Slots[i].ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // isItem is whether id is one of the scene's list items.

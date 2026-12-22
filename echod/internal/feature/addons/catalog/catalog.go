@@ -66,13 +66,17 @@ const (
 // (mic.listen, docs/mic1-plan.md), on every device, "wake1", add-on wake words (wake.detect,
 // docs/addon-wake-plan.md), on every device, "boards2", naming a board added to Boards
 // after the first list (newerBoards: the ThinkSmart View, the Dot 4 and the Dot 5), which an older
-// device would refuse the whole catalog for, and "audio1", an add-on's own audio (audio.play), on
+// device would refuse the whole catalog for, "boards3", likewise for the boards added after those
+// (newerBoards3: the Echo 4th gen), which a device that knows boards2 would still refuse, "boards4", likewise
+// again (newerBoards4: the 2019 Echo Dot 3rd gen), and "audio1", an add-on's own audio (audio.play), on
 // every device, and "category1", an entity's category (Entity.Category), which an older device would
 // refuse the manifest for, "text1", a text entity, a domain an older device does not know, and
-// "place1", the page of the device the entities are on (Version.Place). A version that
+// "place1", the page of the device the entities are on (Version.Place), "upload1", sounds the owner
+// uploads for the add-on on its card (sound.upload), on every device, and "calendar1", reading the
+// calendars this device shows (calendar.read), on every device. A version that
 // requires anything else is for a newer TECHO5, and is skipped. Each feature here is a field a version may use only when it requires the
 // feature: a device before stage 2 does not know the screen capability, and would refuse the catalog.
-var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelVideoStream1, addonapi.LevelTmp1, addonapi.LevelTurn1, addonapi.LevelTurn2, addonapi.LevelSkin1, addonapi.LevelFace1, addonapi.LevelStandin1, addonapi.LevelLibrary1, addonapi.LevelDevice1, addonapi.LevelPage1, addonapi.LevelCard1, addonapi.LevelSound1, addonapi.LevelVolume1, addonapi.LevelWeather1, addonapi.LevelRadio1, addonapi.LevelLook1, addonapi.LevelMic1, addonapi.LevelWake1, addonapi.LevelAudio1, addonapi.LevelCategory1, addonapi.LevelText1, addonapi.LevelPlace1, featureBoards2}
+var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelVideoStream1, addonapi.LevelTmp1, addonapi.LevelTurn1, addonapi.LevelTurn2, addonapi.LevelSkin1, addonapi.LevelFace1, addonapi.LevelStandin1, addonapi.LevelLibrary1, addonapi.LevelDevice1, addonapi.LevelPage1, addonapi.LevelCard1, addonapi.LevelSound1, addonapi.LevelVolume1, addonapi.LevelClaim1, addonapi.LevelWeather1, addonapi.LevelCalendar1, addonapi.LevelUpload1, addonapi.LevelRadio1, addonapi.LevelLook1, addonapi.LevelLook2, addonapi.LevelMic1, addonapi.LevelWake1, addonapi.LevelAudio1, addonapi.LevelCategory1, addonapi.LevelText1, addonapi.LevelPlace1, featureBoards2, featureBoards3, featureBoards4}
 
 // Catalog is the whole file.
 type Catalog struct {
@@ -357,7 +361,7 @@ var Families = []string{"show", "spot", "dot"}
 var Boards = map[string][]string{
 	"show": {"cronos", "checkers", "crown", "athena", "skylight", "thinksmart"},
 	"spot": {"rook"},
-	"dot":  {"biscuit", "radar", "donut", "cupcake", "brownie", "cannoli", "churro"},
+	"dot":  {"biscuit", "radar", "donut", "cupcake", "brownie", "cannoli", "churro", "laser", "crumpet"},
 }
 
 // newerBoards joined Boards after devices shipped with the first list. A device from before them
@@ -367,6 +371,21 @@ var newerBoards = []string{"thinksmart", "brownie", "cannoli", "churro"}
 
 // featureBoards2 is the feature a version requires when it names one of newerBoards.
 const featureBoards2 = "boards2"
+
+// newerBoards3 joined Boards after devices shipped knowing boards2 and newerBoards: such a device would
+// refuse a catalog with a version naming one, so that version requires featureBoards3 and the device
+// skips it.
+var newerBoards3 = []string{"laser"}
+
+// featureBoards3 is the feature a version requires when it names one of newerBoards3.
+const featureBoards3 = "boards3"
+
+// newerBoards4 joined Boards after devices shipped knowing boards3 and newerBoards3, so a version naming
+// one requires featureBoards4, for the same reason.
+var newerBoards4 = []string{"crumpet"}
+
+// featureBoards4 is the feature a version requires when it names one of newerBoards4.
+const featureBoards4 = "boards4"
 
 // Arches are the architectures a binary can be for.
 var Arches = []string{"arm", "arm64"}
@@ -749,8 +768,17 @@ func (v Version) uses() []string {
 	if slices.Contains(v.Capabilities, addonapi.CapVolumeSet) {
 		f = append(f, addonapi.LevelVolume1)
 	}
+	if slices.Contains(v.Capabilities, addonapi.CapButtonsClaim) {
+		f = append(f, addonapi.LevelClaim1)
+	}
 	if slices.Contains(v.Capabilities, addonapi.CapWeatherRead) {
 		f = append(f, addonapi.LevelWeather1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapCalendarRead) {
+		f = append(f, addonapi.LevelCalendar1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapSoundUpload) {
+		f = append(f, addonapi.LevelUpload1)
 	}
 	if slices.Contains(v.Capabilities, addonapi.CapMicListen) {
 		f = append(f, addonapi.LevelMic1)
@@ -798,6 +826,18 @@ func (v Version) uses() []string {
 			break
 		}
 	}
+	for _, b := range v.Boards {
+		if slices.Contains(newerBoards3, b) {
+			f = append(f, featureBoards3)
+			break
+		}
+	}
+	for _, b := range v.Boards {
+		if slices.Contains(newerBoards4, b) {
+			f = append(f, featureBoards4)
+			break
+		}
+	}
 	return f
 }
 
@@ -814,6 +854,10 @@ func (v Version) mayRequire(f string) bool {
 		return slices.Contains(v.Capabilities, addonapi.CapTurnStyle)
 	case addonapi.LevelCard1:
 		return slices.Contains(v.Capabilities, addonapi.CapScreen)
+	case addonapi.LevelLook2:
+		// A picture that takes a tap is in a canvas scene, which the catalog cannot see: a version with
+		// looks may say it needs one.
+		return v.Looks
 	case addonapi.LevelCategory1:
 		// Only the manifest lists categories, so the catalog cannot infer it; Manifest.Matches holds
 		// the manifest to it.

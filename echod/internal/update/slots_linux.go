@@ -108,6 +108,9 @@ func installRootfs(ctx context.Context, m Manifest, progress func(float32), phas
 	// The 2nd gen Show 5 on its 6.18 kernel runs from the pair 618/618b, which only its own init boots
 	// (slotctl works on that pair when it is the booted root; slots a and b are the 4.9 kernel's way back
 	// and are never touched). Any other root outside a and b is nobody's: nothing is fetched or written.
+	if imageMode() {
+		return errors.New("update: this unit keeps its system as SquashFS images; a root filesystem tree is never installed over it")
+	}
 	booted := bootedSlot()
 	pair := pairSlot(booted)
 	if booted != "" && booted != "a" && booted != "b" && !pair {
@@ -129,6 +132,11 @@ func installRootfs(ctx context.Context, m Manifest, progress func(float32), phas
 	// A kernel on trial (athena, update/kernel) has its tries to use first: a new slot on trial with it
 	// would share its boots, and a bad kernel would take the slot down with it.
 	if kernel.BackTo618Unfinished(kernel.Default) {
+		// On 6.18 this is the trial 'restore --to-6.18' started, running as it should: both commands below refuse
+		// there, and the update only has to wait for the trial to settle.
+		if isCronosMainline() {
+			return fmt.Errorf("update: 6.18 is on trial after 'techo5 tools kernel restore --to-6.18'; %s waits until it settles (five healthy minutes after it starts), or 'techo5 tools kernel restore --to-4.9' goes back to 4.9", m.Version)
+		}
 		return fmt.Errorf("update: going back to 6.18 did not finish; run 'techo5 tools kernel restore --to-6.18' again, or 'techo5 tools kernel clear' to stay on 4.9; %s waits until then", m.Version)
 	}
 	if kernel.OnTrial(kernel.Default) {
@@ -144,8 +152,9 @@ func installRootfs(ctx context.Context, m Manifest, progress func(float32), phas
 		if err == nil {
 			return nil
 		}
-		if ctx.Err() != nil || errors.Is(err, errSwitchFailed) {
-			// After the switch was asked for, slotctl's state is what it is: no tarball over it.
+		if ctx.Err() != nil || errors.Is(err, errSwitchFailed) || errors.Is(err, errOtherBoard) {
+			// After the switch was asked for, slotctl's state is what it is: no tarball over it. And the
+			// tarball of a release that is not for this device is not for it either.
 			return err
 		}
 		if errors.Is(err, errNoDelta) {
@@ -203,6 +212,11 @@ func installRootfs(ctx context.Context, m Manifest, progress func(float32), phas
 	if err := download(ctx, b, to, progress); err != nil {
 		return err
 	}
+	// One build can serve several boards, and an older release of it not this one (boardfit_linux.go).
+	if err := tarballServes(to, m.Version); err != nil {
+		os.Remove(to)
+		return err
+	}
 	// A store with room for one slot only (the Echo Dot 4th or 5th gen with Fire OS kept) cannot take a
 	// second: found out here, before slotctl unpacks anything, and the running slot is replaced at the reboot.
 	if plan, unpacked, _ := installPlan(to); plan == planInPlace {
@@ -222,7 +236,7 @@ func installRootfs(ctx context.Context, m Manifest, progress func(float32), phas
 	// slotctl says nothing at all until it returns.
 	report(phase, installStep)
 	stop := stillInstalling(phase)
-	cmd := exec.CommandContext(ctx, slotctl, "install", to)
+	cmd := withLock(exec.CommandContext(ctx, slotctl, "install", to))
 	out, err := cmd.CombinedOutput()
 	stop()
 	os.Remove(to)
@@ -241,9 +255,9 @@ func installRootfs(ctx context.Context, m Manifest, progress func(float32), phas
 		// with the switch, on trial with the slot, and a failed trial puts both back. A failure here
 		// leaves the old kernel and puts the old slot active again (it is good, the unit runs it).
 		next := pairOther(booted)
-		written, perr := prepareKernel(filepath.Join(storeDir, "slots", next), booted)
+		written, perr := prepareKernel(filepath.Join(storeRoot(), "slots", next), booted)
 		if perr != nil {
-			if back, serr := exec.CommandContext(ctx, slotctl, "switch", booted).CombinedOutput(); serr != nil {
+			if back, serr := withLock(exec.CommandContext(ctx, slotctl, "switch", booted)).CombinedOutput(); serr != nil {
 				return fmt.Errorf("update: the new slot's kernel could not be written (%w) and slot %s could not be made active again (%v: %s); "+
 					"the init boots slot %s, the one that fits the kernel", perr, booted, serr, bytes.TrimSpace(back), booted)
 			}
@@ -320,7 +334,9 @@ func pairInstallOK(booted, key string) error {
 		return fmt.Errorf("update: the 6.18 pair takes the arm-cronos618 rootfs, not %s", key)
 	}
 	if kernel.Chose49(kernel.Default) {
-		return errors.New("update: 4.9 was chosen by the owner (chose-4.9); no 6.18 slot is installed until `techo5 tools kernel restore --to-6.18`")
+		// Seen on 6.18 only when 'restore --to-4.9' was cut off after its mark and before the 4.9 image went back
+		// (it writes the mark first): running it again finishes going to 4.9.
+		return errors.New("update: 4.9 was chosen by the owner (chose-4.9); no 6.18 slot is installed until `techo5 tools kernel restore --to-6.18`, or run `techo5 tools kernel restore --to-4.9` again to finish going to 4.9")
 	}
 	// Before slotctl install empties the other slot: that slot holds the kernel the previous image (prev.img)
 	// belongs to, which a kernel rollback needs, and a failed or unreadable kernel state is not one to build on.
@@ -371,7 +387,7 @@ func OtherSlot() (Slot, bool) {
 	if !slotSystem() {
 		return Slot{}, false
 	}
-	return otherSlotIn(storeDir, bootedSlot()), true
+	return otherSlotIn(storeRoot(), bootedSlot()), true
 }
 
 // RollBack boots the other slot's release in place of this one: slotctl marks the booted slot bad and
@@ -388,8 +404,17 @@ func RollBack(rolled func()) error {
 	if !slotSystem() {
 		return errors.New("update: this device does not boot from slots, so there is nothing to roll back to")
 	}
+	if imageMode() {
+		// It takes the update lock itself, and a second one here would wait on this one.
+		return rollBackImage(context.Background(), rolled)
+	}
+	release, err := lockStore()
+	if err != nil {
+		return err
+	}
+	defer release()
 	booted := bootedSlot()
-	other := otherSlotIn(storeDir, booted)
+	other := otherSlotIn(storeRoot(), booted)
 	if err := canRollBack(booted, other); err != nil {
 		return err
 	}
@@ -408,7 +433,7 @@ func RollBack(rolled func()) error {
 			runningKernel(), runningBuild(), other.Name)
 	}
 	slog.Warn("update: rolling back to the other slot", "from", booted, "to", other.Name, "version", other.Version)
-	out, err := exec.Command(slotctl, "rollback").CombinedOutput()
+	out, err := withLock(exec.Command(slotctl, "rollback")).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("update: slotctl rollback: %w: %s", err, bytes.TrimSpace(out))
 	}

@@ -556,11 +556,14 @@ template:
 
 Then pass `sensor.radio_now` as `now` in `home_radio`.
 
-**The star on the player.** Tapping the star while a station plays saves it to your favorites. The
-device does that by calling a script named exactly `script.radio_favorite_add_station`, with one
-field, `station` (the station's name), using the Home Assistant token. Nothing creates the script;
-without it the screen says "Couldn't save the station" and names the script, and the log says
-`saving to favorites failed` with a `400`. This one adds the station to the favorites `input_select`:
+**The star on the player.** For Music Assistant music on a device with Music Assistant set up, the
+star shows and toggles Music Assistant's favorite for the track instead (see
+[Music library](dashboards.md#music-library)). Otherwise, tapping the star while a station plays
+saves it to your favorites. The device does that by calling a script named exactly
+`script.radio_favorite_add_station`, with one field, `station` (the station's name), using the Home
+Assistant token. Nothing creates the script; without it the screen says "Couldn't save the station"
+and names the script, and the log says `saving to favorites failed` with a `400`. This one adds the
+station to the favorites `input_select`:
 
 ```yaml
 radio_favorite_add_station:
@@ -707,11 +710,16 @@ A 2nd gen Show 5 (`cronos`) running TECHO5 on 4.9 can move to TECHO5's own Linux
 stays on the unit beside it, and the installer keeps the unit's 4.9 boot image in its backup folder
 (`backups/<serial>/way-back-4.9.img`) and on the unit, so there are always ways back:
 
-- **From 6.18, any time:** `techo5 tools kernel restore --to-4.9`, then reboot. The unit boots its 4.9
-  system again and remembers that you chose 4.9: no update moves it to 6.18 by itself.
-- **Back to 6.18 later:** on 4.9, `techo5 tools kernel restore --to-6.18`, then reboot. It puts back the
-  6.18 kernel from the 6.18 system still on the unit, on trial: if 6.18 does not settle within three
-  starts, the unit goes back to 4.9 by itself. If no 6.18 system is left on the unit, run the installer
+- **From 6.18, any time:** `techo5 tools kernel restore --to-4.9`. The unit restarts into its 4.9
+  system and remembers that you chose 4.9: no update moves it to 6.18 by itself.
+- **Back to 6.18 later:** on 4.9, `techo5 tools kernel restore --to-6.18`. It puts back the 6.18 kernel
+  from the 6.18 system still on the unit, on trial, and restarts: if 6.18 does not settle within three
+  starts, the unit goes back to 4.9 by itself. The 4.9 system is the release the unit had when it moved
+  to 6.18; if it is older than v1.6.85, it has no `--to-6.18` yet, so run the 6.18 system's own copy:
+  ```
+  S=$(cat /store/active618 2>/dev/null || echo 618); /store/slots/$S/usr/local/bin/techo5 tools kernel restore --to-6.18
+  ```
+  If no 6.18 system is left on the unit, run the installer
   again: on a unit where you chose 4.9 it asks you to type `CHOOSE-6.18` first (`--choose-618` in a
   script), and clears that choice once 6.18 answers. If 6.18 did not answer before the installer ended, it
   prints a `--finish-choice` command: run it once the unit is on 6.18, and it clears the choice after
@@ -763,3 +771,21 @@ If fastboot does not come up at all, the unlock's own recovery (see
 To go back to LineageOS: boot TWRP from `recovery` (run `/usr/local/bin/rebootto recovery` on the USB
 serial console or over SSH), flash the LineageOS zip (which rewrites `system`) and the LineageOS boot
 image.
+
+## The older route: the daemon beside LineageOS
+
+Before the Linux image, the daemon ran as an init service on LineageOS 18.1. That still works, on a
+unit with USB debugging and rooted debugging enabled:
+
+```powershell
+cd echod
+$env:GOOS='linux'; $env:GOARCH='arm'; $env:GOARM='7'; $env:CGO_ENABLED='0'
+go build -trimpath -ldflags '-s -w' -o ../bin/echod-arm ./cmd/echod
+cd ..
+.\tools\install-cronos.ps1 -Serial <adb serial> -Name "Kitchen" -KeyFile .\kitchen.psk
+```
+
+The installer puts the daemon in place as an init service, switches Android to its null audio HAL
+(the daemon owns the microphone and speaker), provisions the name, API key and wake word models, and
+reboots. Home Assistant then discovers the device as an ESPHome node; paste the key when asked.
+Android and any app on the screen keep running, silently.

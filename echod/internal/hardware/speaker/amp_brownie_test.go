@@ -1,4 +1,4 @@
-//go:build dot && cannoli && brownie
+//go:build dot && cannoli && brownie && !laser
 
 package speaker
 
@@ -114,16 +114,39 @@ func TestAmpSetStateOnTheDriversPage(t *testing.T) {
 	}
 }
 
-// The board's gate is the state alone: nothing for the mixer either way.
+// The 4.9 board's gate is the state alone (nothing for the mixer either way), while mainline 6.18
+// (arm64) disables the raw I2C idle gate so userspace never races tas5805m.c's trigger workqueue.
 func TestBrownieIdleGate(t *testing.T) {
-	if idleGate == nil || idleGate.state == nil {
-		t.Fatal("no idle gate")
+	oldGlob := brownieMAX98396Glob
+	oldArch := brownieArch
+	t.Cleanup(func() {
+		brownieMAX98396Glob = oldGlob
+		brownieArch = oldArch
+	})
+	brownieMAX98396Glob = filepath.Join(t.TempDir(), "max98396", "[0-9]*-*")
+
+	brownieArch = "arm"
+	g := brownieIdleGate()
+	if g == nil || g.state == nil {
+		t.Fatal("no idle gate on 4.9 arm TAS5805M brownie")
 	}
-	if seq := idleGate.sleep(); len(seq) != 0 {
+	if seq := g.sleep(); len(seq) != 0 {
 		t.Errorf("sleep writes the mixer: %+v", seq)
 	}
-	if on, unmute := idleGate.wake(true); len(on) != 0 || len(unmute) != 0 {
+	if on, unmute := g.wake(true); len(on) != 0 || len(unmute) != 0 {
 		t.Errorf("wake writes the mixer: on %+v, unmute %+v", on, unmute)
+	}
+
+	brownieArch = "arm64"
+	if g64 := brownieIdleGate(); g64 != nil {
+		t.Fatalf("mainline 6.18 arm64 brownie returned non-nil idle gate: %+v", g64)
+	}
+	var amp tas5805m
+	if err := amp.set(false); err != nil {
+		t.Errorf("tas5805m.set(false) on arm64 returned %v, want nil", err)
+	}
+	if err := amp.set(true); err != nil {
+		t.Errorf("tas5805m.set(true) on arm64 returned %v, want nil", err)
 	}
 }
 
@@ -183,7 +206,12 @@ func TestAmpSetStateCatchesTheDriversState(t *testing.T) {
 // and skip raw TAS5805M I2C writes.
 func TestBrownieAmpRevisionFromSysfs(t *testing.T) {
 	old := brownieMAX98396Glob
-	t.Cleanup(func() { brownieMAX98396Glob = old })
+	oldArch := brownieArch
+	t.Cleanup(func() {
+		brownieMAX98396Glob = old
+		brownieArch = oldArch
+	})
+	brownieArch = "arm"
 
 	t.Run("tas5805m_no_driver_dir", func(t *testing.T) {
 		brownieMAX98396Glob = filepath.Join(t.TempDir(), "max98396", "[0-9]*-*")
@@ -419,9 +447,9 @@ func withFakeBrownieMixer(t *testing.T, m *fakeBrownieMixer) {
 }
 
 func wantBrownieMAX98396OpenOps() []string {
-	return []string{
-		"set O04 I40 Switch=1",
-		"set O05 I41 Switch=1",
+	// On 6.18 DL2's routes are in the init and the speaker's path; on 4.9 they are the stream's (formatFor).
+	routes := byKernel([]string{"set O04 I40 Switch=1", "set O05 I41 Switch=1"}, nil)
+	return slices.Concat(routes, []string{
 		"set O04 I20 Switch=0",
 		"set O05 I21 Switch=0",
 		"set Speaker Safe Mode A=1", // quiet on open (initializeMixer)
@@ -438,7 +466,7 @@ func wantBrownieMAX98396OpenOps() []string {
 		"get Ramp Up Switch A=1",
 		"set Speaker Safe Mode A=0",
 		"get Speaker Safe Mode A=0",
-	}
+	}, routes)
 }
 
 // (a) Normal open on a MAX98396 Echo Dot 4th gen writes the stock speaker-maxim levels, reads each
@@ -757,7 +785,9 @@ func TestBrownieTAS5805MUnchangedNoMAXControlsTouched(t *testing.T) {
 		t.Fatalf("Close failed on TAS5805M board: %v", err)
 	}
 
-	if m.vals["O04 I40 Switch"] != 1 || m.vals["O05 I41 Switch"] != 1 ||
+	// On 4.9 DL2's routes are the stream's, written as it opens (formatFor), which this fake playback never does.
+	routed := byKernel[uint32](1, 0)
+	if m.vals["O04 I40 Switch"] != routed || m.vals["O05 I41 Switch"] != routed ||
 		m.vals["O04 I20 Switch"] != 0 || m.vals["O05 I21 Switch"] != 0 {
 		t.Errorf("DL2/I20/I21 switches unexpected: %+v", m.vals)
 	}
@@ -778,5 +808,24 @@ func TestBrownieTAS5805MUnchangedNoMAXControlsTouched(t *testing.T) {
 		if slices.Contains(m.found, ctl) {
 			t.Errorf("TAS5805M board looked up MAX98396 control %q (found=%v)", ctl, m.found)
 		}
+	}
+}
+
+// The Dot 4's gate moves its one amplifier, at 0-002c, and no other address.
+func TestTheDot4IdleGateMovesItsOneAmplifier(t *testing.T) {
+	var got []uint8
+	was, wasGlob := ampSetAt, brownieMAX98396Glob
+	ampSetAt = func(addr uint8, play bool) error {
+		got = append(got, addr)
+		return nil
+	}
+	brownieMAX98396Glob = filepath.Join(t.TempDir(), "none")
+	t.Cleanup(func() { ampSetAt, brownieMAX98396Glob = was, wasGlob })
+	g := brownieIdleGate()
+	if g == nil || !g.set(false) || !g.set(true) {
+		t.Fatal("the gate did not move the amplifier")
+	}
+	if !slices.Equal(got, []uint8{0x2c, 0x2c}) {
+		t.Errorf("the gate wrote to %#02x", got)
 	}
 }

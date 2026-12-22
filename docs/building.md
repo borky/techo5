@@ -113,6 +113,17 @@ go test -tags dot,cannoli,brownie ./...
 GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -tags dot,cannoli,brownie -o ../bin/echod-arm-brownie ./cmd/echod
 ```
 
+The Echo 4th gen (2020, `laser`) is the Dot 4th gen's build with its own board files,
+`-tags dot,cannoli,brownie,laser` (the same MT8512 platform, with six microphones on two TLV320ADC5140s,
+two TAS5805M amplifiers and twenty-four LEDs on two LP5036s), published alongside the other Dots on
+`techo5-dot` (`echod-arm-laser`, root filesystem `techo5-laser-rootfs`; installer `install-laser.py`):
+
+```
+cd echod
+go test -tags dot,cannoli,brownie,laser ./...
+GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -tags dot,cannoli,brownie,laser -o ../bin/echod-arm-laser ./cmd/echod
+```
+
 The Echo Pop 1st gen (`churro`, MT8519, arm64, Linux 6.18) is `-tags dot,cannoli,churro`, the Dot 5th gen's
 build with its own board files on a 64-bit userspace, published alongside the other Dots on `techo5-dot`
 (`echod-arm64-churro`; its kernel is built from `tools/linux/mt8519/kernel`):
@@ -313,6 +324,10 @@ are missing; a release built from a worktree needs them copied into its `bin/`. 
 iPhone group it with other AirPlay 2 speakers; where they can't run, the daemon keeps the classic receiver
 from Alpine. Its sources are checked against the SHA-256s in the script, and it prints the binaries' own.
 
+The Echo Dot 4th gen and the Echo Pop on Linux 6.18 have a 64-bit userland, so theirs are built with
+`-a arm64`, as `bin/techo5-shairport-sync-arm64` and `bin/techo5-nqptp-arm64`, against the aarch64 Alpine
+minirootfs in `inputs-churro/`. techo5-dot's `build-dot-rootfs.py` takes them by those names.
+
 ## The video decoder
 
 Every image carries a small ffmpeg for the video player and live cameras. It is not optional:
@@ -434,7 +449,7 @@ publishing its own releases needs its own key, a daemon built with its public ke
 `TECHO5_SIGN_KEY` never leaves the maintainer's machine — it is not a GitHub Actions secret, and the
 build itself does not need to happen locally to keep that true. Pushing a release tag runs
 [.github/workflows/build.yml](../.github/workflows/build.yml), which tests every device's build and
-builds `echod-arm`, `echod-arm-dot`, `echod-arm-donut`, `echod-arm-cannoli`, `echod-arm-brownie`, `echod-arm64-churro` and `echod-arm-spot`, the TECHO5 Deck agents and, on a Show tag, the Show 8 2nd gen's U-Boot (the boot
+builds `echod-arm`, `echod-arm-dot`, `echod-arm-donut`, `echod-arm-cannoli`, `echod-arm-brownie`, `echod-arm-laser`, `echod-arm64-brownie`, `echod-arm64-churro` and `echod-arm-spot`, the TECHO5 Deck agents and, on a Show tag, the Show 8 2nd gen's U-Boot (the boot
 layer), on GitHub's own runners, attesting (via
 Sigstore, keyless) that they came from that exact commit and tag — so anyone, not just the maintainer,
 can check a release actually matches this repo's source instead of trusting that it does.
@@ -464,8 +479,9 @@ The Show release also carries the Show 8 2nd gen (athena) and Skylight files: `-
 `tools/linux/thinksmart/release-images.sh` prints with it), and athena's U-Boot from CI as `-AthenaUBoot`
 and `-AthenaUBootSource`. The param block in `tools/release.ps1` says what each one is.
 
-The Show 5 2nd gen on Linux 6.18 (cronos) goes in the same release as `-Cronos618Rootfs`, `-Cronos618Boot` and
-`-Cronos618Source`, all three or none (a release without them leaves the units on 6.18 where they are). Build them from one
+The Show 5 2nd gen on Linux 6.18 (cronos) goes in the same release as `-Cronos618Rootfs`, `-Cronos618Boot`,
+`-Cronos618Source` and `-Cronos618WifiSource` (build.sh's `mt76x8_wlan-cronos-source.tar.xz`, the Wi-Fi module's complete source,
+published as `mt76x8-wlan-techo5-cronos618-<version>-source.tar.xz`), all four or none (a release without them leaves the units on 6.18 where they are). Build them from one
 kernel build: `BOARD=cronos LLVM=1 tools/linux/mt8163/kernel/build.sh` writes `boot-cronos.img`, `rootfs-modules-cronos.tar.gz`
 and `linux-<kver>-techo5-mt8163-source.tar.xz` (its `check-boot.py --system` runs inside), then
 `MODULES_TGZ=<out>/rootfs-modules-cronos.tar.gz KERNEL_IMAGE=<out>/boot-cronos.img tools/linux/cronos618/build-rootfs.sh --version vX.Y.Z OUT.tar.gz`

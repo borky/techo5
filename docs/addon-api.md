@@ -95,9 +95,11 @@ Each is one line on the consent screen, word for word:
 | `events` | Sends events of its own to Home Assistant. | `event.fire` |
 | `speak` | Says words on this device. | `speak`, `speak.cancel` |
 | `sound` | Plays short sounds on this device. | `sound.play` |
+| `sound.upload` | Plays sounds you upload for it on this page. | `uploads.list`; the `uploads` event; `sound.play`'s `upload` (requires `upload1`; only beside `sound`; Shows, Spot and Dots) |
 | `sound.tone` | Changes the tone of everything this device plays, with up to 5 filters, within 6 dB. | `tone.set`, `tone.clear` (requires `sound1`; Shows, Spot and Dots) |
 | `volume.set` | Changes the volume of this device and mutes or unmutes its speaker. | `volume.set` (requires `volume1`) |
 | `weather.read` | Reads this device's weather and forecast: now, today's high and low, and the next few hours. | `weather.get`; the `weather` event (requires `weather1`) |
+| `calendar.read` | Reads the calendars this device shows: the titles and times of events now and in the next two weeks. | `calendar.get`; the `calendar` event (requires `calendar1`) |
 | `timers` | Sets timers that ring on this device (silent in quiet hours). | `timer.start`, `timer.cancel`, `timer.list` |
 | `keepawake` | Keeps the screen on while you use it. | `awake.hold`, `awake.renew`, `awake.release` |
 | `settings` | Has settings of its own on this page. | `settings.get`, `settings.reply` |
@@ -121,6 +123,7 @@ Each is one line on the consent screen, word for word:
 | `ha.read` | **Reads these from Home Assistant, as they change: *light.example, weather.example (its temperature)*.** | `ha.get`; `ha.state` events (stage 3, requires `voice1`) |
 | `ha.call` | **Asks Home Assistant to run these actions, on the entities it reads and no others: *light.turn_on*.** | `ha.call` (stage 3, requires `voice1`) |
 | `buttons` | Is told when this device's buttons are pressed; the device still does what it always does. | the `button` event (stage 4, requires `device1`) |
+| `buttons.claim` | Takes presses of this device's action button for itself; the device then leaves those presses to it. | `buttons.claim`; claimed presses as `button` events (requires `claim1`; only where there is an action button: the Echo Dots but the Echo Pop, the Echo Input and the Echo 2nd gen) |
 | `device.state` | Knows whether the microphones are muted, the volume, whether the speaker is muted, the screen, night, Do not disturb and quiet hours, and whether Home Assistant and Wi-Fi are connected, with the signal's strength. | `device.status`; the `device.state` event (stage 4, requires `device1`) |
 | `alarms.read` | Sees the alarms and timers set on this device. | `alarms.list`; the `alarms` event (stage 4, requires `device1`) |
 | `library.read` | **Reads the files in the folders of your network libraries that you choose for it: *Your game collection (.nes, .gba, .chd); System firmware files*.** | `library.status`, `library.list`, `library.stat`, `library.open`, `library.close`, `library.forget`; `library.state` events and `files.sock` (requires `library1`; not on the Dots) |
@@ -255,7 +258,7 @@ at all is answered with id 0.
 | `rate_limited` | past a rate limit |
 | `busy` | a queue is full, a count is reached, or it is quiet hours; for `screen.open`, nobody asked for the page, or another add-on holds the screen; for `screen.hold`, Home Assistant has not just called one of the add-on's commands or switches; for `tone.set`, another add-on already holds `sound.tone` |
 | `unavailable` | Home Assistant is not connected, or what it needs isn't there; for `ha.call`, also that Home Assistant does not let the device perform actions; for library ops, no folder chosen or share unreachable |
-| `not_found` | a library path does not exist (`library1`), or `radio.play` names a station not on the device's radio list (`radio1`) |
+| `not_found` | a library path does not exist (`library1`), `radio.play` names a station not on the device's radio list (`radio1`), or `sound.play`'s `upload` names a sound not uploaded for it (`upload1`) |
 | `internal` | the device could not do it (the reason stays in the device's log) |
 
 ## Limits
@@ -323,7 +326,9 @@ Drops the add-on's words not yet said: `{"dropped": 2}`.
 
 `{"name": "chime"}` plays one of `chime`, `done`, `error` and `tick` over whatever is playing;
 `{"file": "ding.wav"}` plays a WAV among the add-on's extra files, pinned by the catalog: mono, 16-bit
-PCM, 8 to 48 kHz, at most 5 seconds and 512 KB. At most one a second; `busy` in quiet hours.
+PCM, 8 to 48 kHz, at most 5 seconds and 512 KB. With `sound.upload`, `{"upload": "rain.wav"}` plays a
+sound the owner uploaded for it (see [Sounds you upload](#sounds-you-upload-upload1)). Exactly one of
+the three. At most one a second; `busy` in quiet hours.
 
 ### timer.start, timer.cancel, timer.list
 
@@ -732,9 +737,10 @@ each read as a single digit is refused (`bad_request`, saying so): that is a PIN
 has 1 to 9, then back, 0 and OK), and the PIN pad is the device's own. A digit in any script counts
 (fullwidth, Arabic-Indic, circled, Roman numerals), as does a keycap ("1️⃣": variation selectors and the
 enclosing keycap are not counted), a digit in one pair of brackets ("(0)", "[1]"), and a letter or mark
-drawn like one: O, o, Q, D, l, I and |, and the Greek and Cyrillic look-alikes of O and I. A keypad of
+drawn like one: O, o, Q, D, l, I and |, and the Greek and Cyrillic look-alikes of O and I. So does a button or chip with
+no label whose icon draws a digit or such a letter (`mdi:numeric-7-circle`, `mdi:alpha-o`). A keypad of
 digits is refused too, short of ten: three or more rows, in one column, card or list section, of
-exactly three buttons or chips (spacers and icon-only buttons aside) labeled with one or two characters
+exactly three buttons or chips (spacers and buttons with other icons and no label aside) labeled with one or two characters
 each, six or more of whose keys read as digits in the sense above. A page's name bar chips count as a
 row ahead of its root's own rows (and of each of a root list's sections), since they can be drawn as a
 row at the top of the page. So a calculator's digit keys are
@@ -792,7 +798,8 @@ every limit; a patch of an id the scene does not have is `bad_request`.
 
 `screen.open` asks for the add-on's page to be brought up, in answer to somebody: so "start cooking"
 opens the recipe. It is allowed only for 5 seconds after a person asked something of the add-on, which
-is one of its commands sent to it (from Home Assistant, by voice, or by its button), or a tap on its
+is one of its commands sent to it (from Home Assistant, by voice, or by its button), one of its switch
+or text entities set from Home Assistant (a text from TECHO5 after v1.6.86), or a tap on its
 tile, its card or one of its blocks (a command that comes during a voice turn keeps that window open
 until the turn ends, at most 30 seconds, and it starts again when the voice goes back to `idle`);
 at any other time it is answered `busy`, and nothing is brought
@@ -1700,6 +1707,22 @@ Each entry in `slots` has:
 | `box` | Required `[x, y, w, h]` as finite fractions `0..1` of the screen (`w > 0`, `h > 0`, `x >= 0`, `y >= 0`, `x + w <= 1`, `y + h <= 1`). |
 | `block` | Required existing block of type `text`, `button`, `chip`, `image`, `progress`, `dots`, `stepper`, or `list`, with its normal fields and limits. Containers (`column`, `row`, `card`), `divider`, `spacer`, `toggle`, and nested `canvas` are refused. |
 | `color` | Optional `"#rrggbb"` hex color for a `text` slot's ink. Allowed only on `text` slots (buttons and chips always keep the device's own theme colors). |
+| `press` | Optional `true` on an `image` slot (`look2`): a tap on the picture sends `touch` with the slot's `id`, as a button's tap does with its own. Allowed only on `image` slots. |
+
+**A picture that takes a tap** (`look2`). Buttons and chips always wear the device's theme. To draw
+your own control instead, such as "NEXT" lit in an LED panel's dots, put it as an image and set
+`"press": true` on its slot. The picture is drawn at the slot's box as it is. What takes the finger is
+grown to the device's button size around it, as for any tappable slot. A version that sets `press`
+lists `"look2"` in `"requires"` beside `"look1"`: firmware from before it refuses the key.
+
+The device can't read a picture, so a scene may have at most 4 of them that take a tap, and the PIN-pad
+checks count each one as a key drawn like a digit. They are for a few controls of your own, never a
+keypad.
+
+```json
+{"id": "next", "box": [0.82, 0.82, 0.16, 0.15], "press": true,
+ "block": {"type": "image", "name": "next_leds"}}
+```
 
 `scene.patch` replaces a slot's `block` by its slot `id`, keeping the slot's `id`, `box` and `color`.
 The whole resulting canvas is re-checked at every `scene.patch`, and the one-a-second patch merge still
@@ -2188,7 +2211,9 @@ nothing away from the device or from Home Assistant's automations by listening.
 `button` is `action`, `mute`, `volume_down`, `volume_up` or `power`, whichever the board has (the Shows
 and the Spot have no action button); `press` is `press`, `hold`, `long_hold`, or, for the action button,
 `double_press` and `triple_press`. As in Home Assistant, a double press arrives as `press`, `press`,
-`double_press`, and repeats while a volume button is held are not sent.
+`double_press`, and repeats while a volume button is held are not sent. A press the device left to an
+add-on that claimed it ([Button claims](#button-claims-claim1)) reaches that add-on with `"claimed": true`,
+even without `buttons`, and the others as an ordinary press.
 
 ### device.status and device.state (`device.state`)
 
@@ -2379,6 +2404,57 @@ A request for the volume and mute the device already has changes nothing: nothin
 shown. A request with both mutes before it sets the level, and sets the level before it unmutes. At most 4
 times a second after a burst of 10 (`rate_limited` past that, counting as a strike toward the ban).
 
+## Button claims (`claim1`)
+
+With `buttons.claim` an add-on takes presses of the action button for itself: the device then leaves
+those presses to it, with no turn, setup page, radio or Bluetooth pairing of its own, and tells the add-on
+each one as a `button` event with `"claimed": true`. Home Assistant's button events still report every
+press, so an automation there can give a claimed press a job of its own. A version that uses it requires
+`claim1` beside `api1`, so a device built before `claim1` skips the version rather than refusing the
+catalog. Only the action button can be claimed: the mute is a latch only the button itself releases, and
+the volume keys ramp and make up combinations of their own. Devices without an action button (the Shows,
+the Spot, the Echo Pop) refuse nothing but never have a press to leave.
+
+```json
+{"id": "keys", "api": 1, "capabilities": ["buttons.claim", "entities"], "...": "the rest as for any add-on"}
+{"version": "0.1.0", "requires": ["api1", "claim1"], "api": 1, "capabilities": ["buttons.claim", "entities"], "...": "..."}
+```
+
+### buttons.claim
+
+```json
+{"claims": [{"button": "action", "press": "press"}, {"button": "action", "press": "double_press"}]}
+```
+
+The add-on's claims become exactly this list, and the answer is the list in force; `{"claims": []}` gives
+every press back. `press` is `press`, `double_press`, `triple_press`, `hold` or `long_hold`, as the
+`button` event names them. A long hold comes after the same press's hold and always goes where that hold
+went: an add-on that has the hold has the long hold too, as `"claimed": true` and whether or not it lists
+`long_hold`, also when its claim ends in between, so on a Dot holding on does not start Bluetooth pairing.
+A hold the device kept stays the device's. `long_hold` is claimed only together with `hold`. The first press of a double or triple likewise acts on
+its own, and would start a turn, so `double_press` and `triple_press` are claimed only together with
+`press`. A list that names another button, an unknown press or one
+press twice is refused with `bad_request`, and one that names a press another add-on holds with `busy`;
+either way nothing changes. At most 2 times a second after a burst of 10.
+
+Claims are kept in memory only. They go with the add-on's last connection, when it stops and when it is
+removed, so an add-on that crashes gives the button back. An add-on keeps what it wants to claim in its
+own state and claims again after `hello`.
+
+The device keeps a press something on it is waiting for, and the add-on is not told it as claimed then: a
+call ringing or up (the button answers and hangs up), a ringing alarm or timer, a turn running or an
+announcement playing (a press ends them), talking through a camera or recording takes, a video, the
+setup page, a house word or first run waiting for a press to let someone in, Wi-Fi setup over Bluetooth
+waiting for one to let the phone in, and the sign-in a Dot on a hotel's network takes presses for. A
+`press` is also the device's while the wake light an alarm left on is up and no music plays: it turns
+the light off. A `hold` or `long_hold` is the add-on's only while Home Assistant is connected: without it,
+the hold is the way to the setup page.
+
+Each press of a double or triple is reported on its own first, so an add-on that claims `press` and not
+`double_press` leaves a quick second press to the device: on a Dot, two taps start or stop the radio kept
+on it, and stop music Music Assistant plays. Claim `double_press` beside `press` (and act on it or not)
+to keep the button to yourself.
+
 ## Weather (`weather1`)
 
 With `weather.read` an add-on reads the weather and forecast the device already has, so a home face or
@@ -2444,6 +2520,109 @@ never the same weather twice in a row. The device fetches the forecast about as 
 does; an add-on does not make it fetch more. When the forecast goes stale the add-on is not told, so it
 should treat a `weather.get` that says `available: false`, or an `updated` older than it likes, as no
 weather. Add-ons also run on Dots, which have no screen: nothing here needs one.
+
+## Calendar (`calendar1`)
+
+With `calendar.read` an add-on reads upcoming events from the calendars this device already shows, with
+or without Home Assistant. It is read only. Nothing is given about which calendar an event is on: never
+a calendar's name, entity ID, feed address, description, location or color. Events from calendars hidden
+on this screen are left out. A version that uses `calendar.read` requires `calendar1` beside `api1`, so
+a device built before `calendar1` skips the version rather than refusing the catalog. It works on every
+device family (Shows, Spot and Dots). Its consent line is an ordinary one: *Reads the calendars this
+device shows: the titles and times of events now and in the next two weeks.*
+
+```json
+{"id": "daytimer", "api": 1, "capabilities": ["calendar.read", "screen.face"], "...": "the rest as for any add-on"}
+{"version": "0.1.0", "requires": ["api1", "screen1", "face1", "calendar1"], "api": 1, "capabilities": ["calendar.read", "screen.face"], "...": "..."}
+```
+
+### calendar.get and the calendar event
+
+`calendar.get` takes `{}` and answers the upcoming events now. The `calendar` event sends the same
+again, all of it, when the device's calendar changes.
+
+```json
+{
+  "available": true,
+  "until": "2027-01-03T00:00:00-06:00",
+  "events": [
+    {"title": "Dentist", "start": "2026-12-20T15:00:00-06:00", "end": "2026-12-20T16:00:00-06:00"},
+    {"title": "Holiday", "start": "2026-12-25", "end": "2026-12-26", "all_day": true}
+  ]
+}
+```
+
+| Field | Means |
+| --- | --- |
+| `available` | `false`, with nothing else in the answer, when the device shows no calendar or has not read it yet |
+| `until` | the end of the 14 days covered, today being the first: a midnight (RFC 3339, the device's time zone) |
+| `more` | `true` when more than 50 events matched and some were left out; left out otherwise |
+| `events` | events not yet over now that begin before `until`, earliest first, at most 50. Left out when `available` is `true` and nothing is coming up |
+| `events[].title` | the event's title; left out if empty |
+| `events[].start`, `end` | for timed events, RFC 3339 in the device's time zone. For all-day events, dates (`"2006-01-02"`), with `end` the day after the last day (as in iCalendar and Home Assistant) |
+| `events[].all_day` | `true` for an all-day event; left out otherwise |
+
+The `calendar` event goes to every add-on granted `calendar.read` when the device's calendar changes, at
+most once a minute (a change inside that minute is held, and the latest one sent when it has passed),
+and never the same calendar twice in a row. The device reads its calendars again about every 15 minutes.
+Don't count on an event being sent the moment something ends: drop it yourself once its `end` passes. In Go: `Client.CalendarGet`.
+
+## Sounds you upload (`upload1`)
+
+With `sound.upload` the owner can give an add-on sounds of their own: the add-on's card on the setup page
+gets *Its sounds*, a list with a Delete for each and an Upload for a WAV file, behind the page's let-in
+and its token like every form there. A thinking-sound or chime add-on can then play the owner's sounds
+rather than only the ones its release pinned. A version that uses `sound.upload` requires `upload1`
+beside `api1`, and lists `sound` too (playing them is `sound.play`), so a device built before `upload1`
+skips the version rather than refusing the catalog. It works on every device family (Shows, Spot and
+Dots). Its consent line is an ordinary one: *Plays sounds you upload for it on this page.*
+
+```json
+{"id": "thinking-sounds", "api": 1, "capabilities": ["sound", "sound.upload", "voice.events"], "...": "the rest as for any add-on"}
+{"version": "0.1.0", "requires": ["api1", "voice1", "upload1"], "api": 1, "capabilities": ["sound", "sound.upload", "voice.events"], "...": "..."}
+```
+
+Each sound is checked when it is uploaded exactly as a pinned sound is before it plays: a WAVE file of
+mono, 16-bit PCM, 8 to 48 kHz, at most 5 seconds and 512 KB (`addonapi.ParseWAV`). Nothing is converted;
+the card says what it takes. Its name is the file's, made a sound's name: lowercase letters, digits,
+`-` and `_`, ending in `.wav`, at most 48 characters (`Thinking Sound #2.WAV` is kept as
+`thinking-sound--2.wav`); a file of the same name replaces it. An add-on may have at most 32 sounds,
+4 MB in all (`addonapi.MaxUploads`, `addonapi.UploadQuota`); an upload past either is refused whole.
+
+They are kept in the add-on's own folder, `/data/techo5-addons/<id>/uploads/`, beside its state folder
+rather than in it: the folder and each sound are root's, mode `0700` and `0600`, written only by the
+device, so the add-on can neither change them nor point one at another file, and the device reads each
+one again, through no link, before it plays it. The add-on never reads them itself; it lists them and
+plays them by name. They stay through the add-on's updates, are deleted by an update that no longer has
+`sound.upload`, and go when the add-on is removed; removing it with *Also delete what it keeps* unticked
+keeps them, with its settings, for installing it again.
+
+Storage is written only when the owner uploads or deletes a sound (a temporary file synced and renamed
+over the name, so a power cut leaves the old sound or the new): at most 4 MB for each add-on, once,
+and nothing on a timer or from the add-on.
+
+### uploads.list and the uploads event
+
+`uploads.list` takes `{}` and answers every sound uploaded for the add-on, by name, with how much of its
+quota they use. The `uploads` event sends the same again, all of it, each time the owner uploads or
+deletes one.
+
+```json
+{"uploads": [{"name": "hmm.wav", "bytes": 96044}, {"name": "rain.wav", "bytes": 480044}],
+ "used": 576088, "quota": 4194304, "max": 32}
+```
+
+`sound.play` `{"upload": "rain.wav"}` plays one; a name not uploaded is `not_found`, a name that is not a
+sound's name is `bad_request`, and without `sound.upload` it is `denied`. An add-on served over a stream
+with no folder for them answers `unavailable`. In Go: `Client.Uploads` and `Client.PlayUpload`;
+`addonapi.ValidUploadName` and `addonapi.UploadName` check and make names as the device does.
+
+### Testing uploads with the fake daemon
+
+`techo5-addon-fake` stands in for the card from the keyboard: `upload FILE` keeps a WAV as the page would,
+under the name the page would give it, checked the same way and held to the same quota, and sends the
+`uploads` event; `unupload NAME` deletes one; `uploads` lists them. They are kept in `-uploads DIR`, or
+in a temporary folder emptied when the fake ends.
 
 ## Room audio (`mic1`)
 
@@ -2803,7 +2982,8 @@ done, and takes from the keyboard what a device would send: `command NAME [JSON]
 `entity ID JSON`, `push ID`, `settings JSON`, `test [JSON]`, `stop` and `quit`; for stage 4, `nearmiss WORD PEAK
 [CUTOFF]`, `button NAME [PRESS]`, `state FIELD VALUE`, `alarm HH:MM [DAYS]`, `locale FIELD VALUE` and
 `shutdown [WHY]` send `near_miss`, `button`, `device.state`, `alarms`, `locale` and `shutdown`; `weather [TEMP|off]`
-changes the fake's forecast and sends `weather`; `help` lists them all. `-settings values.json`
+changes the fake's forecast and sends `weather`; `calendar [TITLE|off]` changes the fake's calendar and
+sends `calendar`; `help` lists them all. `-settings values.json`
 gives it settings to start with, and `-family spot` or `dot` changes the device hello describes (a dot
 refuses the screen, as a Dot does).
 
@@ -2898,4 +3078,4 @@ in `techo5-addon-fake` exercises `radio.state` against a small fake station list
 `PanelRelease` take and give back the panel, and `Client.WatchPanel` has its events arrive decoded on
 a channel of their own (`panel1`); `Client.DeviceStatus` and `AlarmsList` ask `device.status` and
 `alarms.list` (`device1`); `Client.LibraryForget` asks `library.forget`; and `Canvas` and
-`CanvasSlot` build a `canvas` (`look1`).
+`CanvasSlot` build a `canvas` (`look1`); set a slot's `Press` for a picture that takes a tap (`look2`).

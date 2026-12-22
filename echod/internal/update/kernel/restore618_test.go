@@ -311,6 +311,28 @@ func TestRestoreTo618FailureLeavesTheUnitAsItWas(t *testing.T) {
 }
 
 // A power cut after any step leaves 4.9 or a 6.18 kernel on trial, and the command runs again.
+func TestRestoreTo618RetryThatFailsKeepsTheLeftoverTrialsSlot(t *testing.T) {
+	// a run cut off after its state, then run again in the same boot, and this time the slot step fails: the
+	// leftover trial keeps the prev-slot it had (the update hold and Clear read it), not a trial without one
+	r := newRig618(t)
+	writeFile(r.p.file(chose49), []byte("x\n"))
+	writeFile(r.p.file("prev.img"), r.old49)
+	writeFile(r.p.file("prev.sha256"), []byte(sha(r.old49)+"\n"))
+	writeFile(r.p.file("prev-slot"), []byte("a\n"))
+	r.p.writeState(state{kind: "trial", tries: Tries, written: sha(r.k618), length: len(r.k618), shipped: sha(r.k618)})
+	Make618Next = func(string) error { return errors.New("store is read-only") }
+	if err := RestoreTo618(r.p); err == nil {
+		t.Fatal("went on without a slot")
+	}
+	b, err := os.ReadFile(r.p.file("prev-slot"))
+	if err != nil || string(b) != "a\n" || readState(t, r.p).kind != "trial" || !r.holds(r.old49) {
+		t.Fatalf("prev-slot %q (%v), state %q", b, err, readState(t, r.p).kind)
+	}
+	if !BackTo618Unfinished(r.p) {
+		t.Fatal("the leftover trial no longer reads as an unfinished way back to 6.18")
+	}
+}
+
 func TestRestoreTo618PowerCutBetweenSteps(t *testing.T) {
 	for _, step := range []string{"after files", "after state", "after slot"} {
 		r := newRig618(t)
@@ -505,5 +527,67 @@ func TestStatusSaysTheChoiceAndAnUnfinishedWayBackTo618(t *testing.T) {
 	writeFile(r.p.file("prev-slot"), []byte("a\n"))
 	if s := Status(r.p); !strings.Contains(s, "way back to 6.18") {
 		t.Fatalf("no way back in %q", s)
+	}
+}
+
+// The slot's own slotctl makes it next when it knows use618 (a 4.9 system older than use618 has a slotctl
+// without it); a slot without one, one that does not know it, or a link falls back to the system's.
+func TestSlotctlForPrefersTheSlotsOwn(t *testing.T) {
+	oldS := SlotStore
+	SlotStore = filepath.Join(t.TempDir(), "slots")
+	t.Cleanup(func() { SlotStore = oldS })
+	dir := filepath.Join(SlotStore, "618b", "usr/local/sbin")
+	own := filepath.Join(dir, "slotctl")
+	if got := slotctlFor("618b"); got != systemSlotctl {
+		t.Fatalf("no slotctl in the slot: got %s, want %s", got, systemSlotctl)
+	}
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(own, []byte("#!/bin/sh\ncmd_status() { :; }\n"), 0o755)
+	if got := slotctlFor("618b"); got != systemSlotctl {
+		t.Fatalf("a slotctl without use618: got %s, want %s", got, systemSlotctl)
+	}
+	os.WriteFile(own, []byte("#!/bin/sh\ncmd_use618() { :; }\n"), 0o644)
+	if got := slotctlFor("618b"); got != own {
+		t.Fatalf("a slotctl with use618: got %s, want %s", got, own)
+	}
+	os.Remove(own)
+	other := filepath.Join(t.TempDir(), "slotctl")
+	os.WriteFile(other, []byte("#!/bin/sh\ncmd_use618() { :; }\n"), 0o755)
+	if err := os.Symlink(other, own); err != nil {
+		t.Skip(err)
+	}
+	if got := slotctlFor("618b"); got != systemSlotctl {
+		t.Fatalf("a link: got %s, want %s", got, systemSlotctl)
+	}
+}
+
+// The real slotctl in this tree is what a 6.18 slot carries, and slotctlFor takes it.
+func TestSlotctlForKnowsTheTreesSlotctl(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "tools", "linux", "slotctl"))
+	if err != nil {
+		t.Skip(err)
+	}
+	if !bytes.Contains(b, []byte("cmd_use618")) {
+		t.Fatal("tools/linux/slotctl has no cmd_use618: slotctlFor would never take a slot's own")
+	}
+}
+
+// A prev-slot that is there and cannot be read (a directory in its place) is refused before anything is
+// written: a failed run could not put it back as it was.
+func TestRestoreTo618RefusesAnUnreadablePrevSlot(t *testing.T) {
+	r := newRig618(t)
+	before := bytes.Clone(r.boot())
+	if err := os.MkdirAll(r.p.file("prev-slot"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := RestoreTo618(r.p)
+	if err == nil || !strings.Contains(err.Error(), "prev-slot") {
+		t.Fatalf("err %v", err)
+	}
+	if !bytes.Equal(r.boot(), before) || len(r.made) != 0 || r.state() != "" {
+		t.Fatal("refused but changed something")
+	}
+	if _, e := os.Stat(r.p.file("prev.img")); e == nil {
+		t.Fatal("refused but wrote prev.img")
 	}
 }

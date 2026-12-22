@@ -170,6 +170,11 @@ func OwnsPress(fn func() bool) {
 	owner.fn = fn
 }
 
+// PressOwned is whether a press of the action button now would be somebody else's (OwnsPress): the
+// setup page, a house word or first run waiting for one. An add-on's claim on the button stands back
+// for it (addonhost).
+func PressOwned() bool { return pressOwned() }
+
 // pressOwned is whether the press now being handled is somebody else's.
 func pressOwned() bool {
 	owner.mu.Lock()
@@ -488,6 +493,9 @@ func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chime
 // Busy reports whether a turn is running, for anything that has to leave the speaker alone while one
 // is.
 func (v *Voice) Busy() bool { return v.turn.Busy() }
+
+// Replying reports whether the turn's answer is being said.
+func (v *Voice) Replying() bool { return v.turn.Phase() == phaseReplying }
 
 // Listening reports whether a voice turn is currently listening to the microphone. While listening,
 // a reported add-on wake word is part of the user's command and is ignored rather than interrupting.

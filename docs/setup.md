@@ -6,6 +6,7 @@ later, and most of it is optional.
 
 Photos, weather, cameras, the screen and the settings lock are for devices with a screen: the Show
 and the Spot. On a Dot, steps 1, 5, 7, 10, 11 and 13 apply, and so does **Wi-Fi quiet hours**, under [Night](#night).
+An Echo Dot 4th gen with clock also has [its clock display](#the-clock-on-an-echo-dot-4th-gen-with-clock).
 
 In the examples the device is named `office`. Use your own device's name: the actions are
 `esphome.<node>_...` and the entities `switch.<node>_...` and so on.
@@ -1523,6 +1524,11 @@ device's fonts folder over SSH ([Set the SSH authorized keys](actions.md#set-the
   camera stills come back, or restart.
   The v1.0.1 boot image fixes it ([updating the boot image](install.md#updating-the-boot-image)); with
   it, holding the button mutes like a tap. The 2nd gen Show 5 is not affected.
+- **Presence detection on the Echo Dot 4th and 5th gen** (off by default; the same switch, sensor and
+  sensitivity in Home Assistant): the Dot plays a tone too high to hear and listens for somebody moving
+  in the room. **Motion** turns off 30 seconds after the last movement. Nothing is measured while the
+  Dot plays anything else. Keep it away from things that move air: with several computers a few feet
+  away, their fans held Motion on all the time, and the same Dot worked as it should in a quiet room.
 - **Person detection** (Show and Spot, off by default; the **Person detection** switch in
   Home Assistant, which works only with Presence detection on): tells a person from anything else
   that moves, such as a curtain, a pet or the light changing, and can see somebody sitting still.
@@ -1682,6 +1688,10 @@ moment after it ends, though, and the first syllables of a request said without 
 before that moment and be lost. Turn this on to reach back a quarter of a second further, as a request
 with no wake sound does. It only takes effect with **Microphone echo cancellation** on, and the end of
 the wake word then reaches speech-to-text with the request.
+
+With one of Amazon's wake words the device knows when the word ended. A request with no wake sound, or
+with this switch on, then starts there instead of a quarter of a second back. The Echo 2nd gen's older
+engine does not say, so there it stays a quarter of a second.
 
 On the setup page (Sound) or in Home Assistant, **Night volume** turns the device down to that
 level as quiet hours start, if it is louder, and back to where it was as they end. Turned up or down
@@ -2028,6 +2038,11 @@ turned down while it speaks and carries on afterwards. The device uses its own H
 for this. Leave the box empty to go back to this device. Anything that is not a `media_player.` id is
 refused.
 
+The same setting is the **Replies play on** text entity in Home Assistant (a configuration entity, empty
+for this device), so an automation can send replies to another player only while it's on, for example an
+amplifier: set it to the player when the amplifier turns on and clear it when it turns off. A value the
+page would refuse changes nothing there either.
+
 What goes and what stays:
 
 - Replies from Home Assistant's voice assistant go to the player.
@@ -2177,51 +2192,87 @@ Or, through Home Assistant:
 
 ### Alexa with Amazon's own engine
 
-**Alexa (Amazon's engine)** is one more choice of wake word on devices that have the wake engine
-helpers: "Alexa" heard by Amazon's own wake word engine instead of microWakeWord, run sandboxed on the
-device. TECHO5 ships none of Amazon's files and downloads none. The Echo Dots have it (a Dot that still
-has Fire OS on it copies the engine from its own Fire OS when you choose it,
-[#866](https://github.com/HuskerMinion/techo5/issues/866)), and from this release the Echo Show 5 1st
-and 2nd gen, Echo Show 8 1st and 2nd gen and Echo Spot have it too when you supply your own unit's Fire
-OS backup or update file.
+Want "Alexa" heard the way a stock Echo hears it? Pick **Alexa (Amazon's engine)** as your wake word.
+It runs Amazon's own wake word engine on the device instead of microWakeWord, locked down in a sandbox.
 
-On a Show or Spot (or a Dot without its Fire OS), bring your own file on the setup page under the wake
-words: **Amazon's engine for Alexa: use your own Fire OS files**. The block shows only on images that
-have the wake engine helpers. Once it finishes, **Alexa (Amazon's engine)** becomes choosable in Home
-Assistant without a reboot. Choose one of these, then **Start**:
+TECHO5 doesn't ship or download any of Amazon's files. The engine comes from your own device's Fire OS,
+so you bring the file.
 
-- **This device's own Fire OS backup**: of its system, made before TECHO5 went on it (the
-  installer's backup, or a TWRP backup).
-- **Amazon's full update file for this model**: the `update-kindle-<model>-….bin` Amazon publishes
-  for it. Where to get it is up to you; TECHO5 doesn't point to one.
+**Echo Dots** that still have Fire OS on them copy the engine by themselves when you pick it
+([#866](https://github.com/HuskerMinion/techo5/issues/866)). Nothing else to do.
 
-The file must be for this model. The device checks the model the file names, both in the update's own
-details and in the system inside it, and refuses one made for another model with **This file is for
-athena; this is a cronos.** (the Fire OS names: cronos is the Echo Show 5 2nd gen, athena the Echo Show
-8 2nd gen). An incremental update, an encrypted backup or a file with no engine in it is refused too,
-and nothing is kept.
+**Echo Shows and the Echo Spot** (Show 5 1st and 2nd gen, Show 8 1st and 2nd gen) need a file from you.
+So does a Dot that no longer has Fire OS.
 
-**What it reads, and how long it takes.** The file stays in your browser: the device reads the parts it
-needs over your network, so keep the page open and the computer awake until it says **Done**. From a
-backup image it reads only tens of MB. An update file is large (about 1.4 GB for the Echo Show 5 2nd
-gen), and an Echo Show's is block-based, which the device reads through a few times: about 2.5 GB in all
-for that one, so allow several minutes on Wi-Fi. A file can be up to 4 GB. A job that has stopped
-reading the file stops after 20 minutes; one still reading it goes on, up to an hour after the setup
-page was opened.
+#### Getting the engine onto a Show or Spot
 
-**Other Amazon wake words.** Once the engine is copied, the page lists the other words the file holds
-(Amazon, Computer, Echo and the rest, where your Fire OS has them) as a tick list. Tick the ones you want
-and copy them from the same file: each then becomes choosable, as **Amazon (Amazon's engine)** for
-example. Only the words you tick are copied, so a word the file holds but you didn't tick isn't offered.
+The engine has to come from this exact model. Extra words don't: they can come from another Echo's file
+later ([Other Amazon wake words](#other-amazon-wake-words)).
 
-**What it keeps.** Only the engine (Amazon's wake word library, the libraries it needs and the system's
-linker), the "Alexa" models for US English and the device's language and the words you ticked, about 30
-to 65 MB with Alexa alone: in
-`/store/techo5/vendor-wake` on the Echo Dots, and in `/data/misc/techo5/vendor-wake` on the Echo Shows
-and Echo Spot (where `/store` is read-only at runtime). The file is read in a confined helper that can't
-write files or reach the network, the files it picks out are checked again before anything is kept, and
-nothing is sent anywhere else. A language whose model Amazon keeps in a shared folder (French and
-Italian on the Echo Show 5 2nd gen, for example) gets that model too.
+For the engine, you need one of these:
+
+- the Fire OS backup made when you installed TECHO5 (the installer's backup, or a TWRP backup), or
+- Amazon's full update file for this model (`update-kindle-<model>-….bin`). Where you get it is up to
+  you. TECHO5 doesn't point to one.
+
+Then:
+
+1. Open the device's setup page and find **Amazon's engine and wake words, read on this computer**
+   under the wake words.
+2. Choose your file and click **Read the file on this computer**. Your computer does the reading, so
+   even a big update file only takes seconds.
+3. Click **Copy Amazon's engine and the ticked words** and wait for it to finish.
+4. Pick **Alexa (Amazon's engine)** as the wake word in Home Assistant. No reboot needed.
+
+The file never leaves your network. The device only gets the parts it keeps.
+
+You can also use **Have this device read the file instead**. The device then
+reads it over your network, which takes a lot longer: several minutes for an update file. Keep the
+page open and the computer awake until it says **Done**.
+
+#### Other Amazon wake words
+
+Your file may hold more words than Alexa, like Amazon, Computer or Echo. After reading it, the page lists
+them with tick boxes. Tick the ones you want and they get copied along with the engine. Each one shows
+up as its own choice, like **Amazon (Amazon's engine)**.
+
+**Your file has no other words?** An Echo Dot's file usually holds only Alexa. Once the Dot has Amazon's
+engine, choose the full update file of an Echo Show instead, on the Dot's own setup page. Only the words
+you tick are copied; nothing else in the file is used. Someone put Computer on an Echo Dot 3 this way.
+
+The words on the device are listed above **Save these wake words to this computer**. You pick one as the
+wake word in Home Assistant.
+
+Have words on one Echo that another doesn't? Use **Save these wake words to this computer** on the first
+one. That saves a small word file (no engine in it). Then choose that file on the other Echo, once it has
+Amazon's engine, to add the words there.
+
+#### When the file is refused
+
+| What the page says | What it means |
+| --- | --- |
+| This file is for athena; this is a cronos. | The file is for a different model. The engine has to come from this model's file (cronos is the Show 5 2nd gen, athena the Show 8 2nd gen). Once the engine is on, another Echo's file can still add its extra words. |
+| This is an incremental update. | Use a full update file or a backup instead. |
+| This file has no wake words besides Alexa. | Nothing extra to copy. Alexa itself still works. |
+
+An encrypted backup, or a file with no engine in it, is refused too. Nothing is kept from a refused file.
+
+#### When it never wakes
+
+Some older Fire OS engines don't work with TECHO5. One from Fire OS 6.5.5.9 heard "Alexa" but never woke a
+Show 8 1st gen, and one from 6.5.4 crashed on an Echo Dot 3. The device then turns the word off, and
+**Wake word problem** in Home Assistant says to copy the engine from a newer file.
+
+Use Amazon's full update file for the same model, with a newer Fire OS. 6574.1 worked on that Show 8.
+
+#### What ends up on the device
+
+Only the engine and the models you need: the "Alexa" models for US English and the device's language,
+plus any words you ticked. That's about 30 to 65 MB with Alexa alone. It lives in
+`/store/techo5/vendor-wake` on the Dots and `/data/misc/techo5/vendor-wake` on the Shows and the Spot.
+
+The file is read by a locked-down helper that can't write files or reach the network. Everything it picks
+out is checked again before it's kept, and nothing is sent anywhere.
 
 ### The volume down word
 
@@ -2493,7 +2544,8 @@ your own**, on a device with microphones.
   the floor they were judged by at the end of the log line (`floor=0.35`), and the cutoff in force when
   the word peaked (for a "stop" said just as an answer ends, the one for playback). While the device's own alarm, timer or
   reply sounds, the stop word's floor is 0.20 instead, and a near miss from there hushes the ring or turns the
-  reply down for a moment so the next "stop" is heard. Otherwise they are only listed and logged: they don't
+  reply down for a moment so the next "stop" is heard. A wake word's near miss over the reply doesn't turn it
+  down: with a voice close to the wake word, the reply itself can score as one. Otherwise they are only listed and logged: they don't
   duck the music or get kept as a wake clip, as a near miss from 0.5 up still does.
 - **Watch** draws each word's highest score in the last two seconds as a bar, with a line where its
   cutoff is, and adds what is heard as it happens. Scores just after a wake or an unmute, while the device
@@ -3101,7 +3153,7 @@ the world setting stays. Other devices keep their Wi-Fi driver's own setting.
 
 ### Staying on one band
 
-Every few minutes a Show, the Spot, a Skylight or a ThinkSmart View looks for a stronger 5 GHz radio of your network and moves its link to one it finds.
+Every few minutes a Show, the Spot, a Skylight, a ThinkSmart View or a Smart Clock looks for a stronger 5 GHz radio of your network and moves its link to one it finds.
 On a mesh that steers its devices between its own units, the radio it moves to can be one it cannot join: the
 link is gone until it gives up after half a minute, and tries again half an hour later. A song or a stream does
 not ride that out. The Dots don't do this.
@@ -3227,6 +3279,40 @@ Assistant, such as an AirPlay speaker, turn the walk off on the setup page under
 starting**. While first run is still to do, the ring breathes orange instead, for as long as it takes.
 During quiet hours all of it is dimmed, and with every ring effect set to None (see **Wake word effect**)
 there is no walk and no comet at all; the orange of first run still shows.
+
+### The clock on an Echo Dot 4th gen with clock
+
+The Echo Dot 4th gen with clock runs the Echo Dot 4th gen's build, and its LED clock is found when the
+device starts. It shows the time as hours and minutes with a steady colon, in the device's time zone,
+and dashes until the clock has been set from the network. The upper dot at the right-hand end is lit
+while a timer is running, and the lower one while an alarm is set (the next alarm, a snoozed one
+included; reminders are left out). While a timer runs, the clock shows the soonest one's time left
+instead of the time: minutes and seconds under an hour (*04:59*), hours and minutes from an hour up
+(*1:30*, with no leading zero). While a timer rings, it shows *00:00*, blinking once a second. Four
+settings in Home Assistant, under the device's configuration:
+
+- **Clock display** (a switch, on at first): off leaves the whole readout dark, dots and all.
+- **Clock display brightness** (1 to 100%, 40% at first): how bright the clock is; with adaptive
+  brightness on, how bright it gets in a well-lit room.
+- **Clock display adaptive brightness** (a switch, on at first): the clock follows the room's light from
+  the Dot's light sensor, at the brightness above from about 200 lux up and dimmer as the room gets
+  darker, down to the lowest level meant to stay visible in a dark room. The light is averaged over a
+  few seconds, so the clock follows a light switched on or off within a few seconds while a moment's
+  shadow barely moves it. The clock fades from one level to the next over a second, for this, quiet
+  hours and the brightness above alike. Off, the clock stays at the brightness above. On a unit whose
+  light sensor isn't found, it works as off, and the log says so.
+- **Clock format** (*12-hour* at first, or *24-hour*): *12-hour* leaves the hour's leading zero dark
+  (*9:05*), *24-hour* shows it (*09:05*). It is the same setting as a Show's clock format.
+
+During quiet hours the clock is dimmed to 15% of the brightness, as the ring's status lights are; with
+adaptive brightness on too, the dimmer of the two is used. Nothing dims it while a timer or an alarm
+rings.
+
+A Dot without the clock has none of these settings, and neither does one whose clock is on another LED
+chip than the TI LP5036 measured on one unit (2026-12-21): its clock stays dark. For a look at the
+readout itself, with SSH on, `echod tools clock show 12:34` writes it (`--timer` and `--alarm` light
+the dots), `echod tools clock walk` lights one LED at a time, and `echod tools clock off` darkens it.
+The daemon writes over it at its next change, within a minute while **Clock display** is on.
 
 ### Another Wi-Fi on an Echo Dot
 
@@ -3672,8 +3758,7 @@ the setup connection; try again once Wi-Fi setup has finished.
 Tested on a Show 8 (1st gen, crown) and an Echo Dot 2nd gen (biscuit). It should work on the other
 boards whose Bluetooth is the daemon's — checkers, cronos, athena, the ThinkSmart View, the Spot, the
 Echo 2nd gen, the Dot 3rd gen, the Echo Input and the Echo Dot 5th gen — but not on the Panel, whose
-Bluetooth is Android's, and not yet on the Echo Dot 4th gen, whose Bluetooth does not work yet. The Skylight
-has not been tried.
+Bluetooth is Android's. The Skylight and the Echo Dot 4th gen have not been tried.
 
 ## More
 

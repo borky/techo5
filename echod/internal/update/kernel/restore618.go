@@ -21,14 +21,40 @@ var (
 	fpgaSum  = "0c07cb13b0656a326edc8023511903c7a7111ca013c94e9594057081afd6408b"
 )
 
+// LockFile is the store's update lock while a restore command holds it; slotctl gets it as descriptor 3.
+var LockFile *os.File
+
 // Make618Next makes slot (618 or 618b) the one the 6.18 init boots next, from the 4.9 side (slotctl
 // use618: it writes active618 only, never a, b or active). A variable, so a test can use its own.
 var Make618Next = func(slot string) error {
-	out, err := exec.Command("/usr/local/sbin/slotctl", "use618", slot).CombinedOutput()
+	cmd := exec.Command("/bin/sh", slotctlFor(slot), "use618", slot)
+	if LockFile != nil {
+		cmd.ExtraFiles = []*os.File{LockFile}
+		cmd.Env = append(os.Environ(), "T5_LOCK_FD=3")
+	}
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("slotctl use618 %s: %w: %s", slot, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// systemSlotctl is the running 4.9 system's own slotctl.
+var systemSlotctl = "/usr/local/sbin/slotctl"
+
+// slotctlFor is the slotctl that makes slot next: the 6.18 slot's own copy when it knows use618, else the 4.9
+// system's. The 4.9 system is whatever release the unit had when it moved to 6.18, and one older than use618
+// (before v1.6.85) has a slotctl without it; the 6.18 slot the unit goes back to is newer and carries one that
+// has it. slotctl is the same shell script on both kernels, run with /bin/sh (a store mounted noexec, a lost
+// mode bit), and use618 needs nothing beside it. Only a regular file is taken, not a link out of the slot.
+func slotctlFor(slot string) string {
+	own := filepath.Join(SlotStore, slot, "usr/local/sbin/slotctl")
+	if fi, err := os.Lstat(own); err == nil && fi.Mode().IsRegular() {
+		if b, err := os.ReadFile(own); err == nil && bytes.Contains(b, []byte("cmd_use618")) {
+			return own
+		}
+	}
+	return systemSlotctl
 }
 
 // fpgaThere checks the FPGA program is in place and whole.
@@ -261,6 +287,24 @@ func RestoreTo618(p Paths) error {
 		return fmt.Errorf("the 4.9 choice (%s) cannot be read: %w", chose49, err)
 	}
 
+	// prev-slot as it is now, put back as it was if a later step fails: a retry over a trial an interrupted run
+	// left has one, and that trial needs it (BackTo618Unfinished, Clear) until it is settled or dropped.
+	// A prev-slot that is there and cannot be read stops here, before anything is written: putting it back
+	// as it was needs to know what it was.
+	oldPrev, oldPrevErr := os.ReadFile(p.file("prev-slot"))
+	if oldPrevErr != nil && !errors.Is(oldPrevErr, os.ErrNotExist) {
+		return fmt.Errorf("the slot to go back to (prev-slot) cannot be read: %w; nothing is written", oldPrevErr)
+	}
+	putPrevBack := func() {
+		if oldPrevErr == nil {
+			if err := writeFile(p.file("prev-slot"), oldPrev); err != nil {
+				Log("prev-slot could not be put back as it was: %v", err)
+			}
+			return
+		}
+		p.removeFile("prev-slot")
+	}
+
 	// 1. keep the 4.9 image and the slot to go back to.
 	if _, err := os.Stat(p.file("way-back-4.9.img")); err != nil {
 		if err := writeFile(p.file("way-back-4.9.img"), prev); err != nil {
@@ -278,14 +322,14 @@ func RestoreTo618(p Paths) error {
 	}
 	// 2. the trial, before the image.
 	if err := p.writeState(state{kind: "trial", tries: Tries, written: sha(img), length: len(img), shipped: sum}); err != nil {
-		p.removeFile("prev-slot")
+		putPrevBack()
 		return err
 	}
 	p.removeFile("noroute")
 	p.removeFile("retry")
 	undo := func() {
 		p.writeState(s)
-		p.removeFile("prev-slot")
+		putPrevBack()
 	}
 	// 3. the slot next.
 	if err := Make618Next(slot); err != nil {

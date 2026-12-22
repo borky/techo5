@@ -345,7 +345,7 @@ func (m *clashMCP) Tools(context.Context) ([]mcp.Tool, error) {
 func TestAStreamAfterItsEnd(t *testing.T) {
 	st := newStream(0, 0, 0)
 	st.done()
-	st.send([]byte{1, 2})
+	st.send([]byte{1, 2}, nil)
 	st.done()
 }
 
@@ -720,6 +720,64 @@ func TestASlowHomeAssistantToolOutlivesItsSession(t *testing.T) {
 	_, n2, _ := s2.snapshot()
 	if len(n1)+len(n2) != 0 {
 		t.Fatalf("told after its session ended: %q %q", n1, n2)
+	}
+}
+
+// With Send voice text off, what a tool was asked and what it answered stay out of the log, which goes into
+// the diagnostics: the device's own tools and Home Assistant's, answered in time or late. With it on, they
+// are logged.
+func TestRealtimeToolWordsFollowSendVoiceText(t *testing.T) {
+	call := realtime.Event{Kind: realtime.Call, CallID: "c", Args: `{"name":"porch light"}`}
+	for _, c := range []struct {
+		name        string
+		kept        bool
+		args, reply int // how often each is in the log
+	}{
+		{"on", false, 4, 1},
+		{"off", true, 0, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			logs := captureInfoLogs(t)
+			keep := func() {
+				if err := config.Set().Security().WordsKept(c.kept); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = config.Set().Security().WordsKept(false) })
+			}
+
+			g := newRTRig(t)
+			keep()
+			_ = g.r.Start("")
+			s := g.waitDial(t)
+			for _, name := range []string{"set_timer", "HassTurnOn"} {
+				call.Name = name
+				s.events <- call
+			}
+			waitUntilT(t, func() bool { r, _, _ := s.snapshot(); return len(r) == 2 })
+
+			m := newSlowMCP("done", false)
+			g = slowHA(t, m)
+			keep()
+			_ = g.r.Start("")
+			s = g.waitDial(t)
+			s.events <- call
+			waitUntilT(t, func() bool { r, _, _ := s.snapshot(); return len(r) == 1 })
+			close(m.release)
+			waitUntilT(t, func() bool { return lateKept(g) == 1 })
+
+			got := logs.String()
+			if n := strings.Count(got, "porch light"); n != c.args {
+				t.Errorf("the arguments were logged %d times, want %d:\n%s", n, c.args, got)
+			}
+			if n := strings.Count(got, "ran set_timer"); n != c.reply {
+				t.Errorf("the tool's answer was logged %d times, want %d:\n%s", n, c.reply, got)
+			}
+			for name, want := range map[string]int{"set_timer": 1, "HassTurnOn": 3} {
+				if n := strings.Count(got, "name="+name+" "); n != want {
+					t.Errorf("%s was named %d times, want %d:\n%s", name, n, want, got)
+				}
+			}
+		})
 	}
 }
 

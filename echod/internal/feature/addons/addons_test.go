@@ -65,8 +65,10 @@ func TestInstallRunsItAsItsOwnUserWithItsPorts(t *testing.T) {
 	}
 
 	sp := r.procs.last().spec
-	if sp.Cred == nil || sp.Cred.UID != firstUID || sp.Cred.GID != firstUID || !slices.Contains(sp.Cred.Groups, aidInet) {
-		t.Errorf("runs as %+v, want its own user in the network group", sp.Cred)
+	if !wasmHost { // the Panel has no per-add-on user: the module runs inside the daemon
+		if sp.Cred == nil || sp.Cred.UID != firstUID || sp.Cred.GID != firstUID || !slices.Contains(sp.Cred.Groups, aidInet) {
+			t.Errorf("runs as %+v, want its own user in the network group", sp.Cred)
+		}
 	}
 	state := filepath.Join(dir, "state")
 	if sp.Path != filepath.Join(dir, "bin", "techo5-plex") || strings.Join(sp.Args, " ") != "-data "+state || sp.Dir != state {
@@ -75,16 +77,20 @@ func TestInstallRunsItAsItsOwnUserWithItsPorts(t *testing.T) {
 	if !slices.Contains(sp.Env, "HOME="+state) || slices.ContainsFunc(sp.Env, func(e string) bool { return strings.HasPrefix(e, "TECHO5_SIGN") }) {
 		t.Errorf("environment: %q", sp.Env)
 	}
-	if r.owned[state] != firstUID {
+	if !wasmHost && r.owned[state] != firstUID {
 		t.Errorf("the state folder was not handed to the add-on's user: %v", r.owned)
 	}
 
-	for _, tool := range tools {
-		if got := r.tables.rules(tool, chain); !slices.Equal(got, plexRules) {
-			t.Errorf("%s %s: %q", tool, chain, got)
-		}
-		if in := r.tables.rules(tool, "INPUT"); len(in) == 0 || in[0] != "-i wlan0 -j "+chain {
-			t.Errorf("%s INPUT: %q, want the add-ons' jump first", tool, in)
+	// The firewall is the Echo's: on a Panel there are no iptables to ask, and a wasm module has no
+	// sockets to listen on. (firewall.go, wasmHost.)
+	if !wasmHost {
+		for _, tool := range tools {
+			if got := r.tables.rules(tool, chain); !slices.Equal(got, plexRules) {
+				t.Errorf("%s %s: %q", tool, chain, got)
+			}
+			if in := r.tables.rules(tool, "INPUT"); len(in) == 0 || in[0] != "-i wlan0 -j "+chain {
+				t.Errorf("%s INPUT: %q, want the add-ons' jump first", tool, in)
+			}
 		}
 	}
 
@@ -197,6 +203,9 @@ func TestPortsAreNotShared(t *testing.T) {
 
 // A root add-on runs as root, and the card is told so.
 func TestARootAddonRunsAsRoot(t *testing.T) {
+	if wasmHost {
+		t.Skip("a Panel has no root to run anything as: a wasm module is sandboxed (RunsAsRoot)")
+	}
 	r := newRig(t)
 	v := r.version("vpn", "1.0.0", nil)
 	v.Root = true
@@ -223,6 +232,9 @@ func TestARootAddonRunsAsRoot(t *testing.T) {
 // Where the daemon cannot run another user, an add-on would run as the daemon does, and is listed as
 // root so the warning says so.
 func TestNoDroppingIsSaidAsRoot(t *testing.T) {
+	if wasmHost {
+		t.Skip("a Panel lists nothing as root: the runtime is the containment")
+	}
 	r, _ := plexRig(t)
 	canDrop = func() bool { return false }
 	if l := r.m.Available(); len(l) != 1 || !l[0].AsRoot {
@@ -346,6 +358,9 @@ func TestStopStaysStopped(t *testing.T) {
 // The firewall's jump and rules come back after something flushes them, as the Dot's firewall does to
 // INPUT when it is run again.
 func TestTheFirewallRulesComeBack(t *testing.T) {
+	if wasmHost {
+		t.Skip("a Panel has no firewall to check: wasm listens on nothing")
+	}
 	r, _ := plexRig(t)
 	if err := r.m.Install(context.Background(), "techo5-plex", "0.1.0", r.shown("techo5-plex", "0.1.0"), true); err != nil {
 		t.Fatal(err)
@@ -372,6 +387,9 @@ func TestTheFirewallRulesComeBack(t *testing.T) {
 // A firewall that cannot be changed does not stop the add-on; the card says why its ports may not be
 // open.
 func TestAFirewallThatFailsIsSaid(t *testing.T) {
+	if wasmHost {
+		t.Skip("a Panel has no firewall to fail")
+	}
 	r, _ := plexRig(t)
 	r.tables.broken[tools[1]] = true
 	if err := r.m.Install(context.Background(), "techo5-plex", "0.1.0", r.shown("techo5-plex", "0.1.0"), true); err != nil {
@@ -396,17 +414,29 @@ func TestRemove(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(state, "state.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	uploaded := filepath.Join(r.dir("techo5-plex"), UploadsName, "rain.wav")
+	if err := os.MkdirAll(filepath.Dir(uploaded), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(uploaded, []byte("RIFF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := r.m.Remove("techo5-plex", true); err != nil {
 		t.Fatal(err)
 	}
 	if !exists(filepath.Join(state, "state.json")) || exists(filepath.Join(r.dir("techo5-plex"), "bin")) {
 		t.Error("keeping the state kept the wrong things")
 	}
+	// The sounds uploaded for it are kept with its state and settings.
+	if !exists(uploaded) {
+		t.Error("keeping the state did not keep the sounds uploaded for it")
+	}
 	if len(r.m.Installed()) != 0 || len(r.tables.rules(tools[0], chain)) != 0 {
 		t.Error("still installed, or its ports still open")
 	}
 
-	// Another add-on installed meanwhile does not take the kept state's user.
+	// Another add-on installed meanwhile does not take the kept state's user. (The user is the Echo's
+	// model: on a Panel there is none to keep or reuse, but the state still has to survive.)
 	other := r.version("other", "1.0.0", nil)
 	other.Ports = []catalog.Port{{Proto: "tcp", Port: 40000, Why: "x"}}
 	m := r.assets.put("/other/1.0.0/addon.json", manifestFor("other", other))
@@ -420,25 +450,29 @@ func TestRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.waitState("other", StateRunning)
-	if c := r.procs.last().spec.Cred; c.UID == firstUID {
+	if c := r.procs.last().spec.Cred; !wasmHost && c != nil && c.UID == firstUID {
 		t.Error("a new add-on took the kept state's user")
 	}
 	if err := r.m.Install(ctx, "techo5-plex", "0.1.0", r.shown("techo5-plex", "0.1.0"), true); err != nil {
 		t.Fatal(err)
 	}
 	r.waitState("techo5-plex", StateRunning)
-	if c := r.procs.last().spec.Cred; c.UID != firstUID {
+	if c := r.procs.last().spec.Cred; !wasmHost && c != nil && c.UID != firstUID {
 		t.Errorf("reinstalled as %d, not the kept state's user", c.UID)
 	}
 	if !exists(filepath.Join(state, "state.json")) {
 		t.Error("the kept state did not survive the reinstall")
 	}
+	// This version asks for no sound.upload, so the sounds kept for it go at the install.
+	if exists(uploaded) {
+		t.Error("kept sounds stayed with a version that takes none")
+	}
 
 	if err := r.m.Remove("techo5-plex", false); err != nil {
 		t.Fatal(err)
 	}
-	if exists(r.dir("techo5-plex")) {
-		t.Error("the folder is still there")
+	if exists(r.dir("techo5-plex")) || exists(uploaded) {
+		t.Error("the folder, or a sound uploaded for it, is still there")
 	}
 }
 
@@ -477,6 +511,14 @@ func updateStaysUp(t *testing.T, slowFirewall bool) {
 	if s := r.state("techo5-plex"); s.Update == nil || s.Update.Version != "0.2.0" || len(s.Update.More) != 0 {
 		t.Fatalf("offered: %+v", s.Update)
 	}
+	// A sound uploaded for it stays through the update: only bin and addon.json are replaced.
+	uploaded := filepath.Join(r.dir("techo5-plex"), UploadsName, "rain.wav")
+	if err := os.MkdirAll(filepath.Dir(uploaded), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(uploaded, []byte("RIFF"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() { done <- r.m.Update(context.Background(), "techo5-plex", r.offered("techo5-plex"), false, true) }()
 	eventually(t, "the new version to start", func() bool {
@@ -500,6 +542,9 @@ func updateStaysUp(t *testing.T, slowFirewall bool) {
 	}
 	if exists(filepath.Join(r.dir("techo5-plex"), ".old")) || exists(filepath.Join(r.dir("techo5-plex"), ".new")) {
 		t.Error("the old or the staged version was left behind")
+	}
+	if b, err := os.ReadFile(uploaded); err != nil || string(b) != "RIFF" {
+		t.Errorf("the sound uploaded for it did not last through the update: %v", err)
 	}
 }
 
@@ -570,8 +615,10 @@ func TestAnUpdateAskingForMoreAsksAgain(t *testing.T) {
 	}
 	// Its ports are opened as it is marked running, which can come after the trial ends (updateStaysUp).
 	r.waitState("techo5-plex", StateRunning)
-	if got := r.tables.rules(tools[0], chain); !slices.Contains(got, "-p tcp --dport 32600 -j ACCEPT") {
-		t.Errorf("the new port is not open: %q", got)
+	if !wasmHost { // the Panel opens no ports: wasm listens on nothing
+		if got := r.tables.rules(tools[0], chain); !slices.Contains(got, "-p tcp --dport 32600 -j ACCEPT") {
+			t.Errorf("the new port is not open: %q", got)
+		}
 	}
 	if after := r.state("techo5-plex"); entityState(after).Title != after.Name {
 		t.Errorf("title did not return to plain name after install: %q", entityState(after).Title)
