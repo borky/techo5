@@ -364,8 +364,8 @@ func TestModeBDashTimersAndCueFavedKey(t *testing.T) {
 		phase:    "idle",
 		showDash: true,
 		dashMode: config.DashboardDrawn,
-		timers: []timer.Timer{
-			{ID: "t1", Name: "Pasta", Total: 10 * time.Minute, Left: 5 * time.Minute},
+		timers: []timer.Countdown{
+			{Name: "Pasta", Total: 10 * time.Minute, Left: 5 * time.Minute, Active: true},
 		},
 	}
 	if !dashTimersOverlayActive(dash) || !gpuOverlayActive(dash) {
@@ -382,13 +382,13 @@ func TestModeBDashTimersAndCueFavedKey(t *testing.T) {
 	// Descriptor key must change when remaining time or timer count changes.
 	k1 := overlayDescKey(dash, r, image.Rectangle{}, false)
 	dashTick := dash
-	dashTick.timers = []timer.Timer{{ID: "t1", Name: "Pasta", Total: 10 * time.Minute, Left: 4*time.Minute + 59*time.Second}}
+	dashTick.timers = []timer.Countdown{{Name: "Pasta", Total: 10 * time.Minute, Left: 4*time.Minute + 59*time.Second, Active: true}}
 	if overlayDescKey(dashTick, r, image.Rectangle{}, false) == k1 {
 		t.Fatal("countdown tick did not invalidate overlayDescKey for dashboard timer chip")
 	}
 	dashTwo := dash
-	dashTwo.timers = append(append([]timer.Timer(nil), dash.timers...),
-		timer.Timer{ID: "t2", Name: "Tea", Total: 3 * time.Minute, Left: 2 * time.Minute})
+	dashTwo.timers = append(append([]timer.Countdown(nil), dash.timers...),
+		timer.Countdown{Name: "Tea", Total: 3 * time.Minute, Left: 2 * time.Minute, Active: true})
 	if overlayDescKey(dashTwo, r, image.Rectangle{}, false) == k1 {
 		t.Fatal("adding a second running timer did not invalidate overlayDescKey")
 	}
