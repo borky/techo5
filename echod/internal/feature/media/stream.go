@@ -11,6 +11,7 @@ import (
 	"math"
 	neturl "net/url"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -406,7 +407,7 @@ func (m *Stream) play(url string, handOff bool, title *Title, guarded bool) *tra
 		}()
 		// Live radio that drops is fetched again as the same track (resume.go).
 		var err error
-		var again resumes
+		again := resumes{url: url}
 		for {
 			began := time.Now()
 			err = m.run(ctx, t, url)
@@ -1334,6 +1335,9 @@ func isExternalNetworkErr(err error) bool {
 // token or a password is carried. Anything that is not an address (a sound's name) is as it is.
 func safeURL(raw string) string {
 	u, err := neturl.Parse(raw)
+	if err != nil && strings.Contains(raw, "://") {
+		return Shown(raw) // an address all the same, and its query may still hold a token
+	}
 	if err != nil || u.Host == "" {
 		return raw
 	}
@@ -1345,16 +1349,23 @@ func safeURL(raw string) string {
 	return u.String()
 }
 
-// safeErr is err's words with raw, any *url.Error URL (such as a redirect target), and any embedded
-// URL query strings/credentials redacted.
+// safeErr is err's words with the address in them said as safeURL says it, plus any embedded URL
+// query strings or credentials redacted. The address a Go error names is not always raw: after a
+// redirect it is where that led, and a password in it is ***. Shown says that one. A nil err (a
+// stream that ended cleanly) reads as it does in the log.
 func safeErr(err error, raw string) string {
 	if err == nil {
-		return ""
+		return "<nil>"
 	}
 	s := err.Error()
-	var ue *neturl.Error
-	if errors.As(err, &ue) && ue.URL != "" {
-		s = strings.ReplaceAll(s, ue.URL, safeURL(ue.URL))
+	if at := (*neturl.Error)(nil); errors.As(err, &at) {
+		if at.Op == "parse" { // its reason quotes a piece of the address, and that can be of the password
+			s = strings.ReplaceAll(s, at.Error(), Shown(at.URL))
+		}
+		s = strings.ReplaceAll(s, strconv.Quote(at.URL), strconv.Quote(Shown(at.URL)))
+		if at.URL != "" {
+			s = strings.ReplaceAll(s, at.URL, safeURL(at.URL))
+		}
 	}
 	if raw != "" {
 		s = strings.ReplaceAll(s, raw, safeURL(raw))

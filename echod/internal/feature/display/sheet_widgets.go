@@ -98,6 +98,7 @@ type paint struct {
 	dashTiles     []dashTile
 	dashContent   int
 	dashAnim      gpuAnimTouch
+	roomsAt       roomShown // the rooms page where it was last drawn (drawn_rooms.go), under zmu
 	bigTiles      bool
 	nameBelow     bool
 	dashSlideshow *image.RGBA
