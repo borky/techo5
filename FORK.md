@@ -8,15 +8,13 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` includes upstream through `d3316a62` (`v1.6.86` plus 39 commits: running timers over
-dashboards, lit thermostat preset chips, drawn dashboard time visibility and scene/button toggles,
-Now Playing Music Assistant favorite star, direct voice streaming TTS, Amazon wake-word end-position
-slicing, Bluetooth AVRCP buttons, Sendspin volume rounding, privacy log redaction, Panel WASM
-add-on host, add-on sound uploads/calendar/button claims, Echo 4th gen / Dot 4 w/ clock / Dot 3
-2019 / Dot 4 6.18 / Smart Clock support, and README rewrite). Stock volume curve, Residual echo
-suppressor and YouTube cast remain based on `243fb822` (with YouTube cast also updated on
-`develop`). Resources, the video stop fix and the Resources reconnect fix all come from upstream
-now.
+`develop` includes upstream through `90ca6c04` (`v1.6.87` plus 32 commits: Echo Spot Linux 6.18
+migration/installer, Spot Dashboard as Rooms, swipe back through long voice answers, timer/alarm
+ring colors, Wi-Fi DHCP unicast fallback, pre-rendered slideshow swipes and sub-30 s timing,
+add-on voice assistant commands and home-face taps, Bluetooth AVRCP playback state, bass/treble HA
+sync, and Snapcast DSP delay reporting). Stock volume curve, Residual echo suppressor and YouTube
+cast remain based on `243fb822` (with YouTube cast also updated on `develop`). Resources, the video
+stop fix and the Resources reconnect fix all come from upstream now.
 
 - **`main`**: a mirror of upstream's `main`, nothing else. Never commit to it. Bring it up to date with
   `git fetch upstream && git merge --ff-only upstream/main && git push origin main`.
