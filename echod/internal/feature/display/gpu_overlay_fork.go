@@ -662,6 +662,8 @@ func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, po
 	r.skipDrawn, r.skipDrawnOffer = image.Rectangle{}, skipOffer{}
 	r.publishSkip(scene{})
 	r.setCaptionsAt(image.Rectangle{})
+	r.reviewPages.Store(0)
+	r.reviewAt.Store(0)
 	r.ytappDrawn.Store(ytappActive)
 	if clearAlerts {
 		r.clearAlertTaps()

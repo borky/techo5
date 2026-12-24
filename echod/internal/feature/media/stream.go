@@ -1358,17 +1358,25 @@ func safeErr(err error, raw string) string {
 		return "<nil>"
 	}
 	s := err.Error()
+	var urlErrURL string
 	if at := (*neturl.Error)(nil); errors.As(err, &at) {
 		if at.Op == "parse" { // its reason quotes a piece of the address, and that can be of the password
 			s = strings.ReplaceAll(s, at.Error(), Shown(at.URL))
 		}
 		s = strings.ReplaceAll(s, strconv.Quote(at.URL), strconv.Quote(Shown(at.URL)))
-		if at.URL != "" {
-			s = strings.ReplaceAll(s, at.URL, safeURL(at.URL))
-		}
+		urlErrURL = at.URL
 	}
-	if raw != "" {
-		s = strings.ReplaceAll(s, raw, safeURL(raw))
+	// Replace the longer of raw and urlErrURL first so a shorter prefix URL cannot break matching
+	// the longer one before query/secret redaction.
+	first, second := raw, urlErrURL
+	if len(second) > len(first) {
+		first, second = second, first
+	}
+	if first != "" {
+		s = strings.ReplaceAll(s, first, safeURL(first))
+	}
+	if second != "" && second != first {
+		s = strings.ReplaceAll(s, second, safeURL(second))
 	}
 	return redact.URLSecrets(s)
 }

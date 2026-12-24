@@ -347,9 +347,24 @@ func TestLLVMPipeCompileAndPresentSpotShaders(t *testing.T) {
 			}},
 		},
 	}
+	// Transition from CPU Rooms page to GPU cards dashboard must clear stale roomsAt touch state.
+	roomsDrawn := dashboard.Drawn{
+		Version: 1,
+		Rooms: []dashboard.Room{{
+			Name: "Kitchen",
+			Big:  []dashboard.Tile{{Entity: "light.kitchen", Name: "Ceiling", Icon: "lamp", Value: "On", On: true, Tap: tap}},
+		}},
+	}
+	d.r.roomPage(roomsDrawn, roomsView{}, dashAdjusting{}, side/2, side/2, roomsRad, t1)
+	if !d.roomsUp() {
+		t.Fatal("expected d.roomsUp() after CPU roomPage")
+	}
 	dashS0 := roundScene{now: t1, phase: "idle", showDash: true, dashMode: config.DashboardDrawn, dashPath: "spot/home", drawn: spotDrawn, dashScroll: 0}
 	if _, ok := d.tryGPUSpot(dashS0, t1); !ok {
 		t.Fatal("tryGPUSpot(dash scroll=0) returned false")
+	}
+	if d.roomsUp() {
+		t.Fatal("tryGPUSpot(dash scroll=0) left stale roomsAt touch state live")
 	}
 	tiles, content := d.r.dash()
 	if len(tiles) < 6 || content <= side {

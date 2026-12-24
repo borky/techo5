@@ -780,6 +780,7 @@ func (d *Display) clearSpotTransientTaps() {
 	r.clearCameraSoundTap()
 	r.publishCameraTaps()
 	r.setCaptionsAt(image.Rectangle{})
+	r.setRooms(roomShown{})
 	r.addonForget(&r.addon, true, true)
 	r.addonForgetFace(&r.addon, true)
 	r.seekBars.begin()
