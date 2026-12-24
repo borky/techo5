@@ -76,7 +76,7 @@ type cueGPUKey struct {
 	deck, alert, strip, nowPlaying, faved, lcars     bool
 	notif, remind, announce, hasPopup                bool
 	streaming, listening, updateActive, callOver     bool
-	dashScroll, deckPage, w, h                       int
+	dashScroll, deckPage, reviewPage, w, h           int
 	drawnVersion                                     uint64
 	addonID                                          string
 	addonRev                                         uint64
@@ -788,7 +788,7 @@ func cueGPUKeyOf(s scene, r *renderer) cueGPUKey {
 		notif: s.showNotification, remind: s.showReminder, announce: s.showAnnouncement,
 		hasPopup: s.popup != nil, streaming: s.streaming, listening: s.listening,
 		updateActive: s.updateActive, callOver: s.callOverPage(),
-		dashScroll: s.dashScroll, deckPage: s.deck.page,
+		dashScroll: s.dashScroll, deckPage: s.deck.page, reviewPage: s.reviewPage,
 		drawnVersion: s.drawn.Version, w: r.w, h: r.h,
 	}
 	if s.addonPage != nil {

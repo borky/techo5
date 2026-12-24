@@ -433,11 +433,16 @@ func TestModeBDashTimersAndCueFavedKey(t *testing.T) {
 		t.Fatalf("clearGPUOverlays(clearAlerts=true) left timersAt=%v", r.timersAtRect())
 	}
 
-	// Show cue GPU key must distinguish Music Assistant favorite star state (#1120).
+	// Show cue GPU key must distinguish Music Assistant favorite star state (#1120) and answer reviewPage (#1181).
 	np := scene{now: at, phase: "idle", nowPlaying: true, cue: "listening"}
 	kUnfav := cueGPUKeyOf(np, r)
 	np.faved = true
-	if cueGPUKeyOf(np, r) == kUnfav {
+	kFav := cueGPUKeyOf(np, r)
+	if kFav == kUnfav {
 		t.Fatal("cueGPUKeyOf did not distinguish s.faved state")
+	}
+	np.reviewPage = 2
+	if cueGPUKeyOf(np, r) == kFav {
+		t.Fatal("cueGPUKeyOf did not distinguish s.reviewPage")
 	}
 }

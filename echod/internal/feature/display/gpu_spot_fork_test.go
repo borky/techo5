@@ -83,6 +83,7 @@ func TestGPUSpotPrivacyAndSafetyGuards(t *testing.T) {
 		"call":       func(s roundScene) roundScene { s.call.Phase = phone.Talking; return s },
 		"volume":     func(s roundScene) roundScene { s.showVolume = true; return s },
 		"menuOpen":   func(s roundScene) roundScene { s.menuOpen = true; return s },
+		"rooms":      func(s roundScene) roundScene { s.drawn.Rooms = []dashboard.Room{{Name: "Kitchen"}}; return s },
 	} {
 		if !gpuSpotDashBlocked(mod(baseDash)) {
 			t.Errorf("Spot dash scroll not blocked by %s", name)
