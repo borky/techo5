@@ -155,6 +155,10 @@ type addon struct {
 	done   chan struct{} // closed when its supervising loop has ended
 	exits  chan struct{} // a token each time it exits, for an update's trial
 
+	// switching is held through a whole Start or Stop, so each finds the one before it done. It is
+	// taken before the manager's mu.
+	switching sync.Mutex
+
 	// stopWhy is why it is being stopped, for its shutdown event (addonapi.Shutdown*); empty is the
 	// daemon going down.
 	stopWhy string
@@ -931,8 +935,11 @@ func (m *Manager) keep(ctx context.Context, a *addon, done chan struct{}) {
 			quick++
 		} else {
 			who := "as root"
-			if c != nil {
+			switch {
+			case c != nil:
 				who = "as user " + strconv.Itoa(int(c.UID))
+			case wasmHost: // a Panel: a module inside the daemon, which is an ordinary app (wasm_panel.go)
+				who = "in its sandbox"
 			}
 			if rec.Own {
 				who += ownNote
@@ -1075,8 +1082,15 @@ func (m *Manager) Stop(id string) error { return m.enable(id, false) }
 func (m *Manager) enable(id string, on bool) error {
 	m.mu.Lock()
 	a, ok := m.addons[id]
+	m.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("addons: %s is not installed", id)
+	}
+	a.switching.Lock()
+	defer a.switching.Unlock()
+	m.mu.Lock()
 	switch {
-	case !ok:
+	case m.addons[id] != a: // removed while this waited
 		m.mu.Unlock()
 		return fmt.Errorf("addons: %s is not installed", id)
 	case m.ctx == nil:
@@ -1539,12 +1553,14 @@ func (m *Manager) install(ctx context.Context, id, version string, agreed bool, 
 type Offer struct {
 	Version string
 	More    []string
-	// HAReadOnly is an update whose only new ask is more Home Assistant entities to read (More lists
-	// them): Home Assistant's Install agrees to those, as its summary says. Anything else new is
-	// not covered, and is installed from the setup page.
-	HAReadOnly bool
-	// OnlyReads is an update whose only new ask is entities to read, whether or not Home Assistant's
-	// Install may agree to it (HAReadOnly, which also needs the summary to list them all).
+	// ByHA is an update Home Assistant's Install may agree to: everything new in it is ordinary
+	// (Ordinary), and its summary there lists all of it.
+	ByHA bool
+	// Ordinary is an update that asks for nothing new but commands, entities, Home Assistant entities to
+	// read and ordinary capabilities (catalog.Asks.OnlyOrdinary).
+	Ordinary bool
+	// OnlyReads is an update whose only new ask is entities to read. It is ordinary too; the summary
+	// words it on its own when the list does not fit.
 	OnlyReads bool
 	Problem   string
 	Shown     string
@@ -1583,7 +1599,8 @@ func (m *Manager) offer(rec record) (catalog.Addon, catalog.Version, *Offer) {
 	asks := v.Asks(m.device().Arch)
 	o := &Offer{Version: v.Version, More: asks.More(rec.Agreed), Shown: catalog.Shown(entry, v)}
 	o.OnlyReads = asks.OnlyHARead(rec.Agreed)
-	_, o.HAReadOnly = updateSummary(o.More, o.OnlyReads)
+	o.Ordinary = asks.OnlyOrdinary(rec.Agreed, OrdinaryCapability)
+	_, o.ByHA = updateSummary(o)
 	if rec.Own {
 		o.Shown, o.SHA256 = ownShown(rec.OwnURL, entry, v), v.Binaries[m.device().Arch].SHA256
 	}
@@ -1611,8 +1628,8 @@ func (m *Manager) offer(rec record) (catalog.Addon, catalog.Version, *Offer) {
 // asked only when the update asks for more than was agreed to, and shown what the card showed for the
 // update; fromHA is Home Assistant's install, which is refused for such an update (ErrAsksMore), as the
 // warning is not seen there, and which shows nothing to compare. The exception is an update whose
-// only new ask is Home Assistant entities to read (Offer.HAReadOnly): Home Assistant's Install agrees
-// to it, and then shown is the card's, as its summary was when it was published.
+// new asks are all ordinary and all in its summary (Offer.ByHA): Home Assistant's Install agrees to it,
+// and then shown is the card's, as its summary was when it was published.
 func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA bool) (err error) {
 	defer func() { m.refused(err) }()
 	m.mu.Lock()
@@ -1652,7 +1669,7 @@ func (m *Manager) Update(ctx context.Context, id, shown string, agreed, fromHA b
 	if o.Problem != "" {
 		return fmt.Errorf("%w: %s", ErrCannotInstall, o.Problem)
 	}
-	haAgrees := fromHA && o.HAReadOnly
+	haAgrees := fromHA && o.ByHA
 	if (!fromHA || haAgrees) && shown != o.Shown {
 		return ErrChanged
 	}

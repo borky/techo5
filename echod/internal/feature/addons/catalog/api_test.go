@@ -425,6 +425,7 @@ func TestShownCoversTheAPI(t *testing.T) {
 		"cap":     func(v *Version) { v.Capabilities = append(v.Capabilities, "sound") },
 		"command": func(v *Version) { v.Commands = append(v.Commands, "back") },
 		"entity":  func(v *Version) { v.Entities = append(v.Entities, "switch.x") },
+		"library": func(v *Version) { v.Libraries = append(v.Libraries, addonapi.LibraryUse{ID: "books", For: "reading"}) },
 	} {
 		w := mealsVersion("0.1.0")
 		change(&w)
@@ -563,6 +564,31 @@ func TestANameIsPublishable(t *testing.T) {
 		}
 		if err := c.Publishable(); err == nil {
 			t.Errorf("%q is publishable", name)
+		}
+	}
+}
+
+// The entities an answer is about come with the voice events, and a version told of them requires answer1
+// beside voice1.
+func TestAnAnswerVersion(t *testing.T) {
+	for _, c := range []struct {
+		caps, requires []string
+		want           bool
+	}{
+		{[]string{"voice.events", "answer.entities"}, []string{"voice1", "answer1"}, true},
+		{[]string{"voice.events", "answer.entities"}, []string{"voice1"}, false},
+		{[]string{"voice.events"}, []string{"voice1", "answer1"}, false},
+		{[]string{"answer.entities"}, []string{"answer1"}, false},
+	} {
+		cat := valid()
+		a := meals()
+		v := &a.Versions[0]
+		v.Capabilities = append(v.Capabilities, c.caps...)
+		v.Requires = append(v.Requires, c.requires...)
+		cat.Addons = append(cat.Addons, a)
+		b, _ := json.Marshal(cat)
+		if _, err := ParseKnown(b); (err == nil) != c.want {
+			t.Errorf("%v requiring %v: %v", c.caps, c.requires, err)
 		}
 	}
 }
@@ -1146,6 +1172,97 @@ func TestCalendarReadVersion(t *testing.T) {
 	}
 	if a, _ := got.Find("meals"); !a.NeedsNewer() {
 		t.Errorf("read where calendar1 is unknown as %+v", a)
+	}
+}
+
+// camera.view (camera1) runs on the Shows and the Spot, requires api1 and camera1, is refused on a Dot,
+// and is skipped by devices built before camera1 rather than refusing the catalog.
+func TestCameraViewVersion(t *testing.T) {
+	list := func(change func(v *Version)) []byte {
+		c := valid()
+		a := meals()
+		v := &a.Versions[0]
+		v.Capabilities = append(v.Capabilities, addonapi.CapCameraView)
+		v.Requires = append(v.Requires, addonapi.LevelCamera1)
+		v.MinTECHO5["spot"] = "v1.7.0"
+		if change != nil {
+			change(v)
+		}
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		return b
+	}
+	b := list(nil)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("a camera.view version on show and spot: %v", err)
+	}
+	for name, change := range map[string]func(v *Version){
+		"no camera1": func(v *Version) { v.Requires = []string{addonapi.LevelAPI1} },
+		"camera1 without camera.view": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapCameraView })
+		},
+		"a dot": func(v *Version) { v.MinTECHO5["dot"] = "v1.7.0" },
+	} {
+		if _, err := ParseKnown(list(change)); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelCamera1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where camera1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where camera1 is unknown as %+v", a)
+	}
+}
+
+// listen.longer (listen1) runs on every device family, needs assistant and listen1, and is skipped by
+// devices built before listen1 rather than refusing the catalog.
+func TestListenLongerVersion(t *testing.T) {
+	list := func(change func(v *Version)) []byte {
+		c := valid()
+		a := meals()
+		v := &a.Versions[0]
+		v.Capabilities = append(v.Capabilities, addonapi.CapAssistant, addonapi.CapListenLonger)
+		v.Requires = append(v.Requires, addonapi.LevelAssistant1, addonapi.LevelListen1)
+		v.Assistant = &addonapi.Assistant{Commands: []addonapi.AssistantCommand{{Name: v.Commands[0], Description: "The next step."}}, Sends: "Nothing"}
+		if change != nil {
+			change(v)
+		}
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		return b
+	}
+	b := list(nil)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("a listen.longer version: %v", err)
+	}
+	drop := func(s []string, x string) []string {
+		return slices.DeleteFunc(s, func(c string) bool { return c == x })
+	}
+	for name, change := range map[string]func(v *Version){
+		"no listen1":                    func(v *Version) { v.Requires = drop(v.Requires, addonapi.LevelListen1) },
+		"listen1 without listen.longer": func(v *Version) { v.Capabilities = drop(v.Capabilities, addonapi.CapListenLonger) },
+		"no assistant": func(v *Version) {
+			v.Capabilities, v.Requires, v.Assistant = drop(v.Capabilities, addonapi.CapAssistant), drop(v.Requires, addonapi.LevelAssistant1), nil
+		},
+	} {
+		if _, err := ParseKnown(list(change)); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelListen1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where listen1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where listen1 is unknown as %+v", a)
 	}
 }
 

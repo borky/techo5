@@ -340,6 +340,8 @@ type Display struct {
 	// nightInfoSw is Night clock shows Next up and notifications (night_info.go): on the Spot, the
 	// notification alone.
 	nightInfoSw *esphome.Switch
+	// nightAlarmSw is Clock shows the next alarm (night_alarm_spot.go).
+	nightAlarmSw *esphome.Switch
 	// nightMode is Night mode: Home Assistant turning the night on and off; nightShown what it last said.
 	nightMode  *esphome.Switch
 	nightShown bool
@@ -512,6 +514,7 @@ func build() *Display {
 	d.nightBrightness = nightBrightnessSelect(d)
 	d.glowLevel = glowNumber(d)
 	d.nightInfoSw = nightInfoSwitch(d)
+	d.nightAlarmSw = nightAlarmSwitch(d)
 	d.nightMode = nightModeSwitch(d)
 	d.lang = langSelect()
 	voice.Changed.Listen(d.changed)
@@ -601,7 +604,7 @@ func (d *Display) skinSel() *esphome.Select { return d.skinSl }
 
 func (d *Display) Entities() []esphome.Entity {
 	ents := []esphome.Entity{d.light, d.power, d.roomSw, d.auto, d.clock, d.clockStyleSel, d.clockPos, d.camTime, d.answerTime, d.turnStyle, d.skinSl, d.callBtn, d.micOffSw, d.saverBtn, d.saverHideBtn, d.weatherFx, d.muteRing, d.camDot, d.idleRing, d.lang, d.styleSwipeSw, d.volumeSwipeSw, d.clockTap, d.fontSel, d.textSizeSel,
-		d.nightHours, d.nightStart, d.nightEnd, d.weekendStart, d.weekendEnd, d.nightMode, d.atNight, d.nightStyle, d.nightBrightness, d.glowLevel, d.nightInfoSw}
+		d.nightHours, d.nightStart, d.nightEnd, d.weekendStart, d.weekendEnd, d.nightMode, d.atNight, d.nightStyle, d.nightBrightness, d.glowLevel, d.nightInfoSw, d.nightAlarmSw}
 	if weatherPageOffered() {
 		ents = append(ents, d.weatherPageSel)
 	}
@@ -637,6 +640,7 @@ func (d *Display) Restore(c config.Config) {
 	d.nightBrightness.Set(nightBrightnessOptions[nightBrightnessLevel(c.Screen.NightClockBrightness)-1])
 	d.glowLevel.Set(float32(d.glowSetting()))
 	d.nightInfoSw.Set(c.Screen.NightInfo)
+	d.nightAlarmSw.Set(!c.Screen.NoNightAlarm)
 	d.setAuto(c.Screen.Auto, false)
 	d.apply(c.Screen.On, c.Screen.Brightness, false)
 }
@@ -841,12 +845,20 @@ func (d *Display) changed(s voice.State) {
 		if wasIdle && d.addon.voiced && now.Sub(d.viewAt) > voicedFollowUp {
 			d.addon.voiced = false
 		}
+		// An answer's page has no room for a new request: that turn takes the screen as usual, and the
+		// page waits behind it unless it is opened again.
+		if newTurn && d.addon.answer {
+			d.addon.voiced = false
+		}
 	}
 	if newTurn || s.Failed != "" {
 		// A request that failed is said whatever was put away before it: it is a new thing to say.
 		d.quiet = false
 	}
 	d.view = s
+	if s.Longer != "" {
+		d.addon.touched = now // talked to is used: its page does not go for want of a touch
+	}
 	d.viewAt = now
 	// A question about the weather brings the weather face up once the answer is done. Not when the
 	// device answers directly: its assistant knows where a question was about and puts the face up
@@ -966,6 +978,10 @@ func (d *Display) gesture(g touch.Gesture) {
 		if !ringingNow(time.Now()).any() {
 			return
 		}
+	}
+
+	if d.longerTap(g) {
+		return
 	}
 
 	// The red night clock: a touch lights the face as it is by night, dimmed, and only lights it, as a
@@ -1930,6 +1946,7 @@ func (d *Display) frame() (next time.Duration) {
 	s.redBrightness = nightBrightnessSet()
 	s.nightInfo = s.redClock && config.Get().Screen.NightInfo
 	d.mu.Unlock()
+	s.nextAlarm = nextAlarm(alarm.Get().View(now))
 	if !on {
 		d.styleCycle.pause()
 		d.addonFaceOff()
@@ -1976,6 +1993,7 @@ func (d *Display) frame() (next time.Duration) {
 		s.phase, s.heard, s.reply, s.failed = "idle", "", "", ""
 	}
 	s.cue, s.phase, s.heard, s.reply, s.turnOver = d.turnScene(s.phase, s.heard, s.reply, s.failed)
+	s.longer = longerOf(view, now)
 	s.said = voice.Spoken(s.reply, now)
 	if equalizerOn() && (s.phase == "listening" || s.phase == "thinking" || s.phase == "replying" || s.phase == "lingering") {
 		s.eq = eqFor(s.phase, nightNow(now), now)
@@ -2414,6 +2432,8 @@ func (d *Display) frame() (next time.Duration) {
 		return time.Second // Home Assistant connecting moves it on by itself
 	case s.showDash && !s.menuOpen && s.rooms.sliding(now):
 		return roomSlideFrame // a big tile or a row of small ones sliding into place
+	case s.showDash && !s.menuOpen && d.r.picSky.moving:
+		return skyPace(artFxFrame, time.Since(began)) // the weather over a picture on it
 	case s.showDash && !s.menuOpen:
 		return time.Second // what arrives for it wakes the loop itself
 	case d.r.artDrawn:

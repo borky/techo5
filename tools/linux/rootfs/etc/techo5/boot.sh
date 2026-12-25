@@ -42,11 +42,11 @@ case "$(cat /run/techo5/slot 2>/dev/null)" in
 	log "ERROR: slotctl next failed; the slot's try was not taken and no slot state can change. /store mount: $(grep ' /store ' /proc/mounts | cut -d' ' -f3-4); block device read-only: $(blockdev --getro "$(grep ' /store ' /proc/mounts | cut -d' ' -f1)" 2>/dev/null)"
 	echo "<3>techo5-boot: ERROR: /store cannot be remounted read-write (noload mount or read-only device?)" > /dev/kmsg; };;
 esac
-# On the 2nd gen Show 5's mainline kernel, an RCU stall is a wedged core: panic, and the kernel's
+# On the Show 5s' mainline kernel (cronos, checkers), an RCU stall is a wedged core: panic, and the kernel's
 # panic timeout reboots (as do its lockup detectors), rather than a unit that hangs for good. The Show 8
 # 2nd gen's kernel does the same from its own command line (tools/linux/athena/kernel/pack.py). Amazon's
 # and LineageOS's kernels (4.x) are left as they are.
-if grep -q 'amazon,cronos' /proc/device-tree/compatible 2>/dev/null &&
+if grep -qE 'amazon,(cronos|checkers)' /proc/device-tree/compatible 2>/dev/null &&
 	[ "$(uname -r | cut -d. -f1)" -ge 6 ] 2>/dev/null; then
 	echo 1 > /proc/sys/kernel/panic_on_rcu_stall 2>/dev/null
 fi
@@ -121,6 +121,15 @@ mkdir -p /run/lock /run/techo5 $LOGDIR /data/misc/techo5/models
 # (techo5-lib.sh, t5_tmp).
 chmod 700 $LOGDIR /data/misc/techo5 /run/techo5 2>/dev/null
 chmod 600 $LOGDIR/*.log $LOGDIR/*.log.1 $LOGDIR/techo5.log* 2>/dev/null
+# The 1st gen Show 5 on 6.18, for the first start of a system on a unit: while $LOGDIR/hold-until-lifted
+# exists, every start holds the daemon (techo5-run waits while /run/techo5/hold exists), so the speaker can
+# be checked first. That includes the restarts this script makes itself and a start after a power cut. Only a
+# person lifts it (rm /run/techo5/hold); techo5-run then removes the marker. A kernel on trial still counts
+# each held start below, and the previous one is put back when its tries run out.
+if [ "${T5_BOARD:-}" = checkers618 ] && [ -e "$LOGDIR/hold-until-lifted" ]; then
+	touch /run/techo5/hold
+	log "hold: the daemon is not started until rm /run/techo5/hold ($LOGDIR/hold-until-lifted)"
+fi
 # With the boot layer (techo5-lib.sh, t5_boot_layer) the kernel comes with the slot
 # (slots/<x>/boot/boot.img) and the boot partition holds the boot layer: the kernel update is off.
 if [ -n "${KERNEL_UPDATE:-}" ] && t5_boot_layer; then
@@ -216,15 +225,16 @@ mdev -s
 chmod 666 /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/ptmx 2>/dev/null
 mkdir -p /dev/graphics
 [ -e /dev/fb0 ] && ln -sf /dev/fb0 /dev/graphics/fb0
-# The 2nd gen Show 5 on mainline (mtk-cpufreq, schedutil): let schedutil change the CPU frequency at
+# The Show 5s on mainline (mtk-cpufreq, schedutil): let schedutil change the CPU frequency at
 # most every 10 ms rather than every 1 ms. The driver gives no transition latency, so the default is
 # 1 ms, and every change costs I2C to the sym827 (cpufreq's Vproc): the switch runs the cores on the
 # 1092 MHz intermediate clock, whose OPP is 1.2 V, so even a change between two 1.15 V OPPs raises
 # and lowers the voltage. At 1 ms the daemon's idle load made 4 000-4 400 I2C interrupts a second
 # and kept sugov:0 at 13-15% of a core; at 10 ms, about 400-600 and 1.5-2.5%. The wake word's
 # per-frame time got shorter, and the camera stream kept its rate at 4 and 20 ms. Amazon's kernel has
-# neither the driver nor the governor.
-if grep -q 'amazon,cronos' /proc/device-tree/compatible 2>/dev/null &&
+# neither the driver nor the governor. All measured on the 2nd gen; the 1st gen (checkers) has the same
+# SoC, driver and regulator, and has not been measured.
+if grep -qE 'amazon,(cronos|checkers)' /proc/device-tree/compatible 2>/dev/null &&
 	[ "$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_driver 2>/dev/null)" = mtk-cpufreq ] &&
 	[ -w /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us ]; then
 	echo 10000 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us ||
@@ -245,13 +255,15 @@ if grep -q 'amzn,athena' /proc/device-tree/compatible 2>/dev/null &&
 			log "cpufreq: ondemand not set on ${p##*/}"
 	done
 fi
-# The 2nd gen Show 5 on mainline (mediatek-drm): on about one boot in twenty the bootloader times out
+# The Show 5s on mainline (mediatek-drm): on about one boot in twenty (2nd gen) the bootloader times out
 # (its boot takes over 10 s rather than 4.2) and leaves the display engine unstarted, which the kernel
 # cannot recover: the panel gets no frames and the screen is drawn on the cores. Such a boot says so
 # on the command line (the bootloader's fps=6000, against 6206 or 6226 on a good one), so it is
 # restarted at once, at most twice in a row (the count in /data is cleared by any good boot) so a
 # unit that always boots this way still comes up. Amazon's and LineageOS's kernels are left alone.
-if grep -q 'amazon,cronos' /proc/device-tree/compatible 2>/dev/null &&
+# fps=6000 is what Amazon's display driver takes when the bootloader measured no rate (mtkfb.c, both
+# Show 5s); how often a 1st gen's bootloader does that has not been seen.
+if grep -qE 'amazon,(cronos|checkers)' /proc/device-tree/compatible 2>/dev/null &&
 	[ -d /sys/bus/platform/drivers/mediatek-drm ]; then
 	stalls=/data/techo5-linux/display-stall-reboots
 	if grep -qw 'fps=6000' /proc/cmdline; then
@@ -401,10 +413,40 @@ fi
 # --- Bluetooth (only on a kernel that has it; see t5_bt_up).
 t5_bt_up "$BT_MODULE" /var/log
 
+# --- Busy: what a reboot would cut off. The daemon says so in /run/techo5/busy (echod feature/busy): an
+# alarm or timer ringing, a voice request, a call, a sound, music, the wake light, or an alarm due
+# within 30 minutes. The network keeper and the kernel loop below wait for it. Not forever: after
+# BUSY_LIMIT seconds of busy in a row only a ring, or an alarm or timer due within the minute, still
+# holds a reboot, so a unit that is never idle still gets its network, its update or its verdict.
+BUSY_LIMIT=${BUSY_LIMIT:-7200}
+# t5_busy WHO: whether a reboot now would cut something off; WHO names the caller in the log. The
+# marker names the daemon's pid and the uptime it was written at, and the daemon writes it again every
+# few seconds: one more than a minute old, or whose pid is not the daemon's (gone, or reused), says
+# nothing. busy_since is the caller's, kept across calls.
+t5_busy() {
+	bp=$(sed -n 's/^pid //p' /run/techo5/busy 2>/dev/null)
+	ba=$(sed -n 's/^at //p' /run/techo5/busy 2>/dev/null)
+	bt=$(cut -d. -f1 /proc/uptime)
+	case "$bp" in ""|*[!0-9]*) ba=-999;; esac
+	case "$ba" in ""|*[!0-9]*) ba=-999;; esac
+	if [ $((bt-ba)) -gt 60 ] || [ "$(cat "/proc/$bp/comm" 2>/dev/null)" != techo5 ]; then
+		busy_since=
+		return 1
+	fi
+	if [ -z "$busy_since" ]; then
+		busy_since=$bt
+		log "$1: waiting to reboot, the unit is busy: $(grep -vE '^(pid|at) ' /run/techo5/busy | xargs)"
+	fi
+	[ $((bt-busy_since)) -lt $BUSY_LIMIT ] && return 0
+	# past the limit, only what rings now or within the minute
+	grep -qxE 'ring|soon' /run/techo5/busy
+}
+
 # --- Network keeper: bring Wi-Fi back if it is gone, and reboot after 15 minutes
-# without an address — an unattended unit must never sit unreachable.
+# without an address — an unattended unit must never sit unreachable. While the unit is busy
+# (t5_busy) that reboot waits, and Wi-Fi is tried again every minute as before.
 (
-	down=0; lost=0; v6only=
+	down=0; lost=0; v6only=; busy_since=
 	while true; do
 		sleep 60
 		# Someone is choosing a network on the screen: not a fault, no reboot.
@@ -481,11 +523,13 @@ t5_bt_up "$BT_MODULE" /var/log
 			log "network: no address for $down min"
 		fi
 		if [ $down -ge 15 ]; then
+			# A wait of an earlier outage does not count toward this one's limit.
+			[ $down -eq 15 ] && busy_since=
 			# A kernel on trial is rebooted by its own loop below, which tells a boot that only
 			# lacked a network from one that failed: this reboot would count it as failed.
 			if [ -n "${KERNEL_UPDATE:-}" ] && grep -q '^trial' /data/techo5-linux/kernel/state 2>/dev/null; then
 				[ $down -eq 15 ] && log "network: down, but a kernel is on trial; its own loop reboots"
-			else
+			elif ! t5_busy network; then
 				log "network: rebooting"
 				echo recovery > $LOGDIR/restart-reason
 				sync
@@ -637,12 +681,7 @@ on_trial() {
 # (`techo5 tools kernel noroute`): a kernel whose every try ended that way is put back without being
 # marked bad, since the router may only have been down, and is tried again a day later.
 #
-# Both reboots wait while the daemon says the unit is busy (/run/techo5/busy, echod
-# feature/busy): an alarm or timer ringing, a voice request, a call, a sound, music, the wake light,
-# or an alarm due within 30 minutes. Not forever: after BUSY_LIMIT seconds of busy in a row only a
-# ring, or an alarm or timer due within the minute, still holds them, so a unit that is never idle, or a kernel that keeps something from
-# ending, still gets its update or its verdict.
-BUSY_LIMIT=${BUSY_LIMIT:-7200}
+# Both reboots wait while the unit is busy (t5_busy, above), though not forever.
 t5_hw_there() {
 	for p in ${HW_WAIT:-}; do [ -e "$p" ] || return 1; done
 	return 0
@@ -659,28 +698,6 @@ t5_kernel_trial_ok() {
 		return $?
 	fi
 	return 0
-}
-# t5_busy: whether a reboot now would cut something off. The marker names the daemon's pid and the
-# uptime it was written at, and the daemon writes it again every few seconds: one more than a minute
-# old, or whose pid is not the daemon's (gone, or reused), says nothing. busy_since is the caller's,
-# kept across calls.
-t5_busy() {
-	bp=$(sed -n 's/^pid //p' /run/techo5/busy 2>/dev/null)
-	ba=$(sed -n 's/^at //p' /run/techo5/busy 2>/dev/null)
-	bt=$(cut -d. -f1 /proc/uptime)
-	case "$bp" in ""|*[!0-9]*) ba=-999;; esac
-	case "$ba" in ""|*[!0-9]*) ba=-999;; esac
-	if [ $((bt-ba)) -gt 60 ] || [ "$(cat "/proc/$bp/comm" 2>/dev/null)" != techo5 ]; then
-		busy_since=
-		return 1
-	fi
-	if [ -z "$busy_since" ]; then
-		busy_since=$bt
-		log "kernel: waiting to reboot, the unit is busy: $(grep -vE '^(pid|at) ' /run/techo5/busy | xargs)"
-	fi
-	[ $((bt-busy_since)) -lt $BUSY_LIMIT ] && return 0
-	# past the limit, only what rings now or within the minute
-	grep -qxE 'ring|soon' /run/techo5/busy
 }
 # t5_kernel_part_dev NAME: the eMMC partition with this name (as echod's PartitionDevice finds it).
 t5_kernel_part_dev() {
@@ -909,14 +926,14 @@ if [ -n "${KERNEL_UPDATE:-}" ]; then
 					settled=1
 				fi
 				# apply reboots when it writes a kernel
-				t5_busy && continue
+				t5_busy kernel && continue
 				/usr/local/bin/techo5 tools kernel apply >> /run/boot.log 2>&1
 				cp /run/boot.log $LOGDIR/boot.log 2>/dev/null
 				exit 0
 			fi
 			if [ $now -ge $TRIAL_TIMEOUT ] && grep -q '^trial' "${T5_KERNEL_STATE:-/data/techo5-linux/kernel/state}" 2>/dev/null; then
 				# Busy: the trial runs on until it is not, and may still settle meanwhile.
-				t5_busy && continue
+				t5_busy kernel && continue
 				if [ -n "$up" ] && [ -z "$routed" ] && t5_hw_there && t5_kernel_trial_ok; then
 					log "kernel: no default route all this boot, nothing else wrong; rebooting to use up a try"
 					/usr/local/bin/techo5 tools kernel noroute >> /run/boot.log 2>&1
@@ -928,7 +945,7 @@ if [ -n "${KERNEL_UPDATE:-}" ]; then
 				sync
 				# Read again at the last moment: a ring may have started meanwhile. noroute counts
 				# a boot once, so going round again is safe.
-				t5_busy && continue
+				t5_busy kernel && continue
 				echo recovery > $LOGDIR/restart-reason
 				reboot
 				exit 0

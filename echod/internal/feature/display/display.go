@@ -496,8 +496,11 @@ type Display struct {
 	clockDrawn   string
 	clockDrawnAt time.Time
 	clockCalm    bool
-	calmNext     time.Duration
-	poked        bool
+	// picWholeAt is the second the page was last drawn whole in: the weather over a dashboard's picture
+	// moves alone until it is over (picture_weather.go).
+	picWholeAt int64
+	calmNext   time.Duration
+	poked      bool
 	// clockKey is clockFrameKey as worked out at the Unix second clockKeyAt.
 	clockKey   string
 	clockKeyAt int64
@@ -1291,6 +1294,11 @@ func (d *Display) changed(s voice.State) {
 		if wasIdle && d.addon.voiced && now.Sub(d.viewAt) > voicedFollowUp {
 			d.addon.voiced = false
 		}
+		// An answer's page has no room for a new request: that turn takes the screen as usual, and the
+		// page waits behind it unless it is opened again.
+		if newTurn && d.addon.answer {
+			d.addon.voiced = false
+		}
 	}
 	if newTurn || s.Failed != "" {
 		// A request that failed is said whatever was put away before it: it is a new thing to say.
@@ -1300,6 +1308,9 @@ func (d *Display) changed(s voice.State) {
 		d.reviewPage = 0
 	}
 	d.view = s
+	if s.Longer != "" {
+		d.addon.touched = now // talked to is used: its page does not go for want of a touch
+	}
 	d.viewAt = now
 	// A question about the weather brings the forecast page up once the answer is done, for a
 	// while, and then the screen goes back to whatever it was showing.
@@ -1585,6 +1596,9 @@ func (d *Display) gesture(g touch.Gesture) {
 	// asleep or just waking wants, and a hand in the dark is more likely a knock than a request. A long
 	// press is the way to the full screen, as the first touch used to be; nothing else on a night
 	// light does anything, since nobody can see what they are pressing on a screen this dim.
+	if d.longerTap(g) {
+		return
+	}
 	holding := addonHoldingNow()
 	d.mu.Lock()
 	_, _, _, asking := video.Get().Asking()
@@ -2377,7 +2391,7 @@ func (d *Display) gesture(g touch.Gesture) {
 		// way out: the drawer has closed on this swipe since long before there was a page to put away,
 		// because while it is in every finger belongs to drawerGesture.
 		d.mu.Lock()
-		sheet, showing, idle := d.sheet, d.showingPlaying, pageIdle(d.view.Phase)
+		sheet, showing, idle := d.sheet, d.showingPlaying, d.viewIdleLocked()
 		d.mu.Unlock()
 		_, camera := home.Get().Camera()
 		if sheet || camera || !idle || !showing {
@@ -2400,7 +2414,7 @@ func (d *Display) gesture(g touch.Gesture) {
 // light before an alarm), no sheet, camera view or finished turn's words over it.
 func (d *Display) styleSwipe() bool {
 	d.mu.Lock()
-	sheet, idle, up := d.sheet, pageIdle(d.view.Phase), d.clockUp
+	sheet, idle, up := d.sheet, d.viewIdleLocked(), d.clockUp
 	d.mu.Unlock()
 	_, camera := home.Get().Camera()
 	return styleSwipeOn() && idle && up && !sheet && !camera && d.onClock() && !d.answerUp(time.Now())
@@ -2517,7 +2531,7 @@ var ownPlaying = func() (playing, paused bool) { return media.Get().Playing() }
 func (d *Display) nowPlayingUp() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.showingPlaying && !d.sheet && pageIdle(d.view.Phase)
+	return d.showingPlaying && !d.sheet && d.viewIdleLocked()
 }
 
 // nowPlaying is whether the idle screen should be what is playing rather than the clock: something
@@ -2766,6 +2780,9 @@ func (d *Display) night(now time.Time, on bool, view voice.State) bool {
 			slog.Info("screen: night, down to a night light")
 			d.relight(true)
 			return true
+		}
+		if addonCameraUp() {
+			return false
 		}
 		slog.Info("screen: night, going dark")
 		d.mu.Lock()
@@ -3640,6 +3657,7 @@ func (d *Display) frame() (next time.Duration) {
 		s.phase, s.heard, s.reply, s.failed = "idle", "", "", ""
 	}
 	s.cue, s.phase, s.heard, s.reply, s.turnOver = d.turnScene(s.phase, s.heard, s.reply, s.failed)
+	s.longer = longerOf(view, now)
 	s.said = voice.Spoken(s.reply, now)
 	if equalizerOn() && (s.phase == "listening" || s.phase == "thinking" || s.phase == "replying" || s.phase == "lingering") {
 		s.eq = eqFor(s.phase, nightNow(now), now)
@@ -4169,6 +4187,18 @@ func (d *Display) frame() (next time.Duration) {
 		d.gpuUI.profRecordGPU(now, time.Since(began), "", s, d.dev)
 		return next
 	}
+	// A dashboard's picture with the weather over it, nothing else moving (clockCalm: no cue's light, no
+	// Rainbow, no add-on's pictures) and nothing woke the loop: only that moves, until the second is over
+	// and the page is drawn whole again.
+	if s.showDash && !d.poked && d.clockCalm && now.Unix() == d.picWholeAt && !d.dev.Wants() && d.r.picturesAgain(s.now, func() { d.r.dashHandle(s) }) {
+		if err := d.dev.Present(); err != nil {
+			slog.Warn("presenting the frame failed", "err", err)
+		}
+		d.answerShots()
+		d.calmNext = skyPace(artFxFrame, time.Since(began))
+		return d.calmNext
+	}
+	d.picWholeAt = now.Unix()
 	d.clockDrawn, d.clockDrawnAt = ckey, now
 	drawStart := time.Now()
 	d.r.draw(s)
@@ -4188,7 +4218,12 @@ func (d *Display) frame() (next time.Duration) {
 		// An add-on's pictures over the page, as fast as their frames play (render_pack_over.go). Set
 		// first so that it runs last: the cue's or rainbow's faster pace still counts, but never below
 		// the rest a slow frame of the pack has earned.
-		defer func() { next = packPace(next, every, time.Since(began)) }()
+		defer func() {
+			next = packPace(next, every, time.Since(began))
+			if s.showDash {
+				d.calmNext = -1 // they move, at whatever pace: no frame moves a picture's weather alone
+			}
+		}()
 	}
 	if light, _ := cueOver(s); light && cueLit(s.cue) {
 		// The cue's light breathes and runs over whatever page is up; a page that moves faster (a
@@ -4249,6 +4284,10 @@ func (d *Display) frame() (next time.Duration) {
 		return time.Second // a frame wakes it as it arrives
 	}
 	if s.showDash {
+		if d.r.picSky.moving {
+			d.calmNext = skyPace(artFxFrame, time.Since(began))
+			return d.calmNext
+		}
 		if len(nowPlayingTimers(s)) > 0 {
 			return time.Until(now.Truncate(idleFrame).Add(idleFrame)) // the timers' chip counts, a second at a time
 		}

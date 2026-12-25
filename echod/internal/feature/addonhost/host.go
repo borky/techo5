@@ -70,6 +70,10 @@ type Host struct {
 	watch deviceWatch // stage 4's looks at the device (device1.go)
 	mic   hostMic     // room audio tap and Home Assistant sensor (mic.go)
 	wake  *hostWake   // add-on wake words (wake.go)
+
+	answers *answers // the entities an answer is about (answer.go)
+
+	camera *deviceCamera // the camera viewer (camera.go); nil without a screen
 }
 
 var (
@@ -134,6 +138,8 @@ func Get() *Host {
 			lib.SetOnStateChange(func(id string, _ addonapi.LibraryStatus) { shared.srv.LibraryChanged(id) })
 			// Built-in radio (radio1), on the Shows and the Spot (the devices with a Radio page).
 			shared.startRadio()
+			// The camera viewer (camera1), with the cameras the owner ticks for each add-on.
+			shared.startCamera()
 		}
 		// The device's voice, for the add-ons granted voice.events: once, for the one host that serves.
 		voice.Changed.Listen(shared.voiceChanged)
@@ -177,6 +183,8 @@ func newHost(dir string, root func() string, allowed func(uint32) bool, d *devic
 	speaker.Get().OnLate.Listen(func(struct{}) { go h.srv.AudioDelayChanged() })
 	h.ha = newHALink()
 	h.srv.HA = h.ha
+	h.answers = h.newAnswers()
+	h.srv.AnswerControl = h.answers.control
 	timer.Get().Owned.Listen(h.timerEvent)
 	hastate.Get().Changed.Listen(func(u hastate.Update) { h.srv.HAChanged(u.Entity, u.Attribute, u.Value) })
 	component.Subscribed.Listen(func(struct{}) { h.ha.subscribed() })
@@ -244,10 +252,17 @@ func (h *Host) Close(id string) { h.srv.Close(id) }
 
 // Updated is an add-on update that has committed (after its trial passed, or while stopped). If
 // the new version no longer holds wake.detect, any saved wake word slots owned by it are cleared; if it
-// no longer holds sound.upload, the sounds uploaded for it are deleted.
+// no longer holds sound.upload, the sounds uploaded for it are deleted; if it no longer holds camera.view,
+// the cameras ticked for it are taken away; if it no longer holds listen.longer, how long it may is forgotten.
 func (h *Host) Updated(g addons.APIGrant) {
 	if !has(g.Capabilities(), addonapi.CapWakeDetect) {
 		h.wakeClearSaved(g.ID)
+	}
+	if !has(g.Capabilities(), addonapi.CapCameraView) {
+		h.cameraForget(g.ID)
+	}
+	if !has(g.Capabilities(), addonapi.CapListenLonger) {
+		listenForget(g.ID)
 	}
 	h.dropUploads(g)
 }
@@ -266,6 +281,8 @@ func (h *Host) Removed(id string) {
 	delete(h.entities, id)
 	h.mu.Unlock()
 	h.dropTrack(id)
+	h.cameraForget(id)
+	listenForget(id)
 	if hasScreen() {
 		// Its folders are the owner's choice for it alone: a later install starts without them.
 		if err := libraries.Get().UnassignAddon(id); err != nil {

@@ -72,6 +72,9 @@ type CameraView struct {
 	// frame arrives. A camera asked for again while its view is up keeps its number, and a different
 	// notification's picture over it gets a new one.
 	View uint64
+	// Addon and AddonName are the add-on this view is up for (camera_addon.go), "" for a view of the
+	// device's own. The screen says the name, and how to close the view, the whole time.
+	Addon, AddonName string
 
 	span     time.Duration // how long it was asked for; Until is restarted from the first frame
 	gen      uint64        // which camera view this is: frames fetched for an earlier one are not shown in it
@@ -268,8 +271,14 @@ func (f *Feature) showCamera(entity string, d time.Duration, sound cameraAudio) 
 // showCameraCaptioned puts a camera up with a notification's words over it, or none (nil): a camera
 // asked for any other way is a plain camera, so a caption never outlasts its notification.
 func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound cameraAudio, c *Caption) {
+	_ = f.putCamera(entity, d, sound, c, nil)
+}
+
+// putCamera is showCameraCaptioned, or, for an add-on (own), its view: refused where the add-on may not
+// have one now (addonMayShow).
+func (f *Feature) putCamera(entity string, d time.Duration, sound cameraAudio, c *Caption, own *addonView) error {
 	if entity == GridEntity {
-		return // the grid's name, not a camera's: the grid goes up with ShowGrid
+		return errNoSuchCamera // the grid's name, not a camera's: the grid goes up with ShowGrid
 	}
 	name, listed := entity, false
 	if entity == LocalCamera {
@@ -286,7 +295,18 @@ func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound came
 
 	f.mu.Lock()
 	now := time.Now()
-	fresh := f.cam.Entity != entity || now.After(f.cam.Until)
+	up := f.cam.Entity != "" && now.Before(f.cam.Until)
+	var addon, addonName string
+	if own != nil {
+		if err := f.addonMayShow(own, up); err != nil {
+			f.mu.Unlock()
+			return err
+		}
+		addon, addonName = own.id, own.name
+	}
+	// An add-on's view and one that is not are two views, also of the same camera: each has a time and a
+	// sound of its own.
+	fresh := f.cam.Entity != entity || now.After(f.cam.Until) || f.cam.Addon != addon
 	if !listed && !fresh {
 		name = f.cam.Name // the same camera asked for again keeps the name it was given, looked up or not
 	}
@@ -296,13 +316,15 @@ func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound came
 		// number, so a tap read before the re-show still closes it; anything else is a new view.
 		view = f.newView()
 	}
-	up := f.cam.Entity != "" && now.Before(f.cam.Until)
 	overPlain := c != nil && up && (f.cam.Caption == nil || f.cam.OverPlain)
 	if !sameCaption(f.cam.Caption, c) {
 		f.endCaption("replaced")
 	}
+	if f.cam.Addon != addon {
+		f.endAddonView("replaced")
+	}
 	until := now.Add(d)
-	if !fresh && f.cam.Until.After(until) {
+	if own == nil && !fresh && f.cam.Until.After(until) {
 		// The same camera asked for again for less time than it has left: a notification's picture of
 		// the doorbell's own camera does not cut the doorbell's view short.
 		until = f.cam.Until
@@ -311,7 +333,7 @@ func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound came
 	if c != nil {
 		f.dropWaiting("replaced") // a newer notification's picture: one still waiting was replaced by it
 	}
-	f.cam = CameraView{Entity: entity, Name: name, Until: until, Frame: f.cam.Frame, NV12: f.cam.NV12, FrameSeq: f.cam.FrameSeq, Caption: c, OverPlain: overPlain, span: d, View: view, gen: f.cam.gen, streamed: f.cam.streamed}
+	f.cam = CameraView{Entity: entity, Name: name, Until: until, Frame: f.cam.Frame, NV12: f.cam.NV12, FrameSeq: f.cam.FrameSeq, Caption: c, OverPlain: overPlain, Addon: addon, AddonName: addonName, span: d, View: view, gen: f.cam.gen, streamed: f.cam.streamed}
 	var ctx context.Context
 	var audioSlot *webrtcAudioSlot
 	if fresh {
@@ -333,7 +355,7 @@ func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound came
 	slog.Info("camera up", "entity", entity, "for", d, "sound", fresh && wantAudio, "muted", fresh && sound == audioMuted)
 	if fresh {
 		if entity == LocalCamera {
-			f.spawn(func() { f.localFrames() })
+			f.spawn(func() { f.localFrames(ctx, gen) })
 		} else {
 			f.spawn(func() { f.fetchFrames(ctx, entity, gen, live, wantAudio, audioSlot) })
 		}
@@ -349,6 +371,7 @@ func (f *Feature) showCameraCaptioned(entity string, d time.Duration, sound came
 		f.spawn(func() { f.lookUpName(entity, entity) })
 	}
 	f.Changed.Emit(struct{}{})
+	return nil
 }
 
 // lookUpName asks Home Assistant what it calls entity and puts that on the view in place of
@@ -392,6 +415,7 @@ func (f *Feature) HoldCamera(entity string, d time.Duration) {
 // endCaption notes why the notification's view up now is going, if one is, for notify to report
 // (PictureEnded). The caller holds f.mu.
 func (f *Feature) endCaption(why string) {
+	f.endAddonView(why)
 	if c := f.cam.Caption; c != nil && c.ID != "" && f.cam.Entity != "" && time.Now().Before(f.cam.Until) {
 		f.endedID, f.endedWhy = c.ID, why
 	}
@@ -537,7 +561,9 @@ func (f *Feature) fetchFrames(ctx context.Context, entity string, gen uint64, li
 		frame, err := f.snapshot(entity)
 		f.showFrame(entity, gen, frame, err)
 		if err != nil {
-			slog.Warn("camera frame", "entity", entity, "err", err)
+			// What went wrong is in the log once already (cameraTrouble): a view can be up for days, and
+			// this is every try.
+			slog.Debug("camera frame", "entity", entity, "err", err)
 			pause(ctx, cameraRetry)
 		}
 	}
@@ -674,11 +700,11 @@ func cameraTrouble(entity, was string, err error) string {
 
 // localFrames shows the device's own camera while the view is up: every frame the sensor
 // produces, scaled to the panel.
-func (f *Feature) localFrames() {
+func (f *Feature) localFrames(ctx context.Context, gen uint64) {
 	release, err := camera.Get().Acquire()
 	if err != nil {
 		f.mu.Lock()
-		if f.viewIsUp(LocalCamera) {
+		if f.viewIsUp(LocalCamera) && f.cam.gen == gen {
 			f.cam.Error = cameraTrouble(LocalCamera, f.cam.Error, err)
 		}
 		f.mu.Unlock()
@@ -694,10 +720,7 @@ func (f *Feature) localFrames() {
 	cancel := camera.Get().ListenLatest(frames)
 	defer cancel()
 	for {
-		f.mu.Lock()
-		up := f.viewIsUp(LocalCamera)
-		f.mu.Unlock()
-		if !up {
+		if !f.viewUp(ctx, LocalCamera, gen) {
 			return
 		}
 		select {
@@ -707,7 +730,7 @@ func (f *Feature) localFrames() {
 			shown := image.NewRGBA(dst.Bounds())
 			copy(shown.Pix, dst.Pix)
 			f.mu.Lock()
-			if f.viewIsUp(LocalCamera) {
+			if f.viewIsUp(LocalCamera) && f.cam.gen == gen {
 				if f.cam.Frame == nil && f.cam.NV12 == nil {
 					if until := time.Now().Add(f.cam.span); until.After(f.cam.Until) {
 						f.cam.Until = until // never shorter than a hold asked for (HoldCamera)

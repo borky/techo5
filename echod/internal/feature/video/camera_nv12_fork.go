@@ -280,7 +280,7 @@ func cameraNV12Args(url string, h int, insecure bool, proxy string, filter strin
 
 func cameraRTSPNV12Args(addr string, h int, filter string) []string {
 	a := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-max_pixels", cameraMaxPixels}
-	a = append(a, rtspInput("video")...)
+	a = append(a, rtspInput("video", lookPicture)...)
 	a = append(a, "-threads", strconv.Itoa(max(threads(h), 4)), "-i", addr,
 		"-map", "0:v:0", "-an", "-sn", "-dn",
 		"-vf", filter, "-fps_mode", "passthrough",
