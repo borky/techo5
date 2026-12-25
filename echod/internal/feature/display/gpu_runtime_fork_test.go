@@ -843,4 +843,66 @@ func TestSpecializedV2ShadersCompileOnLLVMPipe(t *testing.T) {
 	if _, ok := disp.tryGPUDashboard(twoPicS, now, false); ok {
 		t.Fatal("two simultaneously visible weather pictures should fall back to CPU")
 	}
+
+	// 5. M3: switching to a non-weather tall dashboard releases t4 (fxSlotDrawer) from fxOwnerDash.
+	var tallTiles []dashboard.Tile
+	for i := 0; i < 30; i++ {
+		tallTiles = append(tallTiles, dashboard.Tile{Entity: "light.t", Name: "Lamp"})
+	}
+	dryTall := scene{
+		now:      now,
+		phase:    "idle",
+		showDash: true,
+		dashMode: config.DashboardDrawn,
+		drawn: dashboard.Drawn{
+			Version:  4,
+			Sections: []dashboard.Section{{Blocks: []dashboard.Block{{Tiles: tallTiles}}}},
+		},
+	}
+	if _, ok := disp.tryGPUDashboard(dryTall, now, false); !ok {
+		t.Fatal("tall non-weather dashboard failed after weather picture dashboard")
+	}
+	if disp.gpuUI.texOwner[fxSlotDrawer] == fxOwnerDash {
+		t.Fatal("M3 regression: non-weather dashboard kept fxSlotDrawer owned by fxOwnerDash")
+	}
+
+	// 6. M1: full-screen clock weather after a clipped picture weather draw MUST clear p[2]/p[3]
+	// so snow renders outside the old picture clip rectangle on real Mesa llvmpipe.
+	if _, ok := disp.tryGPUDashboard(multiS, now, false); !ok {
+		t.Fatal("re-rendering multi-card weather dashboard failed")
+	}
+	disp.r.skyKept = true
+	disp.r.skyUnder = image.NewRGBA(image.Rect(0, 0, pw, ph))
+	for i := 3; i < len(disp.r.skyUnder.Pix); i += 4 {
+		disp.r.skyUnder.Pix[i] = 255 // opaque black backdrop
+	}
+	clockSnow := scene{now: now, phase: "idle", artFx: fxSnow}
+	if _, ok := disp.tryGPUWeatherFX(clockSnow, now, false); !ok {
+		t.Fatal("tryGPUWeatherFX(fxSnow) failed after clipped dashboard picture weather")
+	}
+	if err := sdev.Settle(); err != nil {
+		t.Fatalf("sdev.Settle after tryGPUWeatherFX: %v", err)
+	}
+	fbSnow, err := os.ReadFile(fbPath)
+	if err != nil {
+		t.Fatalf("read fb0 after snow: %v", err)
+	}
+	// Check the top 16 px strip (above multiS's "Outside" heading & picture rect) across all 3 fb pages
+	// for snow pixels — a leaked clip rect from multiS would leave y=0..15 completely black.
+	foundTopSnow := false
+	for page := 0; page < 3 && !foundTopSnow; page++ {
+		base := page * pageBytes
+		for y := 0; y < 16 && !foundTopSnow; y++ {
+			for x := 0; x < pw; x++ {
+				off := base + (y*pw+x)*4
+				if off+3 < len(fbSnow) && (fbSnow[off] > 20 || fbSnow[off+1] > 20 || fbSnow[off+2] > 20) {
+					foundTopSnow = true
+					break
+				}
+			}
+		}
+	}
+	if !foundTopSnow {
+		t.Fatal("M1 regression: full-screen clock snow after clipped dashboard picture rendered no pixels outside old clip rect")
+	}
 }

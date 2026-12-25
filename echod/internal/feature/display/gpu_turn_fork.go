@@ -811,6 +811,9 @@ func gpuCueMovingPage(s scene, r *renderer, now time.Time) bool {
 	if s.showDash && s.dashMode != config.DashboardDrawn {
 		return true
 	}
+	if s.showDash && s.picFx != fxNone {
+		return true
+	}
 	if s.artFx != fxNone && !s.artFx.calm() {
 		return true
 	}

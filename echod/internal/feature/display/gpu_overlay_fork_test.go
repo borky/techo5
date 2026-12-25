@@ -522,4 +522,49 @@ func TestModeBLongerSignAddonCameraAndDashPictureWeatherHash(t *testing.T) {
 	if h1.h == h2.h {
 		t.Fatal("fnv64.dashPicture did not distinguish Weather flag")
 	}
+
+	// 5. M1: gpuWeatherParams always sends all 4 vec4s so full-screen weather clears prior clip/scroll uniforms.
+	fullP := gpuWeatherParams(1.25, 1, image.Rectangle{}, 0, 0, 0)
+	if len(fullP) != 4 || fullP[2] != [4]float32{} || fullP[3] != [4]float32{} {
+		t.Fatalf("M1 regression: full-screen gpuWeatherParams = %v, want 4 vec4s with zero clip/scroll", fullP)
+	}
+
+	// 6. M2: failed/oversized weather picture with gpuPictureBaseOnly=true MUST still draw Elements & Name.
+	clear(img.Pix)
+	r.gpuPictureBaseOnly = true
+	r.pictureFace(image.Rect(40, 40, 440, 280), dashboard.Picture{
+		Name:     "Broken",
+		Weather:  true,
+		Failed:   true,
+		Shape:    image.Pt(400, 240),
+		Elements: []dashboard.Element{{X: 0.5, Y: 0.5, Label: "Lamp"}},
+	}, r.palette(dashboard.Theme{}))
+	r.gpuPictureBaseOnly = false
+	if bands, _, _ := scanOverlayBands(img, nil); len(bands) == 0 {
+		t.Fatal("M2 regression: failed weather picture with gpuPictureBaseOnly=true lost its elements and name")
+	}
+
+	// 7. M3: claiming t4 (fxSlotDrawer) from fxOwnerDash must NOT clear lastLive("dash"), while claiming t0 does.
+	var ui gpuUIState
+	ui.lastLive = gpuLastLiveFrame{valid: true, source: "dash"}
+	ui.texOwner[fxSlotPage] = fxOwnerDash
+	ui.texOwner[fxSlotDrawer] = fxOwnerDash
+	ui.dash.picOvGen = 7
+	ui.claimSlot(fxSlotDrawer, fxOwnerSlide)
+	if !ui.lastLive.valid {
+		t.Fatal("M3 regression: claiming fxSlotDrawer from fxOwnerDash cleared lastLive(dash)")
+	}
+	if ui.dash.picOvGen != 0 {
+		t.Fatal("M3 regression: claiming fxSlotDrawer did not invalidate dash.picOvGen")
+	}
+	ui.claimSlot(fxSlotPage, fxOwnerScroll)
+	if ui.lastLive.valid {
+		t.Fatal("claiming fxSlotPage from fxOwnerDash should clear lastLive(dash)")
+	}
+
+	// 8. M4: gpuCueMovingPage must treat dashboard picture weather as a moving page.
+	wxDash := scene{now: at, phase: "idle", showDash: true, dashMode: config.DashboardDrawn, picFx: fxRain}
+	if !gpuCueMovingPage(wxDash, r, at) {
+		t.Fatal("M4 regression: gpuCueMovingPage returned false for dashboard with active picFx")
+	}
 }

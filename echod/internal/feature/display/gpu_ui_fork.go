@@ -492,12 +492,20 @@ func (g *gpuUIState) claimSlot(slot uint32, owner fxTexOwner) {
 				g.drawerBGGen = 0
 			}
 		case fxOwnerDash:
-			g.clearLastLive("dash")
 			switch slot {
 			case fxSlotPage:
+				g.clearLastLive("dash")
 				g.dash.bgGen = 0
+				g.dash.lonePicGen = 0
+				g.dash.lonePicRef = nil
 			case fxSlotStrip:
+				g.clearLastLive("dash")
 				g.dash.ring.invalidate()
+				g.dash.loneOvGen = 0
+				g.dash.loneOvHas = false
+			case fxSlotDrawer:
+				g.dash.picOvGen = 0
+				g.dash.picOvKey = ""
 			}
 		case fxOwnerGlow:
 			if slot == fxSlotPageExtra {
@@ -637,7 +645,7 @@ func (g *gpuUIState) resetForGen(dev any, gen uint64) {
 	g.turn.rbBaseOK = false
 	g.turn.visGen = 0
 	g.dash.bgGen, g.dash.layoutGen, g.dash.slideStart = 0, 0, time.Time{}
-	g.dash.lonePicGen, g.dash.loneOvGen, g.dash.picOvGen, g.dash.picWxGen = 0, 0, 0, 0
+	g.dash.lonePicGen, g.dash.lonePicRef, g.dash.loneOvGen, g.dash.picOvGen, g.dash.picWxGen = 0, nil, 0, 0, 0
 	g.dash.ring.invalidate()
 	g.clock.glowGen, g.clock.flipGen, g.clock.flipActive = 0, 0, false
 	g.picker.chromeGen = 0
@@ -2349,6 +2357,19 @@ func weatherBoundaryWait(s scene, now time.Time, remain time.Duration) time.Dura
 	return wait
 }
 
+func gpuWeatherParams(tOff, glassMode float32, clip image.Rectangle, fromScroll, toScroll float64, scrollDur float32) [][4]float32 {
+	var c0, c1, c2, c3 float32
+	if !clip.Empty() {
+		c0, c1, c2, c3 = float32(clip.Min.X), float32(clip.Min.Y), float32(clip.Max.X), float32(clip.Max.Y)
+	}
+	return [][4]float32{
+		{float32(fxRainColor.R) / 255, float32(fxRainColor.G) / 255, float32(fxRainColor.B) / 255, tOff},
+		{float32(fxSnowColor.R) / 255, float32(fxSnowColor.G) / 255, float32(fxSnowColor.B) / 255, glassMode},
+		{c0, c1, c2, c3},
+		{float32(fromScroll), float32(toScroll), scrollDur, 0},
+	}
+}
+
 func gpuWeatherFXBlocked(s scene) bool {
 	return !s.artFx.falls() || skyCovered(s) || skyOnPage(s) || rainbowHere(s) ||
 		s.streaming || s.listening || s.updateActive || s.longer.up()
@@ -2394,10 +2415,7 @@ func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (tim
 		d.gpuUI.weatherItemsOK = true
 	}
 	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 600.0))
-	itemParams := [][4]float32{
-		{float32(fxRainColor.R) / 255, float32(fxRainColor.G) / 255, float32(fxRainColor.B) / 255, tOff},
-		{float32(fxSnowColor.R) / 255, float32(fxSnowColor.G) / 255, float32(fxSnowColor.B) / 255, 1},
-	}
+	itemParams := gpuWeatherParams(tOff, 1, image.Rectangle{}, 0, 0, 0)
 	if err := d.dev.SetFXItems(fxProgWeatherItems, 0, d.gpuUI.weatherItems, itemParams, 0); err != nil {
 		slog.Warn("gpu ui: weather items upload failed; disabling for helper", "err", err)
 		d.gpuUI.weatherOK = false
@@ -2470,10 +2488,7 @@ func (d *Display) tryGPUWeatherForecast(s scene, now time.Time) (time.Duration, 
 		d.gpuUI.weatherItemsOK = true
 	}
 	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 600.0))
-	itemParams := [][4]float32{
-		{float32(fxRainColor.R) / 255, float32(fxRainColor.G) / 255, float32(fxRainColor.B) / 255, tOff},
-		{float32(fxSnowColor.R) / 255, float32(fxSnowColor.G) / 255, float32(fxSnowColor.B) / 255, 1},
-	}
+	itemParams := gpuWeatherParams(tOff, 1, image.Rectangle{}, 0, 0, 0)
 	if err := d.dev.SetFXItems(fxProgWeatherItems, 0, d.gpuUI.weatherItems, itemParams, 0); err != nil {
 		slog.Warn("gpu ui: forecast weather items upload failed; disabling for helper", "err", err)
 		d.gpuUI.weatherOK = false

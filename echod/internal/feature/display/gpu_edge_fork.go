@@ -109,8 +109,8 @@ func (d *Display) edgeSwipeContact(c touch.Contact) {
 		// deckShowing() and customShowing() both re-acquire d.mu, so their predicates are inlined
 		// here (the lock is already held) to avoid a self-deadlock.
 		on := d.on && !d.nightGlow && !d.appsPop && d.photoHide == nil && !d.wifiOpen &&
-			!d.castShowing && !(d.deckUp && d.deckOnScreen && pageIdle(d.view.Phase)) &&
-			!(d.customs.shown != "" && pageIdle(d.view.Phase)) && !d.sheet
+			!d.castShowing && !(d.deckUp && d.deckOnScreen && d.viewIdleLocked()) &&
+			!(d.customs.shown != "" && d.viewIdleLocked()) && !d.sheet
 		shown := d.pageShown
 		upd := d.updateShown(now)
 		drawerOpen := d.drawer && d.drawerPick == ""

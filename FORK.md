@@ -9,13 +9,14 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 ## Branches
 
 `develop` includes upstream through `8efc3221` (`v1.6.88`, `spot-v1.4.88`, `dot-v1.0.115`/`116`,
-`panel-v0.1.516162`, plus post-release commits: add-on `camera1` viewer, `listen1` longer listening
-sign, animated weather over dashboard `picture-elements` cards, Echo Spot next-alarm display on
-day/night clocks, faster RTSP camera start and cached snapshot aspect ratios, expanded audio/MP3 ID3
-probing, add-on `answer1` / `panel1` / consent updates, and Show 5/8 Linux 6.18 installer updates).
-Stock volume curve, Residual echo suppressor and YouTube cast remain based on `243fb822` (with
-YouTube cast also updated on `develop`). Resources, the video stop fix and the Resources reconnect
-fix all come from upstream now.
+`panel-v0.1.516162` — add-on `camera1` viewer, `listen1` longer listening sign, animated weather
+over dashboard `picture-elements` cards, Echo Spot next-alarm display on day/night clocks, faster
+RTSP camera start and cached snapshot aspect ratios, expanded MP3 ID3 probing, add-on `answer1` /
+`panel1` / consent updates, Show 5/8 Linux 6.18 installer updates — plus 31 post-release commits
+covering Dot 4 Linux 6.18, smaller Dot daemons, Wi-Fi signal reporting, add-on restart fixes, and
+comparison docs). Stock volume curve, Residual echo suppressor and YouTube cast remain based on
+`243fb822` (with YouTube cast also updated on `develop`). Resources, the video stop fix and the
+Resources reconnect fix all come from upstream now.
 
 - **`main`**: a mirror of upstream's `main`, nothing else. Never commit to it. Bring it up to date with
   `git fetch upstream && git merge --ff-only upstream/main && git push origin main`.
@@ -186,9 +187,9 @@ files it touches, so it can be carried across upstream updates.
     - *Unified layer runtime, Mode B overlays & Kawase blur freeze (`gpu_runtime_fork.go`,
       `gpu_overlay_fork.go`, `gpu_blur_fork.go`, `gpu_anim_touch_fork.go`):* premultiplied-alpha
       Mode B transparent overlay compositor (`fxProgOverlay`) covering headers, call bar, strips,
-      dashboard running timers, longer listening sign (`turn_longer.go`), notification/reminder/popup
-      cards, update dialog and privacy/streaming dots across Settings, Drawer, YouTube, Dashboard,
-      Pickers and Music Library; v2/v3 live-page freeze (`t3`) +
+      dashboard running timers, notification/reminder/popup cards, update dialog and
+      privacy/streaming dots across Settings, Drawer, YouTube, Dashboard, Pickers and Music Library
+      (plus longer-listening key/tap support across Cue/Spot GPU turns and Mode B); v2/v3 live-page freeze (`t3`) +
       1/4-res Kawase blur (`t8`) for zero-CPU frosted Drawer, Thermostat sheet (`dashClimate`) and
       YouTube Options modal with capture-time static eligibility (`canvasStatic`, `canvasMin`) and
       crisp `forceHeader` privacy pills; atomic tap-zone + slide-animation publishing.

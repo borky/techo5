@@ -352,10 +352,7 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 	}
 
 	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 600.0))
-	itemParams := [][4]float32{
-		{float32(fxRainColor.R) / 255, float32(fxRainColor.G) / 255, float32(fxRainColor.B) / 255, tOff},
-		{float32(fxSnowColor.R) / 255, float32(fxSnowColor.G) / 255, float32(fxSnowColor.B) / 255, 1},
-	}
+	itemParams := gpuWeatherParams(tOff, 1, image.Rectangle{}, 0, 0, 0)
 	if err := d.dev.SetFXItems(fxProgWeatherItems, 0, d.gpuUI.weatherItems, itemParams, 0); err != nil {
 		slog.Warn("gpu ui: screensaver weather items upload failed", "err", err)
 		d.gpuUI.weatherOK = false

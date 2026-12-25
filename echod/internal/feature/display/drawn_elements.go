@@ -133,14 +133,15 @@ type gpuWeatherPic struct {
 // pictureFace is the picture, when there is one to draw, with the weather over it when it asks for that,
 // its elements and its name.
 func (r *paint) pictureFace(pic image.Rectangle, p dashboard.Picture, pal dashPal) {
-	if _, ok := pictureNote(p); !ok {
+	_, note := pictureNote(p)
+	if !note {
 		if p.Weather && r.picSky.fx != fxNone && !r.gpuPictureBaseOnly {
 			r.skyOnPicture(pic, p)
 		} else {
 			picscale.CatmullRom.Scale(r.dst, pic, p.Image, p.Image.Bounds(), draw.Src)
 		}
 	}
-	if p.Weather && r.gpuPictureBaseOnly {
+	if p.Weather && !note && r.gpuPictureBaseOnly {
 		return
 	}
 	r.pictureOverlay(pic, p, pal)
