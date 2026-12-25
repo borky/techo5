@@ -8,13 +8,14 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` includes upstream through `90ca6c04` (`v1.6.87` plus 32 commits: Echo Spot Linux 6.18
-migration/installer, Spot Dashboard as Rooms, swipe back through long voice answers, timer/alarm
-ring colors, Wi-Fi DHCP unicast fallback, pre-rendered slideshow swipes and sub-30 s timing,
-add-on voice assistant commands and home-face taps, Bluetooth AVRCP playback state, bass/treble HA
-sync, and Snapcast DSP delay reporting). Stock volume curve, Residual echo suppressor and YouTube
-cast remain based on `243fb822` (with YouTube cast also updated on `develop`). Resources, the video
-stop fix and the Resources reconnect fix all come from upstream now.
+`develop` includes upstream through `8efc3221` (`v1.6.88`, `spot-v1.4.88`, `dot-v1.0.115`/`116`,
+`panel-v0.1.516162`, plus post-release commits: add-on `camera1` viewer, `listen1` longer listening
+sign, animated weather over dashboard `picture-elements` cards, Echo Spot next-alarm display on
+day/night clocks, faster RTSP camera start and cached snapshot aspect ratios, expanded audio/MP3 ID3
+probing, add-on `answer1` / `panel1` / consent updates, and Show 5/8 Linux 6.18 installer updates).
+Stock volume curve, Residual echo suppressor and YouTube cast remain based on `243fb822` (with
+YouTube cast also updated on `develop`). Resources, the video stop fix and the Resources reconnect
+fix all come from upstream now.
 
 - **`main`**: a mirror of upstream's `main`, nothing else. Never commit to it. Bring it up to date with
   `git fetch upstream && git merge --ff-only upstream/main && git push origin main`.
@@ -185,8 +186,9 @@ files it touches, so it can be carried across upstream updates.
     - *Unified layer runtime, Mode B overlays & Kawase blur freeze (`gpu_runtime_fork.go`,
       `gpu_overlay_fork.go`, `gpu_blur_fork.go`, `gpu_anim_touch_fork.go`):* premultiplied-alpha
       Mode B transparent overlay compositor (`fxProgOverlay`) covering headers, call bar, strips,
-      dashboard running timers, notification/reminder/popup cards, update dialog and
-      privacy/streaming dots across Settings, Drawer, YouTube, Dashboard, Pickers and Music Library; v2/v3 live-page freeze (`t3`) +
+      dashboard running timers, longer listening sign (`turn_longer.go`), notification/reminder/popup
+      cards, update dialog and privacy/streaming dots across Settings, Drawer, YouTube, Dashboard,
+      Pickers and Music Library; v2/v3 live-page freeze (`t3`) +
       1/4-res Kawase blur (`t8`) for zero-CPU frosted Drawer, Thermostat sheet (`dashClimate`) and
       YouTube Options modal with capture-time static eligibility (`canvasStatic`, `canvasMin`) and
       crisp `forceHeader` privacy pills; atomic tap-zone + slide-animation publishing.
@@ -198,7 +200,9 @@ files it touches, so it can be carried across upstream updates.
       rims; `touch.Contacts` edge swipes open/close Drawer and Dashboard mid-gesture without
       waiting for finger lift.
     - *Dashboard, Turn Visualizers, Linear NV12 Video/Cameras, Pickers, Controls, Clocks &
-      Weather:* 60 fps Drawn Dashboard, Pickers & Music Library; 60 fps Cue/EQ/Orb/Wave/Face,
+      Weather:* 60 fps Drawn Dashboard (including clipped GPU weather particles with glass-drop
+      refraction over lone full-screen and scrolling dashboard `picture-elements` cards), Pickers &
+      Music Library; 60 fps Cue/EQ/Orb/Wave/Face,
       full-lifecycle Rainbow aura (`lib/rainbow/gpu_fork.go`), Sunrise halo and `notifyPulse`;
       linear NV12 software video (`video/nv12_sw_fork.go`) and zero-copy NV12 camera ring
       (`video/camera_nv12_fork.go`, 64-byte width alignment, dual-stream HW `vdec`, automatic BGRA
