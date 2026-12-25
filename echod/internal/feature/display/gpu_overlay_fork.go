@@ -87,7 +87,19 @@ type gpuOverlayState struct {
 	cachedCallBar image.Rectangle
 	cachedHang    image.Rectangle
 	cachedTimers  image.Rectangle
+	cachedLonger  image.Rectangle
 }
+
+// dashExtraModeB carries dashboard chrome (left-edge handle and optional tile press highlight)
+// drawn into Mode B Set 3 when Set 2 is occupied by a scrolling weather-picture overlay quad.
+type dashExtraModeB struct {
+	handle    bool
+	pressRect image.Rectangle
+	pressCol  color.RGBA
+	pressRad  float64
+}
+
+func (e dashExtraModeB) active() bool { return e.handle || !e.pressRect.Empty() }
 
 func (g *gpuUIState) invalidateOverlay() {
 	g.overlay.dstValid = false
@@ -147,7 +159,7 @@ func dashTimersOverlayActive(s scene) bool {
 func gpuTransientOverlayActive(s scene) bool {
 	return s.streaming || s.listening || s.updateActive || s.showVolume || s.callOverPage() ||
 		s.announceRecording || s.showAnnouncement || s.showReminder ||
-		s.showNotification || s.popup != nil
+		s.showNotification || s.popup != nil || s.longer.up()
 }
 
 // gpuOverlayActive reports transient overlays (plus the Drawn Dashboard's running-timer chip)
@@ -162,10 +174,10 @@ func gpuOverlayActive(s scene) bool {
 // overlayDescKey builds a deterministic pre-rasterization key covering EVERY input read by
 // drawModeBOverlays, including resolved header mode, indicator colors, dynamic labels, and styling.
 func overlayDescKey(s scene, r *renderer, portalPill image.Rectangle, includeHeader bool) string {
-	return overlayDescKeyWith(s, r, portalPill, includeHeader, true, roomHeard(colRoomHeard))
+	return overlayDescKeyWith(s, r, portalPill, includeHeader, true, dashExtraModeB{}, roomHeard(colRoomHeard))
 }
 
-func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includeHeader, allowDashTimers bool, heardCol color.RGBA) string {
+func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includeHeader, allowDashTimers bool, extra dashExtraModeB, heardCol color.RGBA) string {
 	critPulse := s.showNotification && s.notifyPulse > 0
 	var callDurSec int64
 	if s.callOverPage() && !s.atDoor && s.call.Phase == phone.Talking && !s.call.Since.IsZero() {
@@ -214,7 +226,7 @@ func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includ
 	}
 	sk := skin()
 	pack := skinPackOf(sk)
-	return fmt.Sprintf("ov|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%s|%v|%v|%v|%d/%d|%v|%d|%s|%s|%s|%s|%v|%v|%d|%v|%v|%v|%v|%d|%s|%s|%s|%x|%s|%s|%v|%dx%d|%v|%d|%s|%v|%v|%v|%s|%p|%v|%v|%v|%v|%v|%v",
+	return fmt.Sprintf("ov|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%s|%v|%v|%v|%d/%d|%v|%d|%s|%s|%s|%s|%v|%v|%d|%v|%v|%v|%v|%d|%s|%s|%s|%x|%s|%s|%d|%v|%v|%v|%v|%v|%x|%s|%v|%dx%d|%v|%d|%s|%v|%v|%v|%s|%p|%v|%v|%v|%v|%v|%v",
 		// Privacy indicators & resolved header mode (always checked synchronously):
 		s.streaming, s.listening, heardCol,
 		s.showSheet, s.muted, s.unlitMute, s.micOffSaid(), s.linkDown, s.addonListening, s.addonMicShown(),
@@ -228,6 +240,9 @@ func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includ
 		s.updateActive, s.ring.any(), updTick, s.updatePhase, s.updateTarget, s.updateMessage, math.Float32bits(s.updateProgress),
 		// Dashboard running timers chip:
 		dashTmrStr,
+		// Longer listening sign & dashboard weather-picture Set 3 extras:
+		s.longer.addon, s.longer.left, s.redClockFace(), r.lcarsDrawn,
+		extra.handle, extra.pressRect, extra.pressCol, math.Float64bits(extra.pressRad),
 		// Press & layout/theme:
 		pressStr, portalPill, r.w, r.h, r.faceKey(), r.textSize, screenLang(),
 		dark(), s.nightDim, cardsUnder(s), sk, pack, walnut, amber, cream, dim, ember, danger)
@@ -405,12 +420,18 @@ func scanOverlayBands(img *image.RGBA, zeroRow *[]byte) (bands []image.Rectangle
 //	volumeBar -> recording/announcement strip -> reminder/notify/popup card -> header ->
 //	callBarDraw -> updateOverlay -> streamingDot.
 func (r *renderer) drawModeBOverlays(s scene, includeHeader bool) {
-	r.drawModeBOverlaysWith(s, includeHeader, true, roomHeard(colRoomHeard))
+	r.drawModeBOverlaysWith(s, includeHeader, true, dashExtraModeB{}, roomHeard(colRoomHeard))
 }
 
-func (r *renderer) drawModeBOverlaysWith(s scene, includeHeader, allowDashTimers bool, heardCol color.RGBA) {
+func (r *renderer) drawModeBOverlaysWith(s scene, includeHeader, allowDashTimers bool, extra dashExtraModeB, heardCol color.RGBA) {
 	critPulse := s.showNotification && s.notifyPulse > 0
 	if !critPulse {
+		if !extra.pressRect.Empty() {
+			r.roundOver(extra.pressRect, extra.pressRad, extra.pressCol, pressTint)
+		}
+		if extra.handle {
+			r.dashHandle(s)
+		}
 		if allowDashTimers && dashTimersOverlayActive(s) {
 			r.drawNowPlayingTimers(r.planDashTimers(s, r.h))
 		}
@@ -440,6 +461,7 @@ func (r *renderer) drawModeBOverlaysWith(s scene, includeHeader, allowDashTimers
 	r.callBarDraw(s)
 	r.updateOverlay(s)
 	r.streamingDotColor(s, heardCol)
+	r.longerSign(s)
 }
 
 type preparedModeB struct {
@@ -458,11 +480,19 @@ type preparedModeB struct {
 	popup      image.Rectangle
 	portal     image.Rectangle
 	timers     image.Rectangle
+	longer     image.Rectangle
 }
 
 func (r *renderer) popupAtRect() image.Rectangle {
 	r.zmu.Lock()
 	b := r.popupAt
+	r.zmu.Unlock()
+	return b
+}
+
+func (r *renderer) longerAtRect() image.Rectangle {
+	r.zmu.Lock()
+	b := r.longerAt
 	r.zmu.Unlock()
 	return b
 }
@@ -503,9 +533,9 @@ func unionBandY(a, b []image.Rectangle, h int) (y0, y1 int) {
 // prepareModeBOverlay either hits the pre-paint descriptor cache (0 CPU paint, 0 canvas scan,
 // 0 upload) or rasterizes + scans only the changed overlays and computes the minimal dirty row
 // span for CAP_CANVAS_BANDS partial canvas upload.
-func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rectangle, forceHeader, allowDashTimers bool) (preparedModeB, bool) {
+func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rectangle, forceHeader, allowDashTimers bool, extra dashExtraModeB) (preparedModeB, bool) {
 	r := d.r
-	ovActive := gpuTransientOverlayActive(s) || (allowDashTimers && dashTimersOverlayActive(s))
+	ovActive := gpuTransientOverlayActive(s) || (allowDashTimers && dashTimersOverlayActive(s)) || extra.active()
 	if !ovActive && !forceHeader {
 		return preparedModeB{skipCanvas: true}, true
 	}
@@ -515,7 +545,7 @@ func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rect
 	ov := &d.gpuUI.overlay
 	seq := d.dev.CanvasSeq()
 	heardCol := roomHeard(colRoomHeard)
-	descKey := overlayDescKeyWith(s, r, portalPill, true, allowDashTimers, heardCol)
+	descKey := overlayDescKeyWith(s, r, portalPill, true, allowDashTimers, extra, heardCol)
 	texFresh := d.gpuUI.canvasKind == canvasKindOverlay && d.gpuUI.canvasFreshGen == gen &&
 		d.gpuUI.canvasFreshSeq == seq && ov.texHashValid
 	dstClean := ov.dstValid && ov.dstGen == gen && ov.dstSeq == seq &&
@@ -544,6 +574,7 @@ func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rect
 			popup:      ov.cachedPopup,
 			portal:     ov.cachedPortal,
 			timers:     ov.cachedTimers,
+			longer:     ov.cachedLonger,
 		}, true
 	}
 
@@ -564,17 +595,22 @@ func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rect
 
 	origPress := r.press
 	prevTimers := r.timersAtRect()
+	prevLonger := r.longerAtRect()
 	r.press = s.press
 	r.callBarNext, r.hangNext = image.Rectangle{}, image.Rectangle{}
 	r.setPopupAt(image.Rectangle{})
 	r.setPortalPill(portalPill)
-	r.drawModeBOverlaysWith(s, true, allowDashTimers, heardCol)
+	r.drawModeBOverlaysWith(s, true, allowDashTimers, extra, heardCol)
 	var drawnTimers image.Rectangle
 	if allowDashTimers && dashTimersOverlayActive(s) && !(s.showNotification && s.notifyPulse > 0) {
 		drawnTimers = r.timersAtRect()
 	}
 	if r.timersAtRect() != prevTimers {
 		r.setTimersAt(prevTimers)
+	}
+	drawnLonger := r.longerAtRect()
+	if drawnLonger != prevLonger {
+		r.setLongerAt(prevLonger)
 	}
 	r.press = origPress
 
@@ -617,6 +653,7 @@ func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rect
 		popup:      r.popupAtRect(),
 		portal:     r.portalPillAt(),
 		timers:     drawnTimers,
+		longer:     drawnLonger,
 	}, true
 }
 
@@ -655,6 +692,7 @@ func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, po
 		ov.cachedPopup = prep.popup
 		ov.cachedPortal = prep.portal
 		ov.cachedTimers = prep.timers
+		ov.cachedLonger = prep.longer
 	}
 
 	r.seekBars.begin()
@@ -662,6 +700,7 @@ func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, po
 	r.skipDrawn, r.skipDrawnOffer = image.Rectangle{}, skipOffer{}
 	r.publishSkip(scene{})
 	r.setCaptionsAt(image.Rectangle{})
+	r.setLongerAt(prep.longer)
 	r.reviewPages.Store(0)
 	r.reviewAt.Store(0)
 	r.ytappDrawn.Store(ytappActive)
@@ -679,7 +718,7 @@ func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, po
 	case s.updateActive:
 		nextCap = 250 * time.Millisecond
 	case s.showVolume || s.callOverPage() || s.announceRecording || s.showAnnouncement ||
-		s.showReminder || s.showNotification || s.popup != nil:
+		s.showReminder || s.showNotification || s.popup != nil || s.longer.up():
 		nextCap = 500 * time.Millisecond
 	case dashTimersOverlayActive(s):
 		nextCap = idleFrame
@@ -702,7 +741,7 @@ func (d *Display) presentFXModeB(
 	forceHeader bool,
 	ytappActive bool,
 ) (time.Duration, bool) {
-	prep, ok := d.prepareModeBOverlay(s, gen, portalPill, forceHeader, true)
+	prep, ok := d.prepareModeBOverlay(s, gen, portalPill, forceHeader, true, dashExtraModeB{})
 	if !ok {
 		return 0, false
 	}

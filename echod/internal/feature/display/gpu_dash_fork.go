@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"log/slog"
 	"math"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/picscale"
 )
 
 // Fork-only GPU Drawn Dashboard scroll compositor powered by the Unified GPU Layer Runtime
@@ -36,6 +38,7 @@ type gpuDashState struct {
 	layoutKey   [32]byte
 	measureStr  string
 	layoutTiles []dashTile
+	weatherPics []gpuWeatherPic
 	totalH      int
 	cols        int
 	colW        int
@@ -45,28 +48,285 @@ type gpuDashState struct {
 	refusedKey  string
 	refusedGen  uint64
 
+	// Lone full-screen weather picture caches (t0 = bg + scaled picture, t1 = elements + name).
+	lonePicGen   uint64
+	lonePicBgKey string
+	lonePicBgTop int
+	loneOvGen    uint64
+	loneOvKey    string
+	loneOvTop    int
+	loneOvHas    bool
+
+	// Scrolling/short dashboard weather picture overlay cache (t4 = visible picture elements + name).
+	picOvGen uint64
+	picOvKey string
+	picOvTop int
+
+	// Cached GPU weather items for the active picture rect.
+	picWxGen   uint64
+	picWxFx    skyFx
+	picWxW     int
+	picWxH     int
+	picWxSW    int
+	picWxSH    int
+	picWxItems [][12]float32
+
 	ring       gpuScrollRing
 	anim       gpuScrollAnim
 	slideStart time.Time
+}
+
+func (ds *gpuDashState) weatherItemsFor(gen uint64, fx skyFx, picW, picH, screenW, screenH int, k float64) [][12]float32 {
+	if ds.picWxGen == gen && ds.picWxFx == fx && ds.picWxW == picW && ds.picWxH == picH &&
+		ds.picWxSW == screenW && ds.picWxSH == screenH && len(ds.picWxItems) > 0 {
+		return ds.picWxItems
+	}
+	items := buildGPUPictureWeatherItems(fx, picW, picH, screenW, screenH, k)
+	if len(items) == 0 {
+		return nil
+	}
+	ds.picWxGen, ds.picWxFx = gen, fx
+	ds.picWxW, ds.picWxH, ds.picWxSW, ds.picWxSH = picW, picH, screenW, screenH
+	ds.picWxItems = items
+	return items
 }
 
 func (g *gpuUIState) resetDash(dev interface{ ReleaseFXTexture(uint32) }) {
 	d := &g.dash
 	d.slideStart = time.Time{}
 	g.clearLastLive("dash")
-	if d.bgGen == 0 && d.ring.gen == 0 && d.layoutGen == 0 &&
-		g.texOwner[fxSlotPage] != fxOwnerDash && g.texOwner[fxSlotStrip] != fxOwnerDash {
+	if d.bgGen == 0 && d.ring.gen == 0 && d.layoutGen == 0 && d.lonePicGen == 0 && d.loneOvGen == 0 &&
+		d.picOvGen == 0 && d.picWxGen == 0 &&
+		g.texOwner[fxSlotPage] != fxOwnerDash &&
+		g.texOwner[fxSlotStrip] != fxOwnerDash &&
+		g.texOwner[fxSlotDrawer] != fxOwnerDash {
 		return
 	}
 	d.bgKey, d.bgGen, d.bgTop = "", 0, 0
 	d.layoutGen, d.measureStr, d.layoutKey = 0, "", [32]byte{}
-	d.layoutTiles, d.secTops, d.secBottoms, d.secCols, d.totalH = nil, nil, nil, nil, 0
+	d.layoutTiles, d.weatherPics, d.secTops, d.secBottoms, d.secCols, d.totalH = nil, nil, nil, nil, nil, 0
 	d.refusedKey, d.refusedGen = "", 0
+	d.lonePicGen, d.lonePicBgKey, d.lonePicBgTop = 0, "", 0
+	d.loneOvGen, d.loneOvKey, d.loneOvTop, d.loneOvHas = 0, "", 0, false
+	d.picOvGen, d.picOvKey, d.picOvTop = 0, "", 0
+	d.picWxGen, d.picWxFx = 0, fxNone
+	d.picWxW, d.picWxH, d.picWxSW, d.picWxSH, d.picWxItems = 0, 0, 0, 0, nil
 	d.anim.reset()
 	d.ring.reset(g, dev)
 	if dev != nil {
 		g.releaseOwned(dev, fxSlotPage, fxOwnerDash)
+		g.releaseOwned(dev, fxSlotDrawer, fxOwnerDash)
 	}
+}
+
+func dashPictureOverlayHash(p dashboard.Picture, pic image.Rectangle, pal dashPal, r *renderer) uint64 {
+	h := newFNV64()
+	h.u64(uint64(pic.Min.X))
+	h.u64(uint64(pic.Min.Y))
+	h.u64(uint64(pic.Max.X))
+	h.u64(uint64(pic.Max.Y))
+	h.rgba(pal.bg)
+	h.rgba(pal.text)
+	h.rgba(pal.active)
+	h.str(p.Name)
+	h.u64(uint64(r.w))
+	h.u64(uint64(r.h))
+	h.str(r.font)
+	h.u64(r.fontGen)
+	h.u64(uint64(r.textSize))
+	h.str(screenLang())
+	h.u64(uint64(len(p.Elements)))
+	for _, el := range p.Elements {
+		h.u64(math.Float64bits(el.X))
+		h.u64(math.Float64bits(el.Y))
+		h.u64(math.Float64bits(el.W))
+		h.u64(math.Float64bits(el.H))
+		h.u64(math.Float64bits(el.ShiftX))
+		h.u64(math.Float64bits(el.ShiftY))
+		h.str(el.Icon)
+		h.str(el.Label)
+		h.bool(el.On)
+		h.bool(el.Gone)
+		h.rgba(el.Color)
+		h.bool(el.Hidden)
+	}
+	return h.h
+}
+
+func (d *Display) tryGPULoneWeatherPicture(s scene, now time.Time, gen uint64, v dashboard.Drawn, p dashboard.Picture, pal dashPal, area image.Rectangle) (time.Duration, bool) {
+	if !d.gpuUI.weatherOK {
+		return 0, false
+	}
+	if _, note := pictureNote(p); note {
+		return 0, false
+	}
+	r := d.r
+	ds := &d.gpuUI.dash
+	pic := fit(shapeOf(p), area)
+	if pic.Empty() {
+		return 0, false
+	}
+	wxItems := ds.weatherItemsFor(gen, s.picFx, pic.Dx(), pic.Dy(), r.w, r.h, r.sk())
+	if len(wxItems) == 0 {
+		return 0, false
+	}
+
+	// Base t0 (hole-punched): dashboard backdrop + plain scaled picture.
+	sk := skin()
+	pack := skinPackOf(sk)
+	b := p.Image.Bounds()
+	bgKey := fmt.Sprintf("lonepic|%p|%d,%d,%d,%d|%v|%v|%v|%v|%p|%dx%d|%s|%p",
+		p.Image, b.Min.X, b.Min.Y, b.Max.X, b.Max.Y, pic,
+		pal.bg, dark(), v.Theme, s.slideshow, r.w, r.h, sk, pack)
+	if ds.lonePicGen != gen || ds.lonePicBgKey != bgKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerDash {
+		var btop int
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerDash, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			origDst := r.dst
+			r.dst = dst
+			r.dashSlideshow = s.slideshow
+			r.dashBackground(pal)
+			r.dashSlideshow = nil
+			picscale.CatmullRom.Scale(dst, pic, p.Image, p.Image.Bounds(), draw.Src)
+			btop = brightestRGBAFast(dst)
+			r.dst = origDst
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: lone weather picture bg paint failed", "err", err)
+			return 0, false
+		}
+		ds.bgGen = 0
+		ds.lonePicGen = gen
+		ds.lonePicBgKey = bgKey
+		ds.lonePicBgTop = btop
+	}
+
+	// Set 1 t1 (hole-punched): transparent overlay with picture Elements and Name above weather.
+	hasOv := len(p.Elements) > 0 || p.Name != ""
+	var set1Quads [][12]float32
+	if hasOv {
+		ovKey := fmt.Sprintf("loneov|%x", dashPictureOverlayHash(p, pic, pal, r))
+		if ds.loneOvGen != gen || ds.loneOvKey != ovKey || !ds.loneOvHas || d.gpuUI.texOwner[fxSlotStrip] != fxOwnerDash {
+			var otop int
+			err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotStrip, fxOwnerDash, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+				clear(dst.Pix)
+				origDst := r.dst
+				r.dst = dst
+				r.pictureOverlay(pic, p, pal)
+				otop = brightestRGBAFast(dst)
+				r.dst = origDst
+				return 0, 0, true
+			})
+			if err != nil {
+				slog.Warn("gpu ui: lone weather picture overlay paint failed", "err", err)
+				return 0, false
+			}
+			ds.ring.invalidate()
+			ds.loneOvGen = gen
+			ds.loneOvKey = ovKey
+			ds.loneOvTop = otop
+			ds.loneOvHas = true
+		}
+		set1Quads = [][12]float32{{
+			0, 0, float32(r.w), float32(r.h),
+			0, 0, float32(r.w), float32(r.h),
+			0, 1, 0, 0,
+		}}
+	} else {
+		ds.loneOvHas = false
+	}
+
+	var zones []dashTile
+	r.wholePictureZones(area, p, &zones)
+	r.setDash(zones, area.Dy())
+
+	var sdfQuads [][12]float32
+	if !s.dashHide {
+		hx, hy, half := r.s(dashHandleIn), r.h/2, r.s(dashHandleLong)/2
+		bar := image.Rect(hx, hy-half, hx+r.s(dashHandleWide), hy+half)
+		rim := color.RGBA{0x10, 0x10, 0x10, 0xff}
+		ink := color.RGBA{0xb4, 0xb0, 0xaa, 0xff}
+		if s.nightDim {
+			ink = nightTone(ink)
+		}
+		outer := bar.Inset(-r.s(2))
+		sdfQuads = append(sdfQuads,
+			sdfRectItem(outer, rim, 1, float32(outer.Dx())*0.5, 0),
+			sdfRectItem(bar, ink, 1, float32(bar.Dx())*0.5, 0),
+		)
+	}
+	var pressWake time.Duration
+	var pressOnTimer bool
+	if s.press.on && dashTimersOverlayActive(s) && !(s.showNotification && s.notifyPulse > 0) {
+		origPress := r.press
+		r.press = s.press
+		pressOnTimer = r.pressOnTimers(r.planDashTimers(s, r.h))
+		r.press = origPress
+	}
+	if s.press.on && !pressOnTimer {
+		for _, t := range zones {
+			if s.press.at.In(t.r) && t.page == 0 {
+				if s.press.down && !s.press.since.IsZero() && now.Sub(s.press.since) < fxRowPressDelay {
+					pressWake = fxRowPressDelay - now.Sub(s.press.since) + 5*time.Millisecond
+				} else {
+					sdfQuads = append(sdfQuads, sdfRectItem(t.r, pal.text, float32(pressTint), float32(pal.rad), 0))
+				}
+				break
+			}
+		}
+	}
+
+	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 600.0))
+	wxParams := [][4]float32{
+		{float32(fxRainColor.R) / 255, float32(fxRainColor.G) / 255, float32(fxRainColor.B) / 255, tOff},
+		{float32(fxSnowColor.R) / 255, float32(fxSnowColor.G) / 255, float32(fxSnowColor.B) / 255, -1},
+		{float32(pic.Min.X), float32(pic.Min.Y), float32(pic.Max.X), float32(pic.Max.Y)},
+		{0, 0, 0, 0},
+	}
+	baseTop := max(ds.lonePicBgTop, weatherParticleTop(s.picFx))
+	if hasOv {
+		baseTop = max(baseTop, ds.loneOvTop)
+	}
+	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+		baseMode:    fxBaseModeT0,
+		baseReads:   1 << fxSlotPage,
+		dim0:        1,
+		dim1:        1,
+		list:        area,
+		set0Prog:    fxProgWeatherItems,
+		set0Reads:   1 << fxSlotPage,
+		set0Params:  wxParams,
+		set0Quads:   wxItems,
+		set1Prog:    fxProgQuadT1,
+		set1Reads:   1 << fxSlotStrip,
+		set1TexW:    r.w,
+		set1TexH:    r.h,
+		set1Quads:   set1Quads,
+		sdfQuads:    sdfQuads,
+		everyMs:     fxWeatherStepMs,
+		untilMs:     1500,
+		baseTop:     baseTop,
+		clearAlerts: true,
+		forceHeader: s.headerShown(),
+	})
+	if !ok {
+		return 0, false
+	}
+	next := time.Second
+	if dashTimersOverlayActive(s) || s.longer.up() {
+		wait := time.Until(now.Truncate(idleFrame).Add(idleFrame))
+		next = min(next, max(wait, 10*time.Millisecond))
+	}
+	if nextCap > 0 && nextCap < next {
+		next = nextCap
+	}
+	if d.dev.LiftBusy() {
+		next = min(next, fxLiftPace)
+	}
+	if pressWake > 0 && pressWake < next {
+		next = pressWake
+	}
+	return next, true
 }
 
 func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (time.Duration, bool) {
@@ -87,8 +347,22 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	if len(v.Sections) == 0 {
 		return 0, false
 	}
-	if _, ok := lonePicture(v); ok {
+	// Frosted skin packs run WCAG 4.5:1 contrast checks against exact backdrop pixels; keep them on
+	// the CPU frost + card_keep path so readability stays exact.
+	if p := skinPack(); p != nil && p.Card.Blur > 0 {
 		return 0, false
+	}
+	if p, ok := lonePicture(v); ok {
+		if !p.Weather || !s.picFx.falls() {
+			return 0, false
+		}
+		gen := d.gpuUI.ensureLayerRuntime(d.dev)
+		if gen == 0 {
+			return 0, false
+		}
+		r := d.r
+		r.useFont()
+		return d.tryGPULoneWeatherPicture(s, now, gen, v, p, r.palette(v.Theme), r.dst.Rect)
 	}
 	if s.dashTiles == "fill" {
 		if _, ok := loneCard(v); ok {
@@ -98,13 +372,15 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 			return 0, false
 		}
 	}
-	// Frosted skin packs run WCAG 4.5:1 contrast checks against exact backdrop pixels; keep them on
-	// the CPU frost + card_keep path so readability stays exact.
-	if p := skinPack(); p != nil && p.Card.Blur > 0 {
+	if s.drawn.Weather() && s.picFx != fxNone && !s.picFx.falls() {
 		return 0, false
 	}
 	gen := d.gpuUI.ensureLayerRuntime(d.dev)
 	if gen == 0 {
+		return 0, false
+	}
+	gpuPicWx := s.drawn.Weather() && s.picFx.falls()
+	if gpuPicWx && !d.gpuUI.weatherOK {
 		return 0, false
 	}
 
@@ -126,8 +402,8 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	sk := skin()
 	pack := skinPackOf(sk)
 	fk := r.faceKey()
-	styleStr := fmt.Sprintf("dash|%s|%v|%s|%s|%v|%v|%v|%v|%v|%v|%dx%d|%v|%s|%s|%p",
-		s.dashPath, v.Theme, s.dashTiles, s.dashLayout,
+	styleStr := fmt.Sprintf("dash|%s|%v|%s|%s|%v|%v|%v|%v|%v|%v|%v|%dx%d|%v|%s|%s|%p",
+		s.dashPath, v.Theme, s.dashTiles, s.dashLayout, gpuPicWx,
 		walnut, amber, cream, dim, ember, dark(), r.w, r.h, fk, screenLang(), sk, pack)
 	measureStr := fmt.Sprintf("%s|%d|%d", styleStr, v.Version, len(v.Sections))
 
@@ -141,6 +417,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	// Assistant sensor tick that preserves section bounds only repaints the 1-2 affected tiles!
 	if ds.layoutGen != gen || ds.measureStr != measureStr {
 		r.dashVisMode = 1
+		r.measuredWeatherPics = r.measuredWeatherPics[:0]
 		heights := make([]int, cols)
 		secTops := make([]int, len(v.Sections))
 		secBottoms := make([]int, len(v.Sections))
@@ -162,12 +439,14 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 			heights[c] = y + h
 		}
 		r.dashVisMode = 0
+		wxPics := append([]gpuWeatherPic(nil), r.measuredWeatherPics...)
+		r.measuredWeatherPics = r.measuredWeatherPics[:0]
 		most := 0
 		for _, h := range heights {
 			most = max(most, h)
 		}
 		totalH := most + gap
-		if totalH <= r.h {
+		if totalH <= r.h && !(gpuPicWx && len(wxPics) > 0) {
 			ds.refusedKey = measureStr
 			ds.refusedGen = gen
 			return 0, false
@@ -177,12 +456,33 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		ds.measureStr = measureStr
 		ds.layoutKey = dashGeomKey(styleStr, totalH, cols, colW, secTops, secBottoms, secCols)
 		ds.layoutTiles = tiles
+		ds.weatherPics = wxPics
 		ds.secTops = secTops
 		ds.secBottoms = secBottoms
 		ds.secCols = secCols
 		ds.totalH = totalH
 		ds.cols = cols
 		ds.colW = colW
+	}
+
+	maxScroll := max(ds.totalH-r.h, 0)
+	scroll := min(max(s.dashScroll, 0), maxScroll)
+	fingerDown := s.press.down || d.edgeSwipe.isFingerDown()
+	fromScroll, scrollDur, everyMs, untilMs := ds.anim.step(ds.layoutKey, scroll, fingerDown, now, 70)
+
+	loContent := min(int(math.Floor(fromScroll)), scroll)
+	hiContent := max(int(math.Ceil(fromScroll)), scroll) + r.h
+	var visWxPics []gpuWeatherPic
+	if gpuPicWx {
+		for _, wp := range ds.weatherPics {
+			if wp.pic.Max.Y > loContent && wp.pic.Min.Y < hiContent {
+				visWxPics = append(visWxPics, wp)
+			}
+		}
+		if len(visWxPics) > 1 {
+			// Multiple simultaneously visible weather pictures fall back cleanly to CPU.
+			return 0, false
+		}
 	}
 
 	// Upload static dashboard backdrop directly into memfd t0 (hole-punched after upload).
@@ -204,15 +504,11 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 			slog.Warn("gpu ui: dashboard bg surface paint failed", "err", err)
 			return 0, false
 		}
+		ds.lonePicGen = 0
 		ds.bgGen = gen
 		ds.bgKey = bgKey
 		ds.bgTop = btop
 	}
-
-	maxScroll := max(ds.totalH-r.h, 0)
-	scroll := min(max(s.dashScroll, 0), maxScroll)
-	fingerDown := s.press.down || d.edgeSwipe.isFingerDown()
-	fromScroll, scrollDur, everyMs, untilMs := ds.anim.step(ds.layoutKey, scroll, fingerDown, now, 70)
 
 	prefTileH, maxTex := preferredRingTileH(d.dev)
 	tileH, _, _ := ringGeometry(r.h, ds.totalH, prefTileH, maxTex)
@@ -224,10 +520,14 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		origDst := r.dst
 		origPress := r.press
 		origOnBackdrop := r.onBackdrop
+		origPicFx := r.picSky.fx
+		origBaseOnly := r.gpuPictureBaseOnly
 		r.dst = tileDst
 		r.dashVisMode = 3 // draw ONLY blocks intersecting tileDst.Rect (plus shadow margin)
 		r.onBackdrop = true
 		r.press.on = false
+		r.picSky.fx = fxNone
+		r.gpuPictureBaseOnly = gpuPicWx
 		r.dashSlideshow = s.slideshow
 		var dummy []dashTile
 		padY0 := cY0 - shadowMargin
@@ -242,6 +542,8 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		}
 		r.dashVisMode = 0
 		r.onBackdrop = origOnBackdrop
+		r.picSky.fx = origPicFx
+		r.gpuPictureBaseOnly = origBaseOnly
 		r.dashSlideshow = nil
 		r.dst = origDst
 		r.press = origPress
@@ -251,13 +553,14 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	if !ok {
 		return 0, false
 	}
+	ds.loneOvGen = 0
 	if snapped {
 		ds.anim.snap(scroll)
 		fromScroll, scrollDur, everyMs, untilMs = float64(scroll), 0, 0, 0
 	}
 
 	var slideDistX, slideDur, slideElapsed, slideRem float32
-	if s.press.on {
+	if s.press.on || len(visWxPics) > 0 {
 		ds.slideStart = time.Time{}
 	} else if openingDash && scroll == 0 {
 		ds.slideStart = now
@@ -283,8 +586,8 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 
 	// Publish shifted tile rectangles covering the entire animated scroll range together with
 	// active easing params so taps mid-ease hit the visually displayed tile coordinates.
-	loContent := min(int(math.Floor(fromScroll)), scroll)
-	hiContent := max(int(math.Ceil(fromScroll)), scroll) + r.h
+	loContent = min(int(math.Floor(fromScroll)), scroll)
+	hiContent = max(int(math.Ceil(fromScroll)), scroll) + r.h
 	shifted := make([]dashTile, 0, len(ds.layoutTiles))
 	for _, t := range ds.layoutTiles {
 		if t.r.Max.Y > loContent && t.r.Min.Y < hiContent {
@@ -294,26 +597,9 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	}
 	r.setDashAnim(shifted, ds.totalH, newGPUAnimTouch(area, fromScroll, scroll, scrollDur, time.Now(), slideDistX, slideDur, slideElapsed))
 
-	// Build Set 2 SDF shapes: left-edge dashboard handle (2 SDF quads!) + optional trailing tile
-	// press highlight tint (excluded from live snapshots via snapshotDropSDFTail).
-	var sdfQuads [][12]float32
-	if !s.dashHide {
-		hx, hy, half := r.s(dashHandleIn), r.h/2, r.s(dashHandleLong)/2
-		bar := image.Rect(hx, hy-half, hx+r.s(dashHandleWide), hy+half)
-		rim := color.RGBA{0x10, 0x10, 0x10, 0xff}
-		ink := color.RGBA{0xb4, 0xb0, 0xaa, 0xff}
-		if s.nightDim {
-			ink = nightTone(ink)
-		}
-		outer := bar.Inset(-r.s(2))
-		sdfQuads = append(sdfQuads,
-			sdfRectItem(outer, rim, 1, float32(outer.Dx())*0.5, fxSDFFlagSlide),
-			sdfRectItem(bar, ink, 1, float32(bar.Dx())*0.5, fxSDFFlagSlide),
-		)
-	}
 	var pressWake time.Duration
-	pressTail := 0
 	var pressOnTimer bool
+	var pressRect image.Rectangle
 	if s.press.on && dashTimersOverlayActive(s) && !(s.showNotification && s.notifyPulse > 0) {
 		origPress := r.press
 		r.press = s.press
@@ -326,8 +612,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 				if s.press.down && !s.press.since.IsZero() && now.Sub(s.press.since) < fxRowPressDelay {
 					pressWake = fxRowPressDelay - now.Sub(s.press.since) + 5*time.Millisecond
 				} else {
-					sdfQuads = append(sdfQuads, sdfRectItem(t.r, pal.text, float32(pressTint), float32(pal.rad), 0))
-					pressTail = 1
+					pressRect = t.r
 				}
 				break
 			}
@@ -335,6 +620,109 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	}
 
 	quads := ds.ring.tileQuads(area, fromScroll, float64(scroll), fxQuadFlagScroll|fxQuadFlagSlide)
+
+	// When a weather-enabled picture card is visible, composite:
+	//   Set 0: t1 dashboard scroll ring (cards + plain picture)
+	//   Set 1: fxProgWeatherItems clipped & scroll-locked to the picture rect
+	//   Set 2: t4 (fxProgQuadT4) transparent picture Elements + Name scrolling above particles
+	//   Set 3: Mode B overlays (including dashHandle + optional press tint in exact CPU z-order)
+	var set1Prog, set1Reads uint32
+	var set1Params [][4]float32
+	var set1Quads [][12]float32
+	var set2Prog, set2Reads uint32
+	var set2TexW, set2TexH int
+	var set2Quads [][12]float32
+	var sdfQuads [][12]float32
+	var extraModeB dashExtraModeB
+	pressTail := 0
+	baseTop := max(ds.bgTop, ds.ring.top)
+	snapSrc := "dash"
+
+	if len(visWxPics) == 1 {
+		wp := visWxPics[0]
+		wxItems := ds.weatherItemsFor(gen, s.picFx, wp.pic.Dx(), wp.pic.Dy(), r.w, r.h, r.sk())
+		if len(wxItems) == 0 {
+			return 0, false
+		}
+		tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 600.0))
+		set1Prog = fxProgWeatherItems
+		set1Reads = 0
+		set1Params = [][4]float32{
+			{float32(fxRainColor.R) / 255, float32(fxRainColor.G) / 255, float32(fxRainColor.B) / 255, tOff},
+			{float32(fxSnowColor.R) / 255, float32(fxSnowColor.G) / 255, float32(fxSnowColor.B) / 255, 0},
+			{float32(wp.pic.Min.X), float32(wp.pic.Min.Y), float32(wp.pic.Max.X), float32(wp.pic.Max.Y)},
+			{float32(fromScroll), float32(scroll), scrollDur, 0},
+		}
+		set1Quads = wxItems
+
+		pw, ph := wp.pic.Dx(), wp.pic.Dy()
+		if pw > 0 && ph > 0 && (len(wp.p.Elements) > 0 || wp.p.Name != "") {
+			ovKey := fmt.Sprintf("picov|%x", dashPictureOverlayHash(wp.p, wp.pic, pal, r))
+			if ds.picOvGen != gen || ds.picOvKey != ovKey || d.gpuUI.texOwner[fxSlotDrawer] != fxOwnerDash {
+				var otop int
+				err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotDrawer, fxOwnerDash, pw, ph, wp.pic, false, true, func(dst *image.RGBA) (int, int, bool) {
+					clear(dst.Pix)
+					origDst := r.dst
+					r.dst = dst
+					r.pictureOverlay(wp.pic, wp.p, pal)
+					otop = brightestRGBAFast(dst)
+					r.dst = origDst
+					return 0, 0, true
+				})
+				if err != nil {
+					slog.Warn("gpu ui: dashboard weather picture overlay paint failed", "err", err)
+					return 0, false
+				}
+				ds.picOvGen = gen
+				ds.picOvKey = ovKey
+				ds.picOvTop = otop
+			}
+			set2Prog = fxProgQuadT4
+			set2Reads = 1 << fxSlotDrawer
+			set2TexW, set2TexH = pw, ph
+			set2Quads = [][12]float32{{
+				float32(wp.pic.Min.X), float32(wp.pic.Min.Y), float32(wp.pic.Max.X), float32(wp.pic.Max.Y),
+				0, 0, float32(pw), float32(ph),
+				float32(fxQuadFlagScroll), 1, 0, 0,
+			}}
+			baseTop = max(baseTop, ds.picOvTop)
+		}
+		extraModeB = dashExtraModeB{
+			handle:    !s.dashHide,
+			pressRect: pressRect,
+			pressCol:  pal.text,
+			pressRad:  pal.rad,
+		}
+		if everyMs == 0 || everyMs > fxWeatherStepMs {
+			everyMs = fxWeatherStepMs
+		}
+		if untilMs < 1500 {
+			untilMs = 1500
+		}
+		baseTop = max(baseTop, weatherParticleTop(s.picFx))
+		snapSrc = ""
+	} else {
+		// Standard dashboard: Set 2 SDF shapes for left-edge handle + optional press highlight.
+		if !s.dashHide {
+			hx, hy, half := r.s(dashHandleIn), r.h/2, r.s(dashHandleLong)/2
+			bar := image.Rect(hx, hy-half, hx+r.s(dashHandleWide), hy+half)
+			rim := color.RGBA{0x10, 0x10, 0x10, 0xff}
+			ink := color.RGBA{0xb4, 0xb0, 0xaa, 0xff}
+			if s.nightDim {
+				ink = nightTone(ink)
+			}
+			outer := bar.Inset(-r.s(2))
+			sdfQuads = append(sdfQuads,
+				sdfRectItem(outer, rim, 1, float32(outer.Dx())*0.5, fxSDFFlagSlide),
+				sdfRectItem(bar, ink, 1, float32(bar.Dx())*0.5, fxSDFFlagSlide),
+			)
+		}
+		if !pressRect.Empty() {
+			sdfQuads = append(sdfQuads, sdfRectItem(pressRect, pal.text, float32(pressTint), float32(pal.rad), 0))
+			pressTail = 1
+		}
+	}
+
 	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
 		baseMode:            fxBaseModeT0,
 		baseReads:           1 << fxSlotPage,
@@ -353,14 +741,24 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		set0TexW:            ds.ring.texW,
 		set0TexH:            ds.ring.texH,
 		set0Quads:           quads,
+		set1Prog:            set1Prog,
+		set1Reads:           set1Reads,
+		set1Params:          set1Params,
+		set1Quads:           set1Quads,
+		set2Prog:            set2Prog,
+		set2Reads:           set2Reads,
+		set2TexW:            set2TexW,
+		set2TexH:            set2TexH,
+		set2Quads:           set2Quads,
 		sdfQuads:            sdfQuads,
 		everyMs:             everyMs,
 		untilMs:             untilMs,
-		baseTop:             max(ds.bgTop, ds.ring.top),
+		baseTop:             baseTop,
 		portalPill:          image.Rectangle{},
 		clearAlerts:         true,
 		forceHeader:         s.headerShown(),
-		snapshotSource:      "dash",
+		extraModeB:          extraModeB,
+		snapshotSource:      snapSrc,
 		snapshotDropSDFTail: pressTail,
 		animTarget:          animTargetDash,
 	})
@@ -368,7 +766,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		return 0, false
 	}
 	next := time.Second
-	if dashTimersOverlayActive(s) {
+	if dashTimersOverlayActive(s) || s.longer.up() {
 		wait := time.Until(now.Truncate(idleFrame).Add(idleFrame))
 		next = min(next, max(wait, 10*time.Millisecond))
 	}
@@ -473,6 +871,7 @@ func (f *fnv64) dashTile(t dashboard.Tile) {
 
 func (f *fnv64) dashPicture(p dashboard.Picture) {
 	f.str(p.Name)
+	f.bool(p.Weather)
 	f.bool(p.TooLarge)
 	f.bool(p.Failed)
 	f.u64(uint64(p.Shape.X))

@@ -80,6 +80,8 @@ type cueGPUKey struct {
 	drawnVersion                                     uint64
 	addonID                                          string
 	addonRev                                         uint64
+	longerAddon                                      string
+	longerLeft                                       int
 }
 
 type gpuTurnState struct {
@@ -790,6 +792,7 @@ func cueGPUKeyOf(s scene, r *renderer) cueGPUKey {
 		updateActive: s.updateActive, callOver: s.callOverPage(),
 		dashScroll: s.dashScroll, deckPage: s.deck.page, reviewPage: s.reviewPage,
 		drawnVersion: s.drawn.Version, w: r.w, h: r.h,
+		longerAddon: s.longer.addon, longerLeft: s.longer.left,
 	}
 	if s.addonPage != nil {
 		k.addonID, k.addonRev = s.addonPage.id, s.addonPage.sc.Rev

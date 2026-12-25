@@ -62,6 +62,7 @@ const fxWeatherItemsShader = `
 varying vec2 v_uv;
 varying vec2 v_pos;
 varying vec4 v_meta;
+varying vec4 v_clip;
 
 #ifdef VERTEX
 void item() {
@@ -70,13 +71,34 @@ void item() {
 	vec2 loc = corner * 2.0 - 1.0;
 	v_uv = loc;
 
+	vec2 boxMin = vec2(0.0);
+	vec2 boxMax = csize;
+	float hasClip = step(p[2].x + 0.5, p[2].z);
+	if (hasClip > 0.5) {
+		float ldur = p[3].z;
+		float lt = ldur > 0.001 ? clamp(since / ldur, 0.0, 1.0) : 1.0;
+		float lu = 1.0 - lt;
+		float scroll = floor(mix(p[3].x, p[3].y, 1.0 - lu * lu * lu) + 0.5);
+		boxMin = vec2(p[2].x + p[3].w, p[2].y - scroll);
+		boxMax = vec2(p[2].z + p[3].w, p[2].w - scroll);
+	}
+	vec4 clipRect = vec4(max(boxMin.x, 0.0), max(boxMin.y, 0.0), min(boxMax.x, csize.x), min(boxMax.y, csize.y));
+	v_clip = clipRect;
+	if (clipRect.z <= clipRect.x || clipRect.w <= clipRect.y) {
+		v_pos = vec2(-100.0);
+		v_meta = vec4(0.0);
+		gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
+		return;
+	}
+	vec2 boxSize = max(boxMax - boxMin, vec2(1.0));
+
 	if (kind < 0.5) {
 		// Rain / sleet streak: wrapped linear travel with quad rotated along velocity.
 		float margin = max(a1.x, a1.y) + 12.0;
-		float spanX = csize.x + 2.0 * margin;
-		float spanY = csize.y + 2.0 * margin;
-		float px = mod(a0.x + a0.z * t + margin, spanX) - margin;
-		float py = mod(a0.y + a0.w * t + margin, spanY) - margin;
+		float spanX = boxSize.x + 2.0 * margin;
+		float spanY = boxSize.y + 2.0 * margin;
+		float px = boxMin.x + mod(a0.x + a0.z * t + margin, spanX) - margin;
+		float py = boxMin.y + mod(a0.y + a0.w * t + margin, spanY) - margin;
 		vec2 dir = normalize(vec2(a0.z, a0.w));
 		vec2 perp = vec2(-dir.y, dir.x);
 		vec2 pos = vec2(px, py) + dir * (loc.y * a1.y) + perp * (loc.x * a1.x);
@@ -88,11 +110,11 @@ void item() {
 	if (kind < 1.5) {
 		// Snow / hail disc with sinusoidal horizontal drift.
 		float margin = a1.x + 12.0;
-		float spanX = csize.x + 2.0 * margin;
-		float spanY = csize.y + 2.0 * margin;
-		float py = mod(a0.y + a0.w * t + margin, spanY) - margin;
+		float spanX = boxSize.x + 2.0 * margin;
+		float spanY = boxSize.y + 2.0 * margin;
+		float py = boxMin.y + mod(a0.y + a0.w * t + margin, spanY) - margin;
 		float sway = sin(t * a1.w + a2.z) * a1.z;
-		float px = mod(a0.x + a0.z * t + sway + margin, spanX) - margin;
+		float px = boxMin.x + mod(a0.x + a0.z * t + sway + margin, spanX) - margin;
 		vec2 pos = vec2(px, py) + loc * a1.xy;
 		v_pos = pos;
 		v_meta = vec4(1.0, a2.y, a1.x, a2.w);
@@ -105,10 +127,10 @@ void item() {
 	float fade = clamp(u / 0.25, 0.0, 1.0) * clamp((period - u) / 1.4, 0.0, 1.0);
 	float slide = max(u - 1.2, 0.0) * a0.w;
 	float wander = sin(slide * 0.025 + a2.w) * a1.z;
-	float px = a0.x + wander;
-	float py = a0.y + slide;
+	float px = boxMin.x + a0.x + wander;
+	float py = boxMin.y + a0.y + slide;
 	float r = a1.x * (0.78 + 0.22 * clamp(u / 0.2, 0.0, 1.0));
-	if (py - r > csize.y || fade <= 0.005) {
+	if (py - r > boxMax.y || fade <= 0.005) {
 		v_pos = vec2(-100.0);
 		v_meta = vec4(2.0, 0.0, r, 0.0);
 		gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
@@ -121,6 +143,9 @@ void item() {
 }
 #else
 vec4 color() {
+	if (v_pos.x < v_clip.x || v_pos.x > v_clip.z || v_pos.y < v_clip.y || v_pos.y > v_clip.w) {
+		discard;
+	}
 	float kind = v_meta.x;
 	float alpha = v_meta.y;
 	if (alpha <= 0.002) {
@@ -143,18 +168,27 @@ vec4 color() {
 		float a = alpha * (1.0 - smoothstep(edge, 1.0, r));
 		return vec4(p[1].rgb * a, a);
 	}
-	// Optical raindrop on glass: inverted refracted backdrop, dark rim, specular highlight.
+	// Optical raindrop on glass: inverted refracted backdrop (canvas or t0), or specular-only
+	// translucent droplet when p[1].w == 0 (scrolled dashboard pictures).
 	float r = length(v_uv);
 	if (r >= 1.0) {
 		discard;
 	}
 	float cov = (1.0 - smoothstep(0.84, 1.0, r)) * alpha;
-	vec2 sampleAt = clamp(v_pos - v_uv * (v_meta.z * 0.65), vec2(0.5), csize - vec2(0.5));
-	vec3 bg = page(sampleAt);
 	float rim = smoothstep(0.62, 0.96, r);
-	vec3 col = mix(bg * 0.96, vec3(0.06, 0.09, 0.13), rim * 0.48);
 	float spec = 1.0 - smoothstep(0.0, 0.38, length(v_uv - vec2(-0.32, -0.34)));
 	float cres = (1.0 - smoothstep(0.0, 0.55, length(v_uv - vec2(0.18, 0.44)))) * smoothstep(0.35, 0.78, r);
+	if (abs(p[1].w) <= 0.5) {
+		float hi = spec * 0.60 + cres * 0.24;
+		float a = cov * clamp(rim * 0.42 + hi, 0.0, 1.0);
+		vec3 col = mix(vec3(0.06, 0.09, 0.13), vec3(0.96, 0.98, 1.0), clamp(hi / max(rim * 0.42 + hi, 0.001), 0.0, 1.0));
+		return vec4(col * a, a);
+	}
+	vec2 lo = v_clip.xy + vec2(0.5);
+	vec2 hi = max(v_clip.zw - vec2(0.5), lo);
+	vec2 sampleAt = clamp(v_pos - v_uv * (v_meta.z * 0.65), lo, hi);
+	vec3 bg = p[1].w < -0.5 ? texture2D(t0, sampleAt / csize).rgb : page(sampleAt);
+	vec3 col = mix(bg * 0.96, vec3(0.06, 0.09, 0.13), rim * 0.48);
 	col += vec3(0.96, 0.98, 1.0) * (spec * 0.55 + cres * 0.22);
 	col = clamp(col, 0.0, 1.0);
 	return vec4(col * cov, cov);
@@ -603,6 +637,7 @@ func (g *gpuUIState) resetForGen(dev any, gen uint64) {
 	g.turn.rbBaseOK = false
 	g.turn.visGen = 0
 	g.dash.bgGen, g.dash.layoutGen, g.dash.slideStart = 0, 0, time.Time{}
+	g.dash.lonePicGen, g.dash.loneOvGen, g.dash.picOvGen, g.dash.picWxGen = 0, 0, 0, 0
 	g.dash.ring.invalidate()
 	g.clock.glowGen, g.clock.flipGen, g.clock.flipActive = 0, 0, false
 	g.picker.chromeGen = 0
@@ -1009,6 +1044,7 @@ func (r *renderer) clearGPUOverlaysEx(portalPill image.Rectangle, clearAlerts, y
 	r.skipDrawn, r.skipDrawnOffer = image.Rectangle{}, skipOffer{}
 	r.publishSkip(scene{})
 	r.setCaptionsAt(image.Rectangle{})
+	r.setLongerAt(image.Rectangle{})
 	r.setPopupAt(image.Rectangle{})
 	r.setPortalPill(portalPill)
 	r.reviewPages.Store(0)
@@ -2315,7 +2351,7 @@ func weatherBoundaryWait(s scene, now time.Time, remain time.Duration) time.Dura
 
 func gpuWeatherFXBlocked(s scene) bool {
 	return !s.artFx.falls() || skyCovered(s) || skyOnPage(s) || rainbowHere(s) ||
-		s.streaming || s.listening || s.updateActive
+		s.streaming || s.listening || s.updateActive || s.longer.up()
 }
 
 // tryGPUWeatherFX runs smooth 30 fps GPU weather particles (rain, pouring, snow, sleet, hail
@@ -2480,7 +2516,34 @@ func (d *Display) tryGPUWeatherForecast(s scene, now time.Time) (time.Duration, 
 }
 
 func buildGPUWeatherItems(fx skyFx, w, h int, k float64) [][12]float32 {
+	return buildGPUWeatherItemsScaled(fx, w, h, k, 1.0)
+}
+
+func buildGPUPictureWeatherItems(fx skyFx, picW, picH, screenW, screenH int, k float64) [][12]float32 {
+	if picW <= 0 || picH <= 0 {
+		return nil
+	}
+	scale := 1.0
+	if screenW > 0 && screenH > 0 {
+		scale = float64(picW*picH) / float64(screenW*screenH)
+		if scale < 0.2 {
+			scale = 0.2
+		}
+		if scale > 1.0 {
+			scale = 1.0
+		}
+	}
+	return buildGPUWeatherItemsScaled(fx, picW, picH, k, scale)
+}
+
+func buildGPUWeatherItemsScaled(fx skyFx, w, h int, k, scale float64) [][12]float32 {
 	fw, fh, fk := float32(w), float32(h), float32(max(k, 0.5))
+	scaledCount := func(n, floor int) int {
+		if scale >= 0.999 {
+			return n
+		}
+		return max(int(math.Round(float64(n)*scale)), floor)
+	}
 	var items [][12]float32
 
 	addRain := func(n int, speedMul, alpha float32) {
@@ -2547,19 +2610,19 @@ func buildGPUWeatherItems(fx skyFx, w, h int, k float64) [][12]float32 {
 
 	switch fx {
 	case fxRain:
-		addRain(75, 1.0, 0.55)
-		addGlass(24, 0.85)
+		addRain(scaledCount(75, 16), 1.0, 0.55)
+		addGlass(scaledCount(24, 6), 0.85)
 	case fxPour:
-		addRain(135, 1.25, 0.7)
-		addGlass(38, 0.95)
+		addRain(scaledCount(135, 28), 1.25, 0.7)
+		addGlass(scaledCount(38, 10), 0.95)
 	case fxSnow:
-		addSnow(95, false, 0.78)
+		addSnow(scaledCount(95, 20), false, 0.78)
 	case fxSleet:
-		addRain(55, 0.95, 0.48)
-		addSnow(45, false, 0.65)
-		addGlass(18, 0.75)
+		addRain(scaledCount(55, 12), 0.95, 0.48)
+		addSnow(scaledCount(45, 10), false, 0.65)
+		addGlass(scaledCount(18, 5), 0.75)
 	case fxHail:
-		addSnow(80, true, 0.82)
+		addSnow(scaledCount(80, 18), true, 0.82)
 	}
 	return items
 }

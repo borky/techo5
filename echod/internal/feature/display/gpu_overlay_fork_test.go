@@ -10,6 +10,8 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/alarm"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
@@ -286,8 +288,8 @@ func TestModeBPrePaintDescKeyPrivacyAndBandUnion(t *testing.T) {
 	// M9: listening indicator color (babymon.Dim() snapshot) must invalidate overlayDescKey independently.
 	sListen := base
 	sListen.listening = true
-	kBright := overlayDescKeyWith(sListen, r, image.Rectangle{}, true, true, colRoomHeard)
-	kDimmed := overlayDescKeyWith(sListen, r, image.Rectangle{}, true, true, color.RGBA{colRoomHeard.R / 3, colRoomHeard.G / 3, colRoomHeard.B / 3, colRoomHeard.A})
+	kBright := overlayDescKeyWith(sListen, r, image.Rectangle{}, true, true, dashExtraModeB{}, colRoomHeard)
+	kDimmed := overlayDescKeyWith(sListen, r, image.Rectangle{}, true, true, dashExtraModeB{}, color.RGBA{colRoomHeard.R / 3, colRoomHeard.G / 3, colRoomHeard.B / 3, colRoomHeard.A})
 	if kBright == kDimmed {
 		t.Fatal("M9 regression: overlayDescKeyWith did not change when roomHeard color dimmed")
 	}
@@ -381,7 +383,7 @@ func TestModeBDashTimersAndCueFavedKey(t *testing.T) {
 	if dashTimersOverlayActive(suppressed) {
 		t.Fatal("drawer open must suppress dashboard timer chip")
 	}
-	if overlayDescKeyWith(dash, r, image.Rectangle{}, false, false, colRoomHeard) == overlayDescKey(dash, r, image.Rectangle{}, false) {
+	if overlayDescKeyWith(dash, r, image.Rectangle{}, false, false, dashExtraModeB{}, colRoomHeard) == overlayDescKey(dash, r, image.Rectangle{}, false) {
 		t.Fatal("allowDashTimers=false must differ from active dashboard timer overlay key")
 	}
 
@@ -444,5 +446,80 @@ func TestModeBDashTimersAndCueFavedKey(t *testing.T) {
 	np.reviewPage = 2
 	if cueGPUKeyOf(np, r) == kFav {
 		t.Fatal("cueGPUKeyOf did not distinguish s.reviewPage")
+	}
+}
+
+func TestModeBLongerSignAddonCameraAndDashPictureWeatherHash(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 960, 480))
+	r := newRenderer(img)
+	at := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+
+	// 1. Longer listening sign (#1182): activates Mode B, changes key on addon/left ticks,
+	// registers longerAt when drawn, and is cleared by clearGPUOverlays.
+	base := scene{now: at, phase: "idle"}
+	longer := base
+	longer.longer = longerView{addon: "Helper", left: 75}
+	if !gpuTransientOverlayActive(longer) || !gpuOverlayActive(longer) {
+		t.Fatal("longer listening must activate Mode B transient overlay")
+	}
+	if !gpuWeatherFXBlocked(longer) {
+		t.Fatal("longer listening must block full-screen weather FX")
+	}
+	kBase := overlayDescKey(base, r, image.Rectangle{}, false)
+	kLong1 := overlayDescKey(longer, r, image.Rectangle{}, false)
+	if kLong1 == kBase {
+		t.Fatal("overlayDescKey did not change when longer listening became active")
+	}
+	longerTick := longer
+	longerTick.longer.left = 74
+	if overlayDescKey(longerTick, r, image.Rectangle{}, false) == kLong1 {
+		t.Fatal("overlayDescKey did not change on longer listening countdown tick")
+	}
+	clear(img.Pix)
+	r.setLongerAt(image.Rectangle{})
+	r.drawModeBOverlays(longer, false)
+	if r.longerAtRect().Empty() {
+		t.Fatal("drawModeBOverlays did not register longerAt for longer listening sign")
+	}
+	bands, _, _ := scanOverlayBands(img, nil)
+	if len(bands) == 0 {
+		t.Fatal("drawModeBOverlays painted no pixels for longer listening sign")
+	}
+	r.clearGPUOverlays(image.Rectangle{}, true)
+	if !r.longerAtRect().Empty() {
+		t.Fatalf("clearGPUOverlays left longerAt=%v", r.longerAtRect())
+	}
+
+	// 2. Cue GPU key must distinguish longer listening addon and remaining seconds.
+	cueS := scene{now: at, phase: "idle", cue: "listening", longer: longerView{addon: "Helper", left: 75}}
+	ck1 := cueGPUKeyOf(cueS, r)
+	cueS.longer.left = 74
+	if cueGPUKeyOf(cueS, r) == ck1 {
+		t.Fatal("cueGPUKeyOf did not distinguish s.longer.left")
+	}
+
+	// 3. Camera GPU overlay key must distinguish add-on ownership (#1191).
+	v := home.CameraView{Entity: "camera.front", Name: "Front"}
+	camK1 := cameraOverlayKey(base, r, v, false, false, false, 30)
+	v.Addon = "doorbell"
+	v.AddonName = "Doorbell"
+	camK2 := cameraOverlayKey(base, r, v, false, false, false, 30)
+	if camK2 == camK1 {
+		t.Fatal("cameraOverlayKey did not distinguish Addon/AddonName")
+	}
+	v.AddonName = "Porch"
+	if cameraOverlayKey(base, r, v, false, false, false, 30) == camK2 {
+		t.Fatal("cameraOverlayKey did not distinguish changed AddonName")
+	}
+
+	// 4. Dashboard picture tile hash must distinguish Weather flag (#1202).
+	pic := dashboard.Picture{Name: "Garden"}
+	h1 := newFNV64()
+	h1.dashPicture(pic)
+	pic.Weather = true
+	h2 := newFNV64()
+	h2.dashPicture(pic)
+	if h1.h == h2.h {
+		t.Fatal("fnv64.dashPicture did not distinguish Weather flag")
 	}
 }

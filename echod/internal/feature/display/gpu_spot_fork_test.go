@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/alarm"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
@@ -510,5 +511,56 @@ func TestLLVMPipeCompileAndPresentSpotShaders(t *testing.T) {
 	if d.gpuSpot.turnKey != spotKey1 || mSpot2.UploadBytes-mSpot1.UploadBytes > 1024 {
 		t.Fatalf("Spot GPU Turn repainted background on same-page s.said tick: delta=%d bytes",
 			mSpot2.UploadBytes-mSpot1.UploadBytes)
+	}
+
+	// 7. Spot GPU dashboard blocks weather-animated pictures (#1202) and longer listening (#1182);
+	// clearSpotTransientTaps clears longerAt; Spot Cue key refreshes on longer listening and next alarm.
+	wxPic := dashboard.Picture{Weather: true}
+	wxDash := dashS0
+	wxDash.picFx = fxRain
+	wxDash.drawn = dashboard.Drawn{
+		Version:  100,
+		Sections: []dashboard.Section{{Blocks: []dashboard.Block{{Picture: &wxPic}}}},
+	}
+	if !gpuSpotDashBlocked(wxDash) {
+		t.Fatal("Spot GPU dashboard must fall back to CPU when a picture has active weather")
+	}
+	longDash := dashS0
+	longDash.longer = longerView{addon: "Helper", left: 30}
+	if !gpuSpotDashBlocked(longDash) {
+		t.Fatal("Spot GPU dashboard must block while longer listening sign is up")
+	}
+	d.r.setLongerAt(image.Rect(140, 24, 340, 82))
+	d.clearSpotTransientTaps()
+	if d.r.longerTapped(image.Pt(200, 50)) {
+		t.Fatal("clearSpotTransientTaps did not clear longerAt")
+	}
+
+	cueNight := roundScene{
+		now:       t1,
+		phase:     "idle",
+		cue:       "listening",
+		redClock:  true,
+		nextAlarm: &alarm.Upcoming{At: t1.Add(2 * time.Hour)},
+		longer:    longerView{addon: "Helper", left: 60},
+	}
+	if _, ok := d.tryGPUSpotCue(cueNight, t1); !ok {
+		t.Fatal("Spot GPU Cue with night alarm + longer listening failed")
+	}
+	kCue1 := d.gpuSpot.cueBaseKey
+	cueNight.longer.left = 59
+	if _, ok := d.tryGPUSpotCue(cueNight, t1); !ok {
+		t.Fatal("Spot GPU Cue after longer tick failed")
+	}
+	if d.gpuSpot.cueBaseKey == kCue1 {
+		t.Fatal("Spot GPU Cue key did not change on s.longer.left tick")
+	}
+	kCue2 := d.gpuSpot.cueBaseKey
+	cueNight.nextAlarm = &alarm.Upcoming{At: t1.Add(3 * time.Hour)}
+	if _, ok := d.tryGPUSpotCue(cueNight, t1); !ok {
+		t.Fatal("Spot GPU Cue after nextAlarm change failed")
+	}
+	if d.gpuSpot.cueBaseKey == kCue2 {
+		t.Fatal("Spot GPU Cue key did not change when s.nextAlarm changed")
 	}
 }

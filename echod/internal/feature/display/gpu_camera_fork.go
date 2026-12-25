@@ -111,8 +111,8 @@ func cameraOverlayKey(s scene, r *renderer, v home.CameraView, fade, wordless, s
 	for _, b := range s.camButtons {
 		btnSig += fmt.Sprintf("|%s:%v:%v", b.label, b.armed, b.failed)
 	}
-	return fmt.Sprintf("cam|%s|%s|%v|%v|%v|%v|%d|%v|%v|%s|%v|%s|%v|%v|%s|%s|%d|%v|%v|%s|%v|%v|%dx%d|%v|%s",
-		v.Entity, v.Name, s.demo, fade, cameraStripShade(fade), wordless, leftSec, stale,
+	return fmt.Sprintf("cam|%s|%s|%s|%s|%v|%v|%v|%v|%d|%v|%v|%s|%v|%s|%v|%v|%s|%s|%d|%v|%v|%s|%v|%v|%dx%d|%v|%s",
+		v.Entity, v.Name, v.Addon, v.AddonName, s.demo, fade, cameraStripShade(fade), wordless, leftSec, stale,
 		s.talkOffered, talkLabel(s.talk, v.Entity), s.talk.Phase, s.talk.Error, s.cameraSound, s.cameraSoundLive,
 		capSig, btnSig, s.now.Truncate(time.Minute).Unix(),
 		s.muted, s.micOffSaid(), s.linkDown, s.addonListening, s.unlitMute,

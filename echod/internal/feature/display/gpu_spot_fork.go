@@ -716,7 +716,7 @@ func gpuSpotTurnBlocked(s roundScene) bool {
 
 func gpuSpotSheetBlocked(s roundScene) bool {
 	return !s.sheetOpen || s.sheetGrid || s.sheet.st.picker != "" || s.press.on ||
-		s.phase != "idle" || s.cue != "" || s.muted || s.cameraLive || s.listening ||
+		s.phase != "idle" || s.cue != "" || s.longer.up() || s.muted || s.cameraLive || s.listening ||
 		s.addonListening || s.showVideo || s.nightClockFace() || s.call.Phase != phone.Idle ||
 		s.ringing.any() || s.pin.open || s.setupAsking || s.portal != nil || s.showVideoAsk ||
 		s.firstRunUp || s.announceRecording || (s.showNotification && !s.showCamera) ||
@@ -726,8 +726,9 @@ func gpuSpotSheetBlocked(s roundScene) bool {
 
 func gpuSpotDashBlocked(s roundScene) bool {
 	return !s.showDash || s.dashMode != config.DashboardDrawn || len(s.drawn.Rooms) > 0 ||
+		(s.drawn.Weather() && s.picFx != fxNone) ||
 		s.dashAdjust.entity != "" ||
-		s.sheetOpen || s.menuOpen || s.press.on || s.phase != "idle" || s.cue != "" ||
+		s.sheetOpen || s.menuOpen || s.press.on || s.phase != "idle" || s.cue != "" || s.longer.up() ||
 		s.muted || s.cameraLive || s.listening || s.addonListening || s.showCamera ||
 		s.showVideo || s.showVolume || s.eq != nil || s.addonPage != nil || s.nightClockFace() ||
 		s.call.Phase != phone.Idle || s.ringing.any() || s.pin.open || s.setupAsking ||
@@ -780,6 +781,7 @@ func (d *Display) clearSpotTransientTaps() {
 	r.clearCameraSoundTap()
 	r.publishCameraTaps()
 	r.setCaptionsAt(image.Rectangle{})
+	r.setLongerAt(image.Rectangle{})
 	r.setRooms(roomShown{})
 	r.addonForget(&r.addon, true, true)
 	r.addonForgetFace(&r.addon, true)
@@ -805,10 +807,11 @@ func (d *Display) tryGPUSpotCue(s roundScene, now time.Time) (time.Duration, boo
 	}
 	d.gpuSpot.resetTextures(d.dev)
 
-	key := fmt.Sprintf("scue|%d|%s|%s|%s|%.3f|%v|%v|%v|%v|%p|%p|%s|%s|%s|%v|%v",
+	key := fmt.Sprintf("scue|%d|%s|%s|%s|%.3f|%v|%v|%v|%v|%p|%p|%s|%s|%s|%v|%v|%s|%d|%s",
 		s.now.Unix(), s.cue, s.heard, s.reply, s.said, s.nightClockFace(),
 		s.nowPlaying, s.faved, s.sunrise > 0, s.slideshow, s.slideshowScreensaver,
-		s.radio.Title, s.radio.Artist, s.linkDown, s.style.style(), s.noIdleRing)
+		s.radio.Title, s.radio.Artist, s.linkDown, s.style.style(), s.noIdleRing,
+		s.longer.addon, s.longer.left, nightAlarmText(s.nextAlarm, s.now, screenLang()))
 
 	skipCanvas := d.gpuSpot.cueBaseOK && d.gpuSpot.cueBaseKey == key && d.dev.CanvasSeq() == d.gpuSpot.cueSeq
 	if !skipCanvas {

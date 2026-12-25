@@ -123,16 +123,32 @@ func (r *paint) wholePicture(frame image.Rectangle, p dashboard.Picture, pal das
 	r.zone(tiles, pic, dashboard.Tile{Tap: p.Tap})
 }
 
+// gpuWeatherPic records a weather-enabled picture's content-space box during dashVisMode=1
+// measurement so the GPU dashboard compositor can clip weather particles and overlays to it.
+type gpuWeatherPic struct {
+	pic image.Rectangle
+	p   dashboard.Picture
+}
+
 // pictureFace is the picture, when there is one to draw, with the weather over it when it asks for that,
 // its elements and its name.
 func (r *paint) pictureFace(pic image.Rectangle, p dashboard.Picture, pal dashPal) {
 	if _, ok := pictureNote(p); !ok {
-		if p.Weather && r.picSky.fx != fxNone {
+		if p.Weather && r.picSky.fx != fxNone && !r.gpuPictureBaseOnly {
 			r.skyOnPicture(pic, p)
 		} else {
 			picscale.CatmullRom.Scale(r.dst, pic, p.Image, p.Image.Bounds(), draw.Src)
 		}
 	}
+	if p.Weather && r.gpuPictureBaseOnly {
+		return
+	}
+	r.pictureOverlay(pic, p, pal)
+}
+
+// pictureOverlay draws a picture's interactive elements and bottom name band over its image (and
+// over any weather effect on it).
+func (r *paint) pictureOverlay(pic image.Rectangle, p dashboard.Picture, pal dashPal) {
 	for _, e := range p.Elements {
 		r.element(elementBox(e, pic, r.s(elementSide)), e, pic, pal)
 	}
@@ -148,8 +164,12 @@ func (r *paint) pictureFace(pic image.Rectangle, p dashboard.Picture, pal dashPa
 // drawing pixels.
 func (r *paint) wholePictureZones(frame image.Rectangle, p dashboard.Picture, tiles *[]dashTile) {
 	pic := fit(shapeOf(p), frame)
-	if _, ok := pictureNote(p); ok && !p.TooLarge && !p.Failed {
-		return
+	if _, ok := pictureNote(p); ok {
+		if !p.TooLarge && !p.Failed {
+			return
+		}
+	} else if r.dashVisMode == 1 && p.Weather {
+		r.measuredWeatherPics = append(r.measuredWeatherPics, gpuWeatherPic{pic: pic, p: p})
 	}
 	for i := len(p.Elements) - 1; i >= 0; i-- {
 		if box := elementBox(p.Elements[i], pic, r.s(elementSide)).Intersect(pic); !box.Empty() {

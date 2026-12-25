@@ -910,22 +910,31 @@ type gpuLayerFrame struct {
 	thumbH     float32
 	thumbPadY  float32
 
-	// Optional Set 0 textured quads (e.g. primary t1 ring OR drawer t4 panel).
-	set0Prog  uint32
-	set0Reads uint32
-	set0TexW  int
-	set0TexH  int
-	set0Quads [][12]float32
+	// Optional Set 0 textured quads (e.g. primary t1 ring OR drawer t4 panel) or custom items.
+	set0Prog   uint32
+	set0Reads  uint32
+	set0TexW   int
+	set0TexH   int
+	set0Params [][4]float32
+	set0Quads  [][12]float32
 
-	// Optional Set 1 textured quads (e.g. drawer t5 row ring).
-	set1Prog  uint32
-	set1Reads uint32
-	set1TexW  int
-	set1TexH  int
-	set1Quads [][12]float32
+	// Optional Set 1 textured quads (e.g. drawer t5 row ring) or custom items (e.g. weather).
+	set1Prog   uint32
+	set1Reads  uint32
+	set1TexW   int
+	set1TexH   int
+	set1Params [][4]float32
+	set1Quads  [][12]float32
 
-	// Optional Set 2 analytic SDF shapes (thumb, press tint, dashboard handle).
-	sdfQuads [][12]float32
+	// Optional Set 2 custom items (when set2Prog != 0; otherwise Set 2 renders sdfQuads via
+	// fxProgQuadSDF for thumb, press tint, and dashboard handle).
+	set2Prog   uint32
+	set2Reads  uint32
+	set2TexW   int
+	set2TexH   int
+	set2Params [][4]float32
+	set2Quads  [][12]float32
+	sdfQuads   [][12]float32
 
 	everyMs             uint32
 	untilMs             uint32
@@ -934,6 +943,7 @@ type gpuLayerFrame struct {
 	clearAlerts         bool
 	forceHeader         bool
 	suppressDashTimers  bool
+	extraModeB          dashExtraModeB
 	ytappActive         bool
 	snapshotSource      string // optional ("dash" or "ytapp") to retain settled frame for v2 t3 flatten
 	snapshotDropSDFTail int    // trailing SDF quads (e.g. tile press tint) excluded from snapshot
@@ -960,7 +970,7 @@ func (r *renderer) retimeAnim(target uint8, at time.Time) {
 func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (time.Duration, bool) {
 	// Prepare Mode B overlays first (pre-paint descriptor cache -> 0 CPU paint/scan/upload on hit).
 	// Preparing up front also verifies overlay shader availability before touching GPU state.
-	prep, ok := d.prepareModeBOverlay(s, gen, f.portalPill, f.forceHeader, !f.suppressDashTimers)
+	prep, ok := d.prepareModeBOverlay(s, gen, f.portalPill, f.forceHeader, !f.suppressDashTimers, f.extraModeB)
 	if !ok {
 		return 0, false
 	}
@@ -1002,16 +1012,22 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 	}
 	set0Quads := f.set0Quads
 	set1Quads := f.set1Quads
+	set2Prog := f.set2Prog
+	set2Reads := f.set2Reads
+	set2Params := f.set2Params
+	set2Quads := f.set2Quads
 	sdfQuads := f.sdfQuads
 	top := f.baseTop
 
 	// When a critical notification is pulsing, the red screen wash covers everything beneath Set 3.
-	// Skip Set 0 and Set 1 completely; on v2 helpers paint solid base directly (0 texture fetches,
-	// 0 Set 2 overdraw), falling back to a single full-screen Set 2 SDF quad on stock helpers.
+	// Skip Set 0, Set 1, and any custom Set 2 completely; on v2 helpers paint solid base directly
+	// (0 texture fetches, 0 Set 2 overdraw), falling back to a single full-screen Set 2 SDF quad on
+	// stock helpers.
 	if s.showNotification && s.notifyPulse > 0 {
 		pc := pulseColor(s.notifyPulse)
 		top = max(top, int(pc.R), int(pc.G), int(pc.B))
 		set0Quads, set1Quads = nil, nil
+		set2Prog, set2Reads, set2Params, set2Quads = 0, 0, nil, nil
 		if d.gpuUI.ensureSpecializedBaseV2(d.dev) {
 			baseProg = fxProgBaseSolid
 			baseParams = [][4]float32{{float32(pc.R) / 255, float32(pc.G) / 255, float32(pc.B) / 255, 1}}
@@ -1050,25 +1066,45 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 
 	var set0Params, set1Params, sdfParams [][4]float32
 	if len(set0Quads) > 0 {
-		set0Params = [][4]float32{
-			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
-			{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
-			{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set0TexW, 1)), float32(max(f.set0TexH, 1))},
+		if len(f.set0Params) > 0 {
+			set0Params = f.set0Params
+		} else {
+			set0Params = [][4]float32{
+				{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
+				{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
+				{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set0TexW, 1)), float32(max(f.set0TexH, 1))},
+			}
 		}
 	}
 	if len(set1Quads) > 0 {
-		set1Params = [][4]float32{
-			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
-			{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
-			{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set1TexW, 1)), float32(max(f.set1TexH, 1))},
+		if len(f.set1Params) > 0 {
+			set1Params = f.set1Params
+		} else {
+			set1Params = [][4]float32{
+				{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
+				{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
+				{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set1TexW, 1)), float32(max(f.set1TexH, 1))},
+			}
 		}
 	}
-	if len(sdfQuads) > 0 {
+	if set2Prog != 0 && len(set2Quads) > 0 {
+		if len(set2Params) == 0 {
+			set2Params = [][4]float32{
+				{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
+				{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
+				{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set2TexW, 1)), float32(max(f.set2TexH, 1))},
+			}
+		}
+	} else if len(sdfQuads) > 0 {
+		set2Prog = fxProgQuadSDF
+		set2Reads = 0
 		sdfParams = [][4]float32{
 			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
 			{f.slideDistX, f.slideDur, f.slideElapsed, 0},
 			{float32(f.list.Min.Y), float32(f.list.Max.Y), f.thumbH, f.thumbPadY},
 		}
+		set2Params = sdfParams
+		set2Quads = sdfQuads
 	}
 
 	caps := d.dev.GPUCaps()
@@ -1087,10 +1123,10 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 				Params: set1Params, Items: set1Quads,
 			})
 		}
-		if len(sdfQuads) > 0 {
+		if set2Prog != 0 && len(set2Quads) > 0 {
 			sets = append(sets, gpu.FXFrameItemSet{
-				ProgSlot: fxProgQuadSDF, SetIdx: fxItemSetSDF, Reads: 0,
-				Params: sdfParams, Items: sdfQuads,
+				ProgSlot: set2Prog, SetIdx: fxItemSetSDF, Reads: set2Reads,
+				Params: set2Params, Items: set2Quads,
 			})
 		}
 		if len(prep.quads) > 0 {
@@ -1131,9 +1167,9 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 				return 0, false
 			}
 		}
-		if len(sdfQuads) > 0 {
-			if err := d.dev.SetFXItems(fxProgQuadSDF, fxItemSetSDF, sdfQuads, sdfParams, 0); err != nil {
-				slog.Warn("gpu ui: sdf items failed", "err", err)
+		if set2Prog != 0 && len(set2Quads) > 0 {
+			if err := d.dev.SetFXItems(set2Prog, fxItemSetSDF, set2Quads, set2Params, set2Reads); err != nil {
+				slog.Warn("gpu ui: set2 items failed", "prog", set2Prog, "err", err)
 				d.dev.AbortFX()
 				return 0, false
 			}

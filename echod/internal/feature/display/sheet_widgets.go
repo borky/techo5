@@ -69,6 +69,10 @@ type paint struct {
 	glass []uint8
 	// picSky is the weather over the pictures of a drawn dashboard (picture_weather.go).
 	picSky picWeather
+	// gpuPictureBaseOnly paints only the plain scaled picture (omitting CPU weather, Elements,
+	// and Name) when the GPU composites animated weather + picture overlays in separate layers.
+	gpuPictureBaseOnly  bool
+	measuredWeatherPics []gpuWeatherPic
 	// onBackdrop is drawing the cards that sit on the backdrop, between frostBegin and frostEnd, and
 	// frostPix the backdrop's blur, which they show when the skin's cards are frosted (skin_frost.go).
 	onBackdrop bool

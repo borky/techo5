@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/screen"
@@ -742,5 +743,104 @@ func TestSpecializedV2ShadersCompileOnLLVMPipe(t *testing.T) {
 	}
 	if !foundGreen {
 		t.Fatal("S8 regression: zero-duration fxCrossfadeShader rendered outgoing t0 (red) instead of incoming t1 (green)")
+	}
+
+	// Dashboard picture weather (#1202) and longer listening (#1182) on real Mesa llvmpipe:
+	// verify lone full-screen weather picture, multi-card weather picture (t1 + weather + t4
+	// elements + Mode B handle/longerSign), fog fallback, and multi-weather-picture fallback.
+	disp := &Display{
+		r:   newRenderer(image.NewRGBA(image.Rect(0, 0, pw, ph))),
+		dev: sdev,
+	}
+	picImg := image.NewRGBA(image.Rect(0, 0, 80, 60))
+	for i := 0; i < len(picImg.Pix); i += 4 {
+		picImg.Pix[i+0], picImg.Pix[i+1], picImg.Pix[i+2], picImg.Pix[i+3] = 40, 80, 120, 255
+	}
+	elAct := &dashboard.Action{Service: "light.toggle", Entity: "light.porch"}
+	wxPic := dashboard.Picture{
+		Name:    "Porch",
+		Image:   picImg,
+		Weather: true,
+		Tap:     &dashboard.Action{Service: "homeassistant.toggle", Entity: "camera.porch"},
+		Elements: []dashboard.Element{
+			{X: 0.5, Y: 0.5, Icon: "lightbulb", Label: "Porch", Entity: "light.porch", Tap: elAct},
+		},
+	}
+	now := time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC)
+
+	// 1. Lone full-screen weather picture runs on GPU with t0 refraction + t1 elements + tap zones.
+	loneS := scene{
+		now:      now,
+		phase:    "idle",
+		showDash: true,
+		dashMode: config.DashboardDrawn,
+		picFx:    fxRain,
+		drawn: dashboard.Drawn{
+			Version: 1,
+			Sections: []dashboard.Section{{
+				Blocks: []dashboard.Block{{Picture: &wxPic}},
+			}},
+		},
+	}
+	if _, ok := disp.tryGPUDashboard(loneS, now, false); !ok {
+		t.Fatal("lone full-screen weather picture failed to render on GPU")
+	}
+	if len(disp.r.dashTiles) < 2 {
+		t.Fatalf("lone weather picture published %d tap zones, want >= 2 (element + picture)", len(disp.r.dashTiles))
+	}
+	if disp.gpuUI.texOwner[fxSlotPage] != fxOwnerDash || disp.gpuUI.texOwner[fxSlotStrip] != fxOwnerDash {
+		t.Fatalf("lone weather picture slot owners = (t0=%v t1=%v), want dash/dash",
+			disp.gpuUI.texOwner[fxSlotPage], disp.gpuUI.texOwner[fxSlotStrip])
+	}
+
+	// 2. Non-falling weather (fxFog) falls back cleanly to CPU.
+	fogS := loneS
+	fogS.picFx = fxFog
+	if _, ok := disp.tryGPUDashboard(fogS, now, false); ok {
+		t.Fatal("non-falling fxFog weather picture should fall back to CPU")
+	}
+
+	// 3. Multi-card dashboard with one weather picture + longer listening sign runs on GPU with
+	// t4 elements overlay above weather particles and Mode B longerSign registered.
+	multiS := scene{
+		now:      now,
+		phase:    "idle",
+		showDash: true,
+		dashMode: config.DashboardDrawn,
+		picFx:    fxSnow,
+		longer:   longerView{addon: "Helper", left: 45},
+		drawn: dashboard.Drawn{
+			Version: 2,
+			Sections: []dashboard.Section{{
+				Blocks: []dashboard.Block{
+					{Heading: "Outside"},
+					{Picture: &wxPic},
+				},
+			}},
+		},
+	}
+	if _, ok := disp.tryGPUDashboard(multiS, now, false); !ok {
+		t.Fatal("dashboard with weather picture + longer listening failed to render on GPU")
+	}
+	if disp.gpuUI.texOwner[fxSlotDrawer] != fxOwnerDash {
+		t.Fatalf("weather picture elements overlay did not claim t4 (owner=%v)", disp.gpuUI.texOwner[fxSlotDrawer])
+	}
+	if disp.r.longerAtRect().Empty() {
+		t.Fatal("longer listening sign over GPU weather dashboard did not register longerAt")
+	}
+
+	// 4. Two simultaneously visible weather pictures fall back cleanly to CPU.
+	twoPicS := multiS
+	twoPicS.drawn = dashboard.Drawn{
+		Version: 3,
+		Sections: []dashboard.Section{{
+			Blocks: []dashboard.Block{
+				{Picture: &wxPic},
+				{Picture: &wxPic},
+			},
+		}},
+	}
+	if _, ok := disp.tryGPUDashboard(twoPicS, now, false); ok {
+		t.Fatal("two simultaneously visible weather pictures should fall back to CPU")
 	}
 }
