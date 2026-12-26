@@ -94,6 +94,7 @@ var notASetting = []string{
 	"wake_playing_threshold_1", "wake_playing_threshold_2",
 	"confirm_threshold", "confirm_below_nearest_score", "max_listen_1", "max_listen_2", "phone", "phone_answer", "phone_hangup", "phone_peer",
 	"bluetooth_pairing", "bluetooth_phone_pairing", "bluetooth_forget", "bluetooth_forget_phones",
+	// Kept in ytcast.json, which a settings export/restore file never carries.
 	"youtube_cast", "youtube_cast_stops_with_phone", "youtube_cast_forget_phones",
 	"check_for_updates", "restart", "purge_cache", "setup_remote", "setup_let_in", "setup_https",
 }

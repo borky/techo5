@@ -137,6 +137,8 @@ files it touches, so it can be carried across upstream updates.
     disconnects; **YouTube cast forget phones** stops the cast and gives the screen a new id,
     unpairing every phone.
     The setup page reports a failed save without applying either switch or forgetting the phones.
+    All three entities are readable but not changeable through the remote API (they live in
+    `ytcast.json`, never in exported settings files).
     The phone sees the actual mute state. A raise respects Night volume, and moving the slider
     saves the level once it settles for two seconds or the last phone disconnects.
     A launch is taken only from an app (a web page's is refused), and the Show and the Spot only:
@@ -150,7 +152,8 @@ files it touches, so it can be carried across upstream updates.
     YouTube's stream addresses logged as their host alone and its files asked for in 4 MB parts
     (`url.go`, `args.go`, plus `url_youtube_test.go`); the setup page's card in
     `echod/internal/feature/setup/ytcast_show.go` and `ytcast_other.go` (new) and one line in
-    `page.go`, its words in `echod/internal/lib/locale/text_fork.go` (new, every language).
+    `page.go`, its remote API read-only entries in `echod/internal/feature/remote/entities.go` and
+    `kept_test.go`, and its words in `echod/internal/lib/locale/text_fork.go` (new, every language).
     Reviewed; the findings fixed in a separate commit.
   - *Limits:* "made for kids" and age-restricted videos are not handed out to that client; a phone
     that cast once stays paired through YouTube. The phone discovers it over IPv4 SSDP only, so an
