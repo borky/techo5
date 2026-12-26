@@ -37,6 +37,40 @@ moves from "Waiting to go upstream" to "Merged upstream".
 
 ## Waiting to go upstream
 
+- **Remove unused `viper` dependency** (`fix/remove-viper`, not yet proposed). Removes `spf13/viper`,
+  the unused `--config` flag, `initConfig()` in `echod/internal/cli/echod/root.go`, and nine
+  transitive modules (`afero`, `cast`, `fsnotify`, `gotenv`, `mapstructure`, `go-toml`, `yaml`,
+  `conc`, `locafero`), saving ~655 KB raw (~248 KB compressed) on every binary. Reviewed by Claude
+  Opus (no must-fix findings).
+
+- **Home Assistant `/api/states` truncation fallback** (`fix/hass-states-truncation`, not yet
+  proposed). Detects oversized REST replies past 8 MiB (`ErrReplyTooLarge`) in `lib/hass` instead of
+  silently truncating with `io.LimitReader`, falls back to the websocket template in `domainStates`
+  on both `ErrReplyTooLarge` and unreadable JSON, preserves `state` and finite JSON scalar/list
+  attribute types safely under Home Assistant's `ImmutableSandboxedEnvironment` (guarding `Decimal`,
+  `NaN`, and `Inf` and stripping `nil` attributes), and moves `dashboard/media.go` off raw
+  `/api/states` onto `DomainStates("media_player", ...)`. Reviewed by Claude Opus; both must-fix
+  findings (nil attribute handling in `haGroupable` and `Decimal`/`NaN`/`Inf` in `domainTemplate`)
+  fixed and covered by tests.
+
+- **CI tests, arm64 builds, ARM assembly and tool suites** (`ci/run-tests-and-arm64`, not yet
+  proposed). Splits `.github/workflows/check.yml` into parallel `build`, `test` (matrix across all
+  build tags), `arm-asm` (`ubuntu-24.04-arm` native arm64 + `qemu-arm` for `vec`, `memx`, `picscale`,
+  and `vendorwake/sandbox`), `tools` (35 standalone Python suites with `device-tree-compiler` and
+  `busybox-static` installed), and a final `check` rollup job so branch protection requiring `check`
+  keeps working. Adds `arm64` build/vet for `dot,cannoli,brownie` and `dot,cannoli,churro`, ARMv7
+  `go vet`, and job timeouts. Reviewed by Claude Opus; suggestions applied.
+
+- **FFT mel spectrogram for openWakeWord** (`perf/oww-mel-fft`, not yet proposed). Replaces the
+  embedded 1.09 MB `melspectrogram.tflite` dense 257×512 `CONV_2D` stage with a pure-Go
+  `fft.NewReal(512)` STFT + centered 400-sample periodic Hann window + sparse 32-band Slaney mel
+  filterbank (`echod/internal/lib/oww/mel.go`), keeping `assets/melspectrogram.tflite` on disk only
+  as a test fixture so `tflite` golden/reference tests remain untouched. Cuts ~1.09 MB raw
+  (~0.6 MB compressed) from every binary, runs in 31.5 µs / 0 allocs per step, and matches the
+  reference model within 1.3×10⁻³ dB on chirps (0.0 dB on silence, 7.6×10⁻⁶ dB on impulse,
+  3.9×10⁻⁴ across 1,440 embedding values on a synthetic chirp). Reviewed by Claude Opus; suggestions
+  applied.
+
 - **Stock volume curve** (`feat/stock-volume-curve`, not yet proposed). A switch, off by default, in
   Home Assistant and on the setup page, on the Echo Show 5 1st gen with its speaker tuning: each volume
   step goes into the tuning as hot as under Fire OS (its curve measured, and checked digitally against
