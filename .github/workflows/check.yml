@@ -1,8 +1,7 @@
-# Every push to main and every pull request: echod builds and vets for each device's tags, for the
-# machine and for the units' ARM, and the installers' own tests pass. The full suite runs with each
-# release (build.yml); this is the quick check that what was pushed builds at all, from a clean
-# checkout: a commit once left a new file behind (mgmt.go, #183) and main did not build for hours
-# while every test on the working copy that still had it passed.
+# Every push to main and every pull request: echod builds, vets and tests for each device's tags
+# (including arm64 targets, ARM/ARM64 assembly and seccomp tests), and the tools and installer tests
+# pass. A commit once left a new file behind (mgmt.go, #183) and main did not build for hours while
+# every test on the working copy that still had it passed.
 name: check
 
 on:
@@ -14,8 +13,9 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -32,44 +32,153 @@ jobs:
             go build -tags "$tags" ./...
             go vet -tags "$tags" ./...
             GOOS=linux GOARCH=arm GOARM=7 go build -tags "$tags" ./...
+            GOOS=linux GOARCH=arm GOARM=7 go vet -tags "$tags" ./...
+          done
+          # Shipped 64-bit targets (Dot 4 on Linux 6.18 and Echo Pop).
+          for tags in dot,cannoli,brownie dot,cannoli,churro; do
+            echo "== arm64 tags: $tags"
+            GOOS=linux GOARCH=arm64 go build -tags "$tags" ./...
+            GOOS=linux GOARCH=arm64 go vet -tags "$tags" ./...
           done
           # The owner signs on Windows (sign-catalog.ps1, release.ps1), so these two must build there.
           GOOS=windows GOARCH=amd64 go build ./cmd/mkcatalog ./cmd/mkmanifest
+          GOOS=windows go vet ./cmd/techo5-deck
+          GOOS=darwin go vet ./cmd/techo5-deck
           test -z "$(gofmt -l .)" || { gofmt -l .; echo "not gofmt'd"; exit 1; }
 
       - name: Translation status (docs/translating.md is what the catalogs say)
         run: python3 tools/locale/status.py --check
 
-      - name: Installer tests
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: show
+            tags: ""
+          - name: dot
+            tags: "dot"
+          - name: dot-boards
+            tags: "dot,donut dot,cannoli dot,cannoli,brownie dot,cannoli,brownie,laser dot,cannoli,churro"
+          - name: spot
+            tags: "spot"
+          - name: panel
+            tags: "panel"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.27'
+          cache-dependency-path: echod/go.sum
+
+      - name: Go tests (${{ matrix.name }})
+        working-directory: echod
         run: |
-          python3 tools/test_install_show.py
-          python3 tools/test_build_image.py
+          if [ -z "${{ matrix.tags }}" ]; then
+            go test ./...
+          else
+            for tags in ${{ matrix.tags }}; do
+              echo "== test tags: $tags"
+              go test -tags "$tags" ./...
+            done
+          fi
 
-      - name: Boot layer tests (bootctl, slotctl, under busybox in Docker)
-        run: python3 tools/test_boot_layer.py
+  arm-asm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: IPv6 address settings (stable secret, #1063)
-        run: python3 tools/test_ipv6_private.py
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.27'
+          cache-dependency-path: echod/go.sum
 
-      - name: Echo Show 5 2nd gen on Linux 6.18 (release init, FPGA program extraction, rootfs variant)
+      - name: Native arm64 assembly and seccomp tests
+        working-directory: echod
+        run: go test -v ./internal/lib/vec/... ./internal/lib/memx/... ./internal/lib/picscale/... ./internal/feature/vendorwake/sandbox/...
+
+      - name: ARMv7 assembly and seccomp tests under qemu-arm
+        working-directory: echod
         run: |
-          python3 -B tools/test_cronos618_rootfs.py
-          python3 -B tools/linux/mt8163/kernel/test_sysinit.py
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go test -exec qemu-arm -v ./internal/lib/vec/... ./internal/lib/memx/... ./internal/lib/picscale/... ./internal/feature/vendorwake/sandbox/...
+
+  tools:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install host tools for rootfs and DTB tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends device-tree-compiler busybox-static
+
+      - name: Installer and image tests
+        run: |
+          python3 -B tools/test_install_show.py
+          python3 -B tools/test_install_athena.py
+          python3 -B tools/test_install_skylight.py
+          python3 -B tools/test_install_sparrow.py
+          python3 -B tools/test_install_thinksmart.py
+          python3 -B tools/test_install_checkers618.py
           python3 -B tools/test_install_cronos618.py
-
-      - name: Echo Spot on Linux 6.18 (rootfs variant, installer)
-        run: |
-          python3 -B tools/test_rook618_rootfs.py
           python3 -B tools/test_install_spot618.py
+          python3 -B tools/test_build_image.py
+          python3 -B tools/test_boot_models.py
+          python3 -B tools/test_kernel_boot_fallback.py
+          python3 -B tools/test_data_fsck.py
+          python3 -B tools/test_dhcp_retry.py
+          python3 -B tools/test_echo_settings.py
+          python3 -B tools/test_ipv6_private.py
+          python3 -B tools/test_tailscale_pin.py
+          python3 -B tools/test_vendor_store.py
 
-      - name: ThinkSmart View boot layer tests (lk2nd-ab, under busybox in Docker)
-        run: python3 tools/test_lk2nd_ab.py
-
-      - name: ThinkSmart View firmware and installer tests
+      - name: Boot layer tests (bootctl, slotctl, lk2nd-ab, under busybox in Docker)
         run: |
-          python3 tools/test_thinksmart_firmware.py
-          python3 tools/test_install_thinksmart.py
-          python3 tools/test_thinksmart_release.py
+          python3 -B tools/test_boot_layer.py
+          python3 -B tools/test_lk2nd_ab.py
 
-      - name: Lenovo Smart Clock store tools tests
-        run: python3 tools/test_sparrow.py
+      - name: Mainline and Linux 6.18 rootfs and release tests
+        run: |
+          python3 -B tools/test_mainline_a3.py
+          python3 -B tools/test_mainline_m0.py
+          python3 -B tools/test_mainline_security.py
+          python3 -B tools/test_checkers618_rootfs.py
+          python3 -B tools/test_cronos618_rootfs.py
+          python3 -B tools/test_cronos618_release.py
+          python3 -B tools/test_rook618_rootfs.py
+          python3 -B tools/test_brownie618_init.py
+          python3 -B tools/test_brownie618_return.py
+          python3 -B tools/test_ganache618_fit.py
+          python3 -B tools/linux/mt8163/kernel/test_sysinit.py
+          python3 -B tools/linux/mt8519/kernel/test_recipe.py
+          python3 -B tools/test_skylight_release.py
+          python3 -B tools/test_thinksmart_firmware.py
+          python3 -B tools/test_thinksmart_release.py
+          python3 -B tools/test_sparrow.py
+
+  # Rollup job keeping the historical "check" status name intact for branch protection.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [build, test, arm-asm, tools]
+    if: always()
+    steps:
+      - name: Verify required jobs passed
+        run: |
+          for r in \
+            "${{ needs.build.result }}" \
+            "${{ needs.test.result }}" \
+            "${{ needs.arm-asm.result }}" \
+            "${{ needs.tools.result }}"; do
+            if [ "$r" != "success" ]; then
+              echo "A required check job did not succeed (result: $r)" >&2
+              exit 1
+            fi
+          done
