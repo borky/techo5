@@ -254,8 +254,9 @@ Wake word models (embedded in the daemon)
   microWakeWord, https://github.com/kahrendt/microWakeWord. Embedded because it is not a choice:
   nothing selects it and a device without it would have no way to be interrupted.
 
-  The openWakeWord front end, echod/internal/lib/oww/assets/melspectrogram.tflite and
-  embedding_model.tflite — Apache License 2.0
+  The openWakeWord front end, echod/internal/lib/oww/assets/embedding_model.tflite (embedded) and
+  melspectrogram.tflite (test fixture only; the daemon computes the same mel spectrogram via
+  lib/fft) — Apache License 2.0
   openWakeWord, https://github.com/dscripka/openWakeWord, whose code is Apache-2.0. The embedding
   model is Google's speech_embedding (https://tfhub.dev/google/speech_embedding/1, Apache-2.0),
   re-implemented by openWakeWord; the melspectrogram model is a fixed-parameter implementation of

@@ -7,15 +7,14 @@ import (
 )
 
 func BenchmarkMel(b *testing.B) {
-	m, _ := tflite.Parse(melModel)
-	in, err := tflite.New(m)
-	if err != nil {
-		b.Fatal(err)
-	}
-	in.ResizeInput(0, []int{1, melLookback + Step})
+	m := newMelFront()
+	window := make([]int16, melLookback+Step)
+	var dst []float32
 
 	for b.Loop() {
-		if err := in.Invoke(); err != nil {
+		var err error
+		dst, err = m.compute(window, dst)
+		if err != nil {
 			b.Fatal(err)
 		}
 	}

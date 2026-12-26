@@ -1,6 +1,7 @@
 package oww
 
 import (
+	"os"
 	"testing"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/tflite"
@@ -71,11 +72,14 @@ func TestLoadRefusesAMangledClassifier(t *testing.T) {
 	}
 }
 
-// The front end's own models are built the same way, and a graph a file made up has to be refused
-// there too rather than allocated. Both entry points into the interpreter are covered: the windowed
-// one the mel model uses and the streaming one the embedding model uses.
+// Both entry points into the interpreter are covered: the direct one classifiers use (exercised
+// here with the mel test fixture) and the streaming one the embedding model uses.
 func TestAMangledFrontEndModelIsRefused(t *testing.T) {
-	for _, base := range [][]byte{melModel, embedModel} {
+	melFixture, err := os.ReadFile("assets/melspectrogram.tflite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, base := range [][]byte{melFixture, embedModel} {
 		broken := append([]byte(nil), base...)
 		for i := 8; i < len(broken); i += 31 {
 			broken[i] ^= 0xFF

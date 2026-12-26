@@ -34,7 +34,7 @@ const EmbeddingDims = embedDims
 // Engine is the shared front end: audio in, speech embeddings out, with any number of wake word
 // classifiers reading the embeddings. It is not safe for concurrent use.
 type Engine struct {
-	mel *tflite.Interpreter
+	mel *melFront
 
 	// embed runs incrementally: a step feeds it the 8 new mel frames, not the whole window.
 	embed *tflite.Stream
@@ -62,18 +62,9 @@ const (
 	melOffset = 2
 )
 
-// New builds the front end from the embedded mel and embedding models.
+// New builds the front end from the FFT mel spectrogram and embedded speech embedding model.
 func New() (*Engine, error) {
-	parsed, err := tflite.Parse(melModel)
-	if err != nil {
-		return nil, fmt.Errorf("oww: mel model: %w", err)
-	}
-	mel, err := tflite.New(parsed)
-	if err != nil {
-		return nil, fmt.Errorf("oww: mel model: %w", err)
-	}
-
-	parsed, err = tflite.Parse(embedModel)
+	parsed, err := tflite.Parse(embedModel)
 	if err != nil {
 		return nil, fmt.Errorf("oww: embedding model: %w", err)
 	}
@@ -83,7 +74,7 @@ func New() (*Engine, error) {
 	}
 
 	e := &Engine{
-		mel:   mel,
+		mel:   newMelFront(),
 		embed: embed,
 		// Empty, not primed with lookback: the first window has to start at the first real sample
 		// so that frames land on multiples of the hop from the start of the audio, which is the
@@ -191,24 +182,19 @@ func (e *Engine) Process(pcm []int16) (map[string]float32, error) {
 
 // step turns one window of audio into mel frames and one embedding.
 func (e *Engine) step(window []int16) error {
-	e.mel.ResizeInput(0, []int{1, len(window)})
-	in := e.mel.Input(0)
-	for i, s := range window {
-		in.F32[i] = float32(s)
+	mels, err := e.mel.compute(window, e.mels)
+	if err != nil {
+		return err
 	}
-	if err := e.mel.Invoke(); err != nil {
-		return fmt.Errorf("oww: mel: %w", err)
-	}
+	e.mels = mels
 
-	out := e.mel.Output(0)
-	frames := out.Count() / melBins
+	frames := len(e.mels) / melBins
 	if frames != embedStride {
 		return fmt.Errorf("oww: mel produced %d frames for a step, want %d", frames, embedStride)
 	}
 	// openWakeWord scales the mel output to match what the embedding model was trained on.
-	e.mels = e.mels[:0]
-	for _, v := range out.F32 {
-		e.mels = append(e.mels, v*e.melScale+e.melOffset)
+	for i, v := range e.mels {
+		e.mels[i] = v*e.melScale + e.melOffset
 	}
 
 	emb, err := e.embed.Write(e.mels)
