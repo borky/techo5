@@ -361,6 +361,25 @@ func (c *Client) Refused() bool {
 	return c.refused && c.acc.Token != "" || c.signedOut
 }
 
+// maxReplyBytes is the most of one HTTP reply the client reads. A larger reply (such as /api/states
+// on a large Home Assistant installation) fails with ErrReplyTooLarge rather than silently cutting
+// the body off mid-document.
+var maxReplyBytes int64 = 8 << 20
+
+// ErrReplyTooLarge is an HTTP reply larger than maxReplyBytes.
+var ErrReplyTooLarge = errors.New("reply too large")
+
+func readBounded(r io.Reader, limit int64) ([]byte, error) {
+	out, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)) > limit {
+		return nil, ErrReplyTooLarge
+	}
+	return out, nil
+}
+
 // send is one request with acc's token, and the reply read whole.
 func (c *Client) send(ctx context.Context, method string, acc access, path string, payload []byte, hdr http.Header) (*http.Response, []byte, error) {
 	var rd io.Reader
@@ -383,7 +402,10 @@ func (c *Client) send(ctx context.Context, method string, acc access, path strin
 		return nil, nil, err
 	}
 	defer resp.Body.Close()
-	out, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	out, err := readBounded(resp.Body, maxReplyBytes)
+	if errors.Is(err, ErrReplyTooLarge) {
+		return resp, nil, fmt.Errorf("hass: %s %s: %w", method, path, err)
+	}
 	return resp, out, err
 }
 
@@ -699,7 +721,10 @@ func (c *Client) fetchURL(ctx context.Context, url string, hdr http.Header) (*ht
 		return nil, nil, "", fmt.Errorf("hass: GET %s: %w", withoutLogin(url), err)
 	}
 	defer resp.Body.Close()
-	out, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	out, err := readBounded(resp.Body, maxReplyBytes)
+	if errors.Is(err, ErrReplyTooLarge) {
+		return nil, nil, "", fmt.Errorf("hass: GET %s: %w", withoutLogin(url), err)
+	}
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -843,32 +868,48 @@ func (c *Client) Entities(domain string) ([]Entity, error) {
 	return list, nil
 }
 
-// stateRow is an entity's id and the attributes of it a caller reads.
+// stateRow is an entity's id, state and the attributes of it a caller reads.
 type stateRow struct {
 	EntityID   string         `json:"entity_id"`
+	State      string         `json:"state"`
 	Attributes map[string]any `json:"attributes"`
 }
 
 var domainForm = regexp.MustCompile(`^[a-z0-9_]+$`)
 
+// DomainStates lists the entities of a domain with their state and the named attributes. Like
+// Entities, it falls back to a websocket template when /api/states fails, exceeds maxReplyBytes,
+// or returns unreadable JSON.
+func (c *Client) DomainStates(domain string, attrs ...string) ([]LiveEntity, error) {
+	rows, err := c.domainStates(domain, attrs...)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]LiveEntity, len(rows))
+	for i, r := range rows {
+		out[i] = LiveEntity{ID: r.EntityID, State: r.State, Attrs: r.Attributes}
+	}
+	return out, nil
+}
+
 // domainStates lists the entities of a domain with their attributes. It reads /api/states, and when
 // Home Assistant fails that (a 500, which one integration's state it cannot put into JSON causes for the
-// whole list, #985), it asks the websocket to render the domain's entities with only the attributes
-// named, so one broken entity elsewhere doesn't leave the device without its weather sources or players.
+// whole list, #985, or a reply cut off past maxReplyBytes on a large installation), it asks the
+// websocket to render the domain's entities with only the attributes named, so one broken entity or a
+// large state list doesn't leave the device without its weather sources or players.
 func (c *Client) domainStates(domain string, attrs ...string) ([]stateRow, error) {
 	var states []stateRow
 	out, err := c.do("GET", "/api/states", nil)
 	if err == nil {
-		if err := json.Unmarshal(out, &states); err != nil {
-			return nil, err
-		}
-		var mine []stateRow
-		for _, s := range states {
-			if strings.HasPrefix(s.EntityID, domain+".") {
-				mine = append(mine, s)
+		if err = json.Unmarshal(out, &states); err == nil {
+			var mine []stateRow
+			for _, s := range states {
+				if strings.HasPrefix(s.EntityID, domain+".") {
+					mine = append(mine, s)
+				}
 			}
+			return mine, nil
 		}
-		return mine, nil
 	}
 	if !domainForm.MatchString(domain) || errors.Is(err, ErrNotFound) {
 		return nil, err
@@ -889,16 +930,23 @@ func (c *Client) domainStates(domain string, attrs ...string) ([]stateRow, error
 	return mine, nil
 }
 
-// domainTemplate renders a domain's entities as a JSON list of {entity_id, attributes}, the attributes
-// limited to attrs, each a string or null.
+// domainTemplate renders a domain's entities as a JSON list of {entity_id, state, attributes}, the
+// attributes limited to attrs. Basic JSON scalars (numbers, booleans, strings) and sequences of
+// strings keep their types; anything else is turned into a string so an unserializable attribute
+// cannot break tojson (#985).
 func domainTemplate(domain string, attrs []string) string {
 	var b strings.Builder
-	b.WriteString("[{% for s in states." + domain + " %}{{ {\"entity_id\": s.entity_id, \"attributes\": {")
+	b.WriteString("[{% for s in states." + domain + " %}")
+	for i, a := range attrs {
+		fmt.Fprintf(&b, "{%% set v%d = s.attributes.get(%q) %%}", i, a)
+	}
+	b.WriteString("{{ {\"entity_id\": s.entity_id, \"state\": s.state | string, \"attributes\": {")
 	for i, a := range attrs {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		fmt.Fprintf(&b, "\"%s\": (s.attributes.get(\"%s\") | string) if s.attributes.get(\"%s\") is not none else none", a, a, a)
+		fmt.Fprintf(&b, "%q: none if v%d is none else (v%d if (v%d is number or v%d is boolean or v%d is string) else (v%d | map('string') | list if v%d is sequence else v%d | string))",
+			a, i, i, i, i, i, i, i, i)
 	}
 	b.WriteString("}} | tojson }}{{ \",\" if not loop.last }}{% endfor %}]")
 	return b.String()

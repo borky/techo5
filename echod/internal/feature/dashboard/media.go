@@ -5,7 +5,6 @@ package dashboard
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -208,25 +207,12 @@ func groupable(target string, players []player) []Speaker {
 	return out
 }
 
-// allStates is every entity's state, as Home Assistant has it now.
+// allStates is every media player's state, as Home Assistant has it now. Using DomainStates avoids
+// failing on large Home Assistant installs where /api/states exceeds the REST reply cap or errors.
 func allStates() ([]hass.LiveEntity, error) {
-	b, err := hass.Get().Fetch("/api/states")
-	if err != nil {
-		return nil, err
-	}
-	var raw []struct {
-		ID    string         `json:"entity_id"`
-		State string         `json:"state"`
-		Attrs map[string]any `json:"attributes"`
-	}
-	if err := json.Unmarshal(b, &raw); err != nil {
-		return nil, fmt.Errorf("reading Home Assistant's states: %w", err)
-	}
-	states := make([]hass.LiveEntity, len(raw))
-	for i, r := range raw {
-		states[i] = hass.LiveEntity{ID: r.ID, State: r.State, Attrs: r.Attrs}
-	}
-	return states, nil
+	return hass.Get().DomainStates("media_player",
+		"friendly_name", "mass_player_type", "supported_features",
+		"group_members", "media_title", "media_artist", "volume_level")
 }
 
 // A tile's play or pause, next and back, on a player Music Assistant also plays to under its own
