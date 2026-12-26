@@ -175,7 +175,7 @@ func TestOAuthDeviceFlowAndTokenRefresh(t *testing.T) {
 		case "/tv":
 			fmt.Fprint(w, `<html><head><script id="base-js" src="/s/tv-base"></script></head></html>`)
 		case "/s/tv-base":
-			fmt.Fprint(w, `var data = {clientId:"tv-client-id",secret:"tv-client-secret",page:"ad"};`)
+			fmt.Fprint(w, `var data = {clientId:"tv-client-id",secret:"tv-test-s",page:"ad"};`)
 		case "/o/oauth2/device/code":
 			var req struct {
 				ClientID string `json:"client_id"`
@@ -230,7 +230,7 @@ func TestOAuthDeviceFlowAndTokenRefresh(t *testing.T) {
 
 	// The TV client is discovered from youtube.com/tv's base-js bundle.
 	id, secret, err := discoverTVClient(ctx)
-	if err != nil || id != "tv-client-id" || secret != "tv-client-secret" {
+	if err != nil || id != "tv-client-id" || secret != "tv-test-s" {
 		t.Fatalf("discoverTVClient = %q, %q, %v", id, secret, err)
 	}
 
@@ -498,8 +498,8 @@ const accountsListTVHTML5 = `{
       "serviceEndpoint": {"selectActiveIdentityEndpoint": {"supportedTokens": [
          {"personaIdToken": {"personaIdToken": "child-persona-token"}}]}}}},
    {"accountItem": {
-      "accountName": {"simpleText": "Borky"},
-      "accountByline": {"simpleText": "@borky"},
+      "accountName": {"simpleText": "Alex Rivera"},
+      "accountByline": {"simpleText": "@alexrivera"},
       "accountPhoto": {"sources": [{"url": "https://avatar/core", "width": 400}]},
       "serviceEndpoint": {"selectActiveIdentityEndpoint": {"supportedTokens": [
          {"datasyncIdToken": {"datasyncIdToken": "108765432109876543210||"}}]}}}}
@@ -570,8 +570,8 @@ func TestAccountsListParsingAndBackfill(t *testing.T) {
 	gotList, gotMenu := listCalls, menuCalls
 	gotAuth, gotClientName, gotBody := lastAuth, lastClientName, lastListBody
 	mu.Unlock()
-	if name != "Borky" || handle != "@borky" || avatar != "https://avatar/core" || gaia != "108765432109876543210" {
-		t.Errorf("fetchAccountInfo = %q, %q, %q, %q; want the core account Borky, @borky, "+
+	if name != "Alex Rivera" || handle != "@alexrivera" || avatar != "https://avatar/core" || gaia != "108765432109876543210" {
+		t.Errorf("fetchAccountInfo = %q, %q, %q, %q; want the core account Alex Rivera, @alexrivera, "+
 			"https://avatar/core and 108765432109876543210 (the personaIdToken child skipped)",
 			name, handle, avatar, gaia)
 	}
@@ -669,11 +669,11 @@ func TestAccountsListParsingAndBackfill(t *testing.T) {
 	if len(profiles) != 1 {
 		t.Fatalf("profiles = %+v, want the one seeded", profiles)
 	}
-	if profiles[0].Name != "Borky" {
-		t.Errorf("backfilled name = %q, want Borky", profiles[0].Name)
+	if profiles[0].Name != "Alex Rivera" {
+		t.Errorf("backfilled name = %q, want Alex Rivera", profiles[0].Name)
 	}
-	if profiles[0].Handle != "@borky" || profiles[0].AvatarURL != "https://avatar/core" {
-		t.Errorf("backfilled profile = %+v, want handle @borky and avatar https://avatar/core", profiles[0])
+	if profiles[0].Handle != "@alexrivera" || profiles[0].AvatarURL != "https://avatar/core" {
+		t.Errorf("backfilled profile = %+v, want handle @alexrivera and avatar https://avatar/core", profiles[0])
 	}
 	f.mu.Lock()
 	savedGaia := f.state.Profiles[0].GaiaID
@@ -684,9 +684,9 @@ func TestAccountsListParsingAndBackfill(t *testing.T) {
 
 	// ... and on disk, so the next boot does not have to do it again.
 	onDisk := loadState()
-	if len(onDisk.Profiles) != 1 || onDisk.Profiles[0].Name != "Borky" ||
+	if len(onDisk.Profiles) != 1 || onDisk.Profiles[0].Name != "Alex Rivera" ||
 		onDisk.Profiles[0].GaiaID != "108765432109876543210" || onDisk.Profiles[0].RefreshToken != "rt-1" {
-		t.Errorf("ytapp.json after backfill = %+v, want Borky with the GaiaID and the refresh token kept", onDisk.Profiles)
+		t.Errorf("ytapp.json after backfill = %+v, want Alex Rivera with the GaiaID and the refresh token kept", onDisk.Profiles)
 	}
 
 	if changes.Load() == 0 {
