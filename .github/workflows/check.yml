@@ -1,7 +1,7 @@
 # Every push to main and every pull request: echod builds, vets and tests for each device's tags
-# (including arm64 targets and ARM/ARM64 assembly tests), and the tools and installer tests pass.
-# A commit once left a new file behind (mgmt.go, #183) and main did not build for hours while every
-# test on the working copy that still had it passed.
+# (including arm64 targets, ARM/ARM64 assembly and seccomp tests), and the tools and installer tests
+# pass. A commit once left a new file behind (mgmt.go, #183) and main did not build for hours while
+# every test on the working copy that still had it passed.
 name: check
 
 on:
@@ -15,6 +15,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -31,6 +32,7 @@ jobs:
             go build -tags "$tags" ./...
             go vet -tags "$tags" ./...
             GOOS=linux GOARCH=arm GOARM=7 go build -tags "$tags" ./...
+            GOOS=linux GOARCH=arm GOARM=7 go vet -tags "$tags" ./...
           done
           # Shipped 64-bit targets (Dot 4 on Linux 6.18 and Echo Pop).
           for tags in dot,cannoli,brownie dot,cannoli,churro; do
@@ -49,6 +51,7 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -85,6 +88,7 @@ jobs:
 
   arm-asm:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -93,21 +97,27 @@ jobs:
           go-version: '1.27'
           cache-dependency-path: echod/go.sum
 
-      - name: Native arm64 assembly tests
+      - name: Native arm64 assembly and seccomp tests
         working-directory: echod
-        run: go test -v ./internal/lib/vec/... ./internal/lib/memx/... ./internal/lib/picscale/...
+        run: go test -v ./internal/lib/vec/... ./internal/lib/memx/... ./internal/lib/picscale/... ./internal/feature/vendorwake/sandbox/...
 
-      - name: ARMv7 assembly tests under qemu-arm
+      - name: ARMv7 assembly and seccomp tests under qemu-arm
         working-directory: echod
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-user
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go test -exec qemu-arm -v ./internal/lib/vec/... ./internal/lib/memx/... ./internal/lib/picscale/...
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go test -exec qemu-arm -v ./internal/lib/vec/... ./internal/lib/memx/... ./internal/lib/picscale/... ./internal/feature/vendorwake/sandbox/...
 
   tools:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install host tools for rootfs and DTB tests
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends device-tree-compiler busybox-static
 
       - name: Installer and image tests
         run: |
@@ -152,3 +162,23 @@ jobs:
           python3 -B tools/test_thinksmart_firmware.py
           python3 -B tools/test_thinksmart_release.py
           python3 -B tools/test_sparrow.py
+
+  # Rollup job keeping the historical "check" status name intact for branch protection.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [build, test, arm-asm, tools]
+    if: always()
+    steps:
+      - name: Verify required jobs passed
+        run: |
+          for r in \
+            "${{ needs.build.result }}" \
+            "${{ needs.test.result }}" \
+            "${{ needs.arm-asm.result }}" \
+            "${{ needs.tools.result }}"; do
+            if [ "$r" != "success" ]; then
+              echo "A required check job did not succeed (result: $r)" >&2
+              exit 1
+            fi
+          done
