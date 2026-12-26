@@ -92,6 +92,15 @@ func (ds *gpuDashState) weatherItemsFor(gen uint64, fx skyFx, picW, picH, screen
 	return items
 }
 
+func (g *gpuUIState) releaseDashPicOverlay(dev interface{ ReleaseFXTexture(uint32) }) {
+	if g.texOwner[fxSlotDrawer] == fxOwnerDash {
+		if dev != nil {
+			g.releaseOwned(dev, fxSlotDrawer, fxOwnerDash)
+		}
+		g.dash.picOvGen, g.dash.picOvKey = 0, ""
+	}
+}
+
 func (g *gpuUIState) resetDash(dev interface{ ReleaseFXTexture(uint32) }) {
 	d := &g.dash
 	d.slideStart = time.Time{}
@@ -177,11 +186,14 @@ func (d *Display) tryGPULoneWeatherPicture(s scene, now time.Time, gen uint64, v
 	}
 
 	// Base t0 (hole-punched): dashboard backdrop + plain scaled picture.
+	// lonePicRef pins p.Image alive so GC cannot recycle its address; omit v.Version so entity
+	// state updates that only affect elements (t1) never redo CatmullRom scaling or upload t0.
+	d.gpuUI.releaseDashPicOverlay(d.dev)
 	sk := skin()
 	pack := skinPackOf(sk)
 	b := p.Image.Bounds()
-	bgKey := fmt.Sprintf("lonepic|%d|%p|%d,%d,%d,%d|%v|%v|%v|%v|%p|%dx%d|%s|%p",
-		v.Version, p.Image, b.Min.X, b.Min.Y, b.Max.X, b.Max.Y, pic,
+	bgKey := fmt.Sprintf("lonepic|%p|%d,%d,%d,%d|%v|%v|%v|%v|%p|%dx%d|%s|%p",
+		p.Image, b.Min.X, b.Min.Y, b.Max.X, b.Max.Y, pic,
 		pal.bg, dark(), v.Theme, s.slideshow, r.w, r.h, sk, pack)
 	if ds.lonePicGen != gen || ds.lonePicRef != p.Image || ds.lonePicBgKey != bgKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerDash {
 		var btop int
@@ -452,6 +464,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		}
 		totalH := most + gap
 		if totalH <= r.h && !(gpuPicWx && len(wxPics) > 0) {
+			d.gpuUI.releaseDashPicOverlay(d.dev)
 			ds.refusedKey = measureStr
 			ds.refusedGen = gen
 			return 0, false
@@ -709,9 +722,8 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 				float32(fxQuadFlagScroll), 1, 0, 0,
 			}}
 			baseTop = max(baseTop, ds.picOvTop)
-		} else if d.gpuUI.texOwner[fxSlotDrawer] == fxOwnerDash {
-			d.gpuUI.releaseOwned(d.dev, fxSlotDrawer, fxOwnerDash)
-			ds.picOvGen, ds.picOvKey = 0, ""
+		} else {
+			d.gpuUI.releaseDashPicOverlay(d.dev)
 		}
 		extraModeB = dashExtraModeB{
 			handle:    !s.dashHide,
@@ -729,10 +741,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		snapSrc = ""
 	} else {
 		// Release any leftover t4 picture overlay once no weather picture is visible.
-		if d.gpuUI.texOwner[fxSlotDrawer] == fxOwnerDash {
-			d.gpuUI.releaseOwned(d.dev, fxSlotDrawer, fxOwnerDash)
-			ds.picOvGen, ds.picOvKey = 0, ""
-		}
+		d.gpuUI.releaseDashPicOverlay(d.dev)
 		// Standard dashboard: Set 2 SDF shapes for left-edge handle + optional press highlight.
 		if !s.dashHide {
 			hx, hy, half := r.s(dashHandleIn), r.h/2, r.s(dashHandleLong)/2

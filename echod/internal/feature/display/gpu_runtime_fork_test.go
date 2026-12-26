@@ -871,6 +871,13 @@ func TestSpecializedV2ShadersCompileOnLLVMPipe(t *testing.T) {
 	if _, ok := disp.tryGPUDashboard(multiS, now, false); !ok {
 		t.Fatal("re-rendering multi-card weather dashboard failed")
 	}
+	if err := sdev.Settle(); err != nil {
+		t.Fatalf("sdev.Settle before clock snow: %v", err)
+	}
+	// Zero fb0 so earlier dashboard pages cannot satisfy the pixel check.
+	if err := os.WriteFile(fbPath, make([]byte, pw*ph*4*3), 0o600); err != nil {
+		t.Fatalf("zero fb0: %v", err)
+	}
 	disp.r.skyKept = true
 	disp.r.skyUnder = image.NewRGBA(image.Rect(0, 0, pw, ph))
 	for i := 3; i < len(disp.r.skyUnder.Pix); i += 4 {
@@ -887,14 +894,25 @@ func TestSpecializedV2ShadersCompileOnLLVMPipe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read fb0 after snow: %v", err)
 	}
-	// Check the top 16 px strip (above multiS's "Outside" heading & picture rect) across all 3 fb pages
-	// for snow pixels — a leaked clip rect from multiS would leave y=0..15 completely black.
+	// Panel is rotated (panelW=ph=120, panelH=pw=160): canvas (cx, cy) maps to panel
+	// (px=panelW-1-cy, py=cx). Check canvas y=0..minY-1 (strictly above multiS's weather picture
+	// clip rect) across the freshly rendered framebuffer page.
+	if len(disp.gpuUI.dash.weatherPics) != 1 {
+		t.Fatalf("expected 1 measured weather pic, got %d", len(disp.gpuUI.dash.weatherPics))
+	}
+	picMinY := disp.gpuUI.dash.weatherPics[0].pic.Min.Y
+	if picMinY < 8 {
+		t.Fatalf("expected weather pic below top heading (minY=%d)", picMinY)
+	}
+	panelW := ph
 	foundTopSnow := false
 	for page := 0; page < 3 && !foundTopSnow; page++ {
 		base := page * pageBytes
-		for y := 0; y < 16 && !foundTopSnow; y++ {
-			for x := 0; x < pw; x++ {
-				off := base + (y*pw+x)*4
+		for cy := 0; cy < picMinY && !foundTopSnow; cy++ {
+			px := panelW - 1 - cy
+			for cx := 0; cx < pw; cx++ {
+				py := cx
+				off := base + (py*panelW+px)*4
 				if off+3 < len(fbSnow) && (fbSnow[off] > 20 || fbSnow[off+1] > 20 || fbSnow[off+2] > 20) {
 					foundTopSnow = true
 					break
