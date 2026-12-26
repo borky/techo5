@@ -16,7 +16,7 @@ const (
 	melFMax   = 3800.0
 	melFloor  = float32(1e-10)
 	melTopDB  = float32(80)
-	melLog10E = float32(0.43429446) // exact float32(1/ln(10)) constant from melspectrogram.tflite
+	melLog10E = float32(0.43429446) // exact constant from melspectrogram.tflite (1 ULP below float32(1/ln(10)))
 )
 
 // melBand is one triangular mel filterbank row, stored only over its contiguous non-zero FFT bins.

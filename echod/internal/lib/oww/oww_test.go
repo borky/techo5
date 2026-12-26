@@ -60,6 +60,20 @@ func TestMelMatchesReferenceModel(t *testing.T) {
 			}
 			return out
 		}()},
+		{"impulse", func() []int16 {
+			out := make([]int16, n)
+			out[n/2] = 32767
+			return out
+		}()},
+		{"onset", func() []int16 {
+			// Half silence followed by a loud tone, exercising the 80 dB cross-frame dynamic range clip.
+			out := make([]int16, n)
+			for i := n / 2; i < n; i++ {
+				tm := float64(i) / SampleRate
+				out[i] = int16(24000 * math.Sin(2*math.Pi*1000*tm))
+			}
+			return out
+		}()},
 	}
 
 	var got []float32

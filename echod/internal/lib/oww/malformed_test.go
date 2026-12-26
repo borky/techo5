@@ -72,9 +72,8 @@ func TestLoadRefusesAMangledClassifier(t *testing.T) {
 	}
 }
 
-// The front end's own models are built the same way, and a graph a file made up has to be refused
-// there too rather than allocated. Both entry points into the interpreter are covered: the windowed
-// one the mel model uses and the streaming one the embedding model uses.
+// Both entry points into the interpreter are covered: the direct one classifiers use (exercised
+// here with the mel test fixture) and the streaming one the embedding model uses.
 func TestAMangledFrontEndModelIsRefused(t *testing.T) {
 	melFixture, err := os.ReadFile("assets/melspectrogram.tflite")
 	if err != nil {
