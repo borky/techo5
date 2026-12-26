@@ -118,7 +118,7 @@ func TestDomainStatesFallsBackWhenStatesReplyExceedsLimit(t *testing.T) {
 	t.Cleanup(func() { maxReplyBytes = saved })
 
 	big := `[{"entity_id":"sensor.pad","state":"` + strings.Repeat("x", 256) + `"}]`
-	render := `[{"entity_id":"media_player.den","state":"playing","attributes":{"friendly_name":"Den","supported_features":524288,"volume_level":0.4,"group_members":["media_player.den"]}}]`
+	render := `[{"entity_id":"media_player.den","state":"playing","attributes":{"friendly_name":"Den","mass_player_type":null,"supported_features":524288,"volume_level":0.4,"group_members":["media_player.den"]}}]`
 	srv, statesHits, wsHits := newFakeLargeStatesHA(t, big, render)
 	c := newClient(srv.URL, "user")
 
@@ -126,7 +126,7 @@ func TestDomainStatesFallsBackWhenStatesReplyExceedsLimit(t *testing.T) {
 		t.Fatalf("Fetch oversized err = %v, want ErrReplyTooLarge", err)
 	}
 
-	got, err := c.DomainStates("media_player", "friendly_name", "supported_features", "volume_level", "group_members")
+	got, err := c.DomainStates("media_player", "friendly_name", "mass_player_type", "supported_features", "volume_level", "group_members")
 	if err != nil {
 		t.Fatalf("DomainStates: %v", err)
 	}
@@ -136,8 +136,25 @@ func TestDomainStatesFallsBackWhenStatesReplyExceedsLimit(t *testing.T) {
 	if got[0].Attrs["friendly_name"] != "Den" || got[0].Attrs["volume_level"] != 0.4 {
 		t.Errorf("attrs = %+v", got[0].Attrs)
 	}
+	if _, hasNil := got[0].Attrs["mass_player_type"]; hasNil {
+		t.Errorf("nil attribute mass_player_type was kept: %+v", got[0].Attrs)
+	}
 	if *statesHits != 2 || *wsHits != 1 {
 		t.Errorf("statesHits=%d wsHits=%d, want 2 and 1", *statesHits, *wsHits)
+	}
+}
+
+// domainTemplate guards against Decimal (rejected by tojson) and NaN/Inf (rejected by encoding/json)
+// by checking integer and finite float explicitly rather than Jinja's broad "is number".
+func TestDomainTemplateGuardsNonJSONNumbers(t *testing.T) {
+	tmpl := domainTemplate("media_player", []string{"volume_level", "group_members"})
+	for _, want := range []string{`"state": s.state | string`, `is boolean`, `is integer`, `is float`, `(v0 - v0) == 0`, `is sequence`} {
+		if !strings.Contains(tmpl, want) {
+			t.Errorf("template missing %q: %s", want, tmpl)
+		}
+	}
+	if strings.Contains(tmpl, "is number") {
+		t.Errorf("template uses unsafe 'is number': %s", tmpl)
 	}
 }
 

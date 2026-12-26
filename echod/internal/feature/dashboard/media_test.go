@@ -100,6 +100,23 @@ func TestAPlayerHomeAssistantGroupsIsGroupedWithoutMusicAssistant(t *testing.T) 
 	if _, ok := haGroupable("media_player.tv", states); ok {
 		t.Error("a player that cannot be grouped was offered speakers")
 	}
+
+	// Template-shaped states carry nil for absent attributes; grouping must still see them as absent.
+	nilShaped := []hass.LiveEntity{
+		{ID: "media_player.living_room", State: "playing", Attrs: map[string]any{
+			"friendly_name": "Living Room", "supported_features": 8319551.0,
+			"group_members": []any{"media_player.living_room"}, "mass_player_type": nil}},
+		{ID: "media_player.bedroom", State: "paused", Attrs: map[string]any{
+			"friendly_name": "Bedroom", "supported_features": 8319551.0,
+			"group_members": []any{"media_player.bedroom"}, "mass_player_type": nil}},
+		{ID: "media_player.tv", State: "on", Attrs: map[string]any{
+			"friendly_name": "TV", "supported_features": 8319551.0,
+			"group_members": nil, "mass_player_type": nil}},
+	}
+	gotNil, okNil := haGroupable("media_player.living_room", nilShaped)
+	if !okNil || !reflect.DeepEqual(gotNil, []Speaker{{Entity: "media_player.bedroom", Name: "Bedroom"}}) {
+		t.Errorf("nil-shaped speakers %+v (%v), want bedroom only", gotNil, okNil)
+	}
 }
 
 // A Sonos that Music Assistant also plays to is grouped through Music Assistant while Music Assistant

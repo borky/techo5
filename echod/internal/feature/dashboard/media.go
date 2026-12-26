@@ -366,9 +366,9 @@ func listsFor(entity, name string, states []hass.LiveEntity) MediaLists {
 func haGroupable(entity string, states []hass.LiveEntity) ([]Speaker, bool) {
 	groups := func(e hass.LiveEntity) bool {
 		n, _ := e.Attrs["supported_features"].(float64)
-		_, says := e.Attrs["group_members"]
-		_, ma := e.Attrs["mass_player_type"]
-		return strings.HasPrefix(e.ID, "media_player.") && says && !ma && int(n)&groupingFeature != 0
+		_, says := e.Attrs["group_members"].([]any)
+		mass, _ := e.Attrs["mass_player_type"].(string)
+		return strings.HasPrefix(e.ID, "media_player.") && says && mass == "" && int(n)&groupingFeature != 0
 	}
 	found := false
 	var out []Speaker

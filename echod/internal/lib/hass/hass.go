@@ -894,7 +894,7 @@ func (c *Client) DomainStates(domain string, attrs ...string) ([]LiveEntity, err
 
 // domainStates lists the entities of a domain with their attributes. It reads /api/states, and when
 // Home Assistant fails that (a 500, which one integration's state it cannot put into JSON causes for the
-// whole list, #985, or a reply cut off past maxReplyBytes on a large installation), it asks the
+// whole list, #985, or a reply refused past maxReplyBytes on a large installation), it asks the
 // websocket to render the domain's entities with only the attributes named, so one broken entity or a
 // large state list doesn't leave the device without its weather sources or players.
 func (c *Client) domainStates(domain string, attrs ...string) ([]stateRow, error) {
@@ -918,22 +918,31 @@ func (c *Client) domainStates(domain string, attrs ...string) ([]stateRow, error
 	if rerr != nil {
 		return nil, fmt.Errorf("%w (and by template: %v)", err, rerr)
 	}
-	if jerr := json.Unmarshal([]byte(rendered), &states); jerr != nil {
+	var renderedStates []stateRow
+	if jerr := json.Unmarshal([]byte(rendered), &renderedStates); jerr != nil {
 		return nil, fmt.Errorf("%w (and by template: %v)", err, jerr)
 	}
 	var mine []stateRow
-	for _, s := range states {
-		if strings.HasPrefix(s.EntityID, domain+".") {
-			mine = append(mine, s)
+	for _, s := range renderedStates {
+		if !strings.HasPrefix(s.EntityID, domain+".") {
+			continue
 		}
+		// Template output writes null for missing attributes; strip nil values so callers that test
+		// map key presence see the same shape as /api/states.
+		for k, v := range s.Attributes {
+			if v == nil {
+				delete(s.Attributes, k)
+			}
+		}
+		mine = append(mine, s)
 	}
 	return mine, nil
 }
 
 // domainTemplate renders a domain's entities as a JSON list of {entity_id, state, attributes}, the
-// attributes limited to attrs. Basic JSON scalars (numbers, booleans, strings) and sequences of
-// strings keep their types; anything else is turned into a string so an unserializable attribute
-// cannot break tojson (#985).
+// attributes limited to attrs. Finite JSON scalars (booleans, integers, finite floats, strings) and
+// sequences of strings keep their types; anything else (including Decimal, NaN, Inf, or custom
+// objects) is turned into a string so an unserializable attribute cannot break tojson (#985).
 func domainTemplate(domain string, attrs []string) string {
 	var b strings.Builder
 	b.WriteString("[{% for s in states." + domain + " %}")
@@ -945,8 +954,8 @@ func domainTemplate(domain string, attrs []string) string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		fmt.Fprintf(&b, "%q: none if v%d is none else (v%d if (v%d is number or v%d is boolean or v%d is string) else (v%d | map('string') | list if v%d is sequence else v%d | string))",
-			a, i, i, i, i, i, i, i, i)
+		fmt.Fprintf(&b, "%q: none if v%d is none else (v%d if (v%d is boolean or v%d is integer or (v%d is float and (v%d - v%d) == 0) or v%d is string) else (v%d | map('string') | list if v%d is sequence else v%d | string))",
+			a, i, i, i, i, i, i, i, i, i, i, i)
 	}
 	b.WriteString("}} | tojson }}{{ \",\" if not loop.last }}{% endfor %}]")
 	return b.String()
