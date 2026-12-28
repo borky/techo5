@@ -18,6 +18,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/screen"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/dashdoc"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
@@ -679,6 +680,63 @@ func TestGPUBoardSurfaceShaderCompileAndPresent(t *testing.T) {
 		}
 		if bestAllocs > 8 {
 			t.Fatalf("blurQuarterRes allocated %v objects, want <=8", bestAllocs)
+		}
+
+		// 8. Regression: leaving an add-on page directly onto a GPU-rendered Local Dashboard MUST
+		// clear stale r.addon.pageAt/cardAt/faceAt (and deck/video/yt/camera zones) so Display.gesture
+		// never hijacks dashboard taps/swipes into addonGesture.
+		r.zmu.Lock()
+		r.addon.pageAt.id = "techo5-browser"
+		r.addon.pageAt.held = false
+		r.addon.cardAt.id = "weather-card"
+		r.addon.faceAt.id = "clock-face"
+		r.deckZones = []image.Rectangle{image.Rect(0, 0, 50, 50)}
+		r.deckClose = image.Rect(0, 0, 40, 40)
+		r.videoZones = []videoZone{{r: image.Rect(0, 0, 50, 50)}}
+		r.ytZones = ytAppZones{zones: []ytZone{{r: image.Rect(0, 0, 40, 40), kind: "close"}}}
+		r.zmu.Unlock()
+		r.drawnSound = image.Rect(0, 0, 40, 40)
+		r.publishCameraTaps()
+		d.gpuUI.cam.ovKey = "cam-ov-1"
+		d.gpuUI.cam.nv12OverKey = "cam-nv12-1"
+		if !d.addonPageShowing() {
+			t.Fatal("expected seeded addon.pageAt.id to report addonPageShowing=true")
+		}
+		if _, ok := d.tryGPUUI(mSc, idleNow); !ok {
+			t.Fatal("tryGPUUI on Local Dashboard failed")
+		}
+		if d.gpuUI.cam.ovKey != "" || d.gpuUI.cam.nv12OverKey != "" {
+			t.Fatalf("tryGPUUI left stale camera overlay keys set: ov=%q nv12=%q", d.gpuUI.cam.ovKey, d.gpuUI.cam.nv12OverKey)
+		}
+		if d.addonPageShowing() {
+			t.Fatal("tryGPUUI left stale addon.pageAt.id set after leaving add-on page for Local Dashboard")
+		}
+		r.zmu.Lock()
+		stale := r.addon.cardAt.id != "" || r.addon.faceAt.id != "" || len(r.deckZones) != 0 ||
+			!r.deckClose.Empty() || len(r.videoZones) != 0 || len(r.ytZones.zones) != 0
+		r.zmu.Unlock()
+		if stale {
+			t.Fatal("tryGPUUI left stale non-overlay page zones set")
+		}
+		if r.cameraSoundTapped(image.Pt(10, 10)) {
+			t.Fatal("tryGPUUI left stale camera sound tap zone set")
+		}
+		useConfig(t, filepath.Join(t.TempDir(), "state.json"))
+		if err := config.Set().Dashboard().Mode(config.DashboardDrawn); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.Set().Dashboard().Path("local:" + mDoc.Path()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			dashboard.Get().ClearOverride()
+			dashboard.Get().CloseDrawn()
+			_ = config.Set().Dashboard().Mode(config.DashboardOff)
+		})
+		d.on, d.dash, d.dashShowing = true, true, true
+		d.gesture(touch.Gesture{Kind: touch.Tap, X: r.s(8), Y: dh / 2})
+		if d.dash {
+			t.Fatal("tap on dashboard handle after leaving add-on page did not close Local Dashboard")
 		}
 	})
 }

@@ -38,6 +38,7 @@ const (
 	edgeTop
 	edgeRight
 	edgeTimers // not an edge: the running timers' chip over the page (dash_timers.go), which is not the page's
+	edgeDone   // an edge swipe already fired mid-drag; swallow trailing Drag/Release from this finger
 )
 
 // dashForgotten is whether a dashboard opened by hand and last touched at touched has been left long
@@ -397,12 +398,23 @@ func (d *Display) dashGesture(g touch.Gesture) {
 		// side is not opening the drawer.
 		edge = min(edge, d.r.margin)
 		// The music library's page reaches nearly to the edges, and a key or a picture there is its.
-		onTile := !streamed && (d.tileAt(g.X, g.Y) != nil || d.libraryUp())
+		hitTile := (*dashTile)(nil)
+		if !streamed {
+			hitTile = d.tileAt(g.X, g.Y)
+		}
+		onTile := !streamed && (hitTile != nil || d.libraryUp())
 		// Right at a side edge the finger is pulling the page even over a tile that reaches there (a
 		// tile laid out to fill the panel does): the strip beside the tiles was otherwise 2.5 mm of a
 		// Show 5, and none of a full page. Not under a sheet, whose page is not going anywhere.
+		localBoard := !streamed && !tess && boards.IsLocalPath(f.ActivePath())
 		bezel := d.r.s(dashBezel)
-		sheetUp := d.colorOpen() || d.libraryUp()
+		if localBoard && hitTile != nil && hitTile.adjust != nil {
+			// Local Dashboards default to 8 px side margins; widen the bezel override only over
+			// horizontal-slider cards (non-slider cards already support edge swipes via
+			// drawnEdgeSwipeLocked without blocking vertical scrolling near the edges).
+			bezel = d.r.s(dashHandleTap)
+		}
+		sheetUp := d.colorOpen() || d.libraryUp() || (localBoard && boardPopupVisible(time.Now()))
 		switch {
 		case editing:
 			// Never trigger edge swipes while editing a local dashboard in place.
@@ -445,9 +457,35 @@ func (d *Display) dashGesture(g touch.Gesture) {
 		}
 	case touch.Drag:
 		d.mu.Lock()
-		from := d.dashEdge
+		from, start := d.dashEdge, d.dashEdgeAt
 		d.mu.Unlock()
 		if from != edgeNone {
+			// Fire left/right edge swipes on Local Dashboards as soon as clear horizontal travel
+			// crosses the threshold (matching the clock's mid-swipe feel in gpu_edge_fork.go).
+			if !streamed && !tess && boards.IsLocalPath(f.ActivePath()) {
+				far := d.r.s(80)
+				dx, dy := g.X-start.X, g.Y-start.Y
+				switch from {
+				case edgeLeft:
+					if dx > far && dx > 2*abs(dy) {
+						d.armEdgeSwallow()
+						d.leaveDashboard()
+						d.mu.Lock()
+						d.dashEdge = edgeDone
+						d.dropPressLocked()
+						d.mu.Unlock()
+					}
+				case edgeRight:
+					if -dx > far && -dx > 2*abs(dy) {
+						d.armEdgeSwallow()
+						d.openDrawerOver()
+						d.mu.Lock()
+						d.dashEdge = edgeDone
+						d.dropPressLocked()
+						d.mu.Unlock()
+					}
+				}
+			}
 			return
 		}
 		switch {
@@ -532,6 +570,48 @@ func (d *Display) openDrawerOver() {
 	d.openDrawer(tab)
 }
 
+// drawnEdgeSwipeLocked checks whether an undecided horizontal drag on a Local Dashboard started
+// inside the left/right edge band on a non-slider card (or gap) and crossed the swipe threshold
+// cleanly. Called with d.mu held; returns edgeLeft, edgeRight, or edgeNone.
+func (d *Display) drawnEdgeSwipeLocked(dr drawnDrag, dx, dy int) int {
+	if !dr.down || dr.held || dr.onSheet || dashboard.Get().ActiveMode() != config.DashboardDrawn ||
+		!boards.IsLocalPath(dashboard.Get().ActivePath()) || boardPopupVisible(time.Now()) {
+		return edgeNone
+	}
+	edge := min(d.r.drawerEdge(), d.r.s(80))
+	far := d.r.s(80)
+	act := edgeNone
+	switch {
+	case dr.at.X < edge && dx > far && dx > 2*abs(dy):
+		act = edgeLeft
+	case dr.at.X >= d.r.w-edge && -dx > far && -dx > 2*abs(dy):
+		act = edgeRight
+	}
+	if act != edgeNone {
+		d.dashEdge = edgeDone
+		d.dashDrag = drawnDrag{}
+		d.dropPressLocked()
+	}
+	return act
+}
+
+func (d *Display) finishDrawnEdgeSwipe(act int) {
+	switch act {
+	case edgeLeft:
+		d.armEdgeSwallow()
+		d.leaveDashboard()
+		d.mu.Lock()
+		d.dashEdge = edgeDone
+		d.mu.Unlock()
+	case edgeRight:
+		d.armEdgeSwallow()
+		d.openDrawerOver()
+		d.mu.Lock()
+		d.dashEdge = edgeDone
+		d.mu.Unlock()
+	}
+}
+
 // The dashboard's handle: a short bar at the middle of the left edge, which is where a finger pulls the
 // page away to the right, and is itself a way back to the clock when tapped. Without it nothing on a
 // dashboard said how to leave it, and a panel with no microphone cannot be told to.
@@ -582,6 +662,12 @@ func (d *Display) handleTapped(x, y int, streamed bool) bool {
 	}
 	if streamed {
 		return x < d.r.s(dashHandleTap)/2
+	}
+	if dashboard.Get().ActiveMode() == config.DashboardDrawn && boards.IsLocalPath(dashboard.Get().ActivePath()) {
+		// Local Dashboard cards start at the 8 px view margin (or a left dock) directly behind the
+		// visible handle. When the handle is shown and no More-Info popup is open, tapping the
+		// handle closes the dashboard instead of activating the card behind it.
+		return !boardPopupVisible(time.Now())
 	}
 	return d.tileAt(x, y) == nil
 }

@@ -344,7 +344,7 @@ func (d *Display) drawnMove(x, y int) {
 		}
 		return
 	}
-	defer d.mu.Unlock()
+	edgeAct := 0
 	if !dr.sliding && !dr.scrolling {
 		switch {
 		case abs(dx) > d.r.s(slideStart) && abs(dx) > abs(dy) && dr.tile != nil && dr.tile.adjust != nil:
@@ -353,6 +353,8 @@ func (d *Display) drawnMove(x, y int) {
 			dx = 0
 		case abs(dy) > d.r.s(slideStart):
 			dr.scrolling = true
+		default:
+			edgeAct = d.drawnEdgeSwipeLocked(*dr, dx, dy)
 		}
 		if dr.sliding || dr.scrolling {
 			// A hold that opened no sheet (one did, and this would be the sheet's) is a slide or a
@@ -361,15 +363,21 @@ func (d *Display) drawnMove(x, y int) {
 			d.dropPressLocked()
 		}
 	}
-	switch {
-	case dr.scrolling:
-		most := max(content-d.r.h, 0)
-		d.dashScroll = min(max(dr.startScroll-dy, 0), most)
-	case dr.sliding:
-		a := dr.tile.adjust
-		span := float64(dr.tile.r.Dx())
-		dr.value = a.Snap(a.Value + float64(dx)/span*(a.Max-a.Min))
-		d.dashAdjust = dashAdjusting{entity: a.Entity, value: dr.value}
+	if edgeAct == 0 {
+		switch {
+		case dr.scrolling:
+			most := max(content-d.r.h, 0)
+			d.dashScroll = min(max(dr.startScroll-dy, 0), most)
+		case dr.sliding:
+			a := dr.tile.adjust
+			span := float64(dr.tile.r.Dx())
+			dr.value = a.Snap(a.Value + float64(dx)/span*(a.Max-a.Min))
+			d.dashAdjust = dashAdjusting{entity: a.Entity, value: dr.value}
+		}
+	}
+	d.mu.Unlock()
+	if edgeAct != 0 {
+		d.finishDrawnEdgeSwipe(edgeAct)
 	}
 }
 

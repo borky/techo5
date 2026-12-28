@@ -694,6 +694,7 @@ func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rect
 
 func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, portalPill image.Rectangle, clearAlerts, ytappActive, appsActive, keepCanvasFresh bool) time.Duration {
 	r := d.r
+	r.clearStaleGPUPageZones(s)
 	if !prep.active {
 		r.clearGPUOverlaysEx(portalPill, clearAlerts, ytappActive)
 		r.appsDrawn.Store(appsActive)

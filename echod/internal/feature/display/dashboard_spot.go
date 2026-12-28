@@ -40,6 +40,9 @@ func spotDashForgotten(touched time.Time) bool {
 	return ok && time.Since(touched) > after
 }
 
+func (d *Display) drawnEdgeSwipeLocked(drawnDrag, int, int) int { return 0 }
+func (d *Display) finishDrawnEdgeSwipe(int)                     {}
+
 // toggleDashboard is the menu's Dashboard item: up if it is down, down if it is up. From a secondary
 // view opened by dashboard_show_view in another mode, leaving returns to the saved mode's dashboard
 // first, and a second pick goes back to the clock (#931).

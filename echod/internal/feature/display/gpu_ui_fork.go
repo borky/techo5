@@ -1260,10 +1260,48 @@ func (r *renderer) clearGPUOverlaysEx(portalPill image.Rectangle, clearAlerts, y
 	}
 }
 
+// clearStaleGPUPageZones mirrors the non-overlay page-zone clearing at the top of renderer.draw(s)
+// for frames presented on the GPU path (which bypasses renderer.draw). Without this, leaving a
+// CPU-drawn page (such as an add-on's page) directly onto a GPU-drawn page (e.g. Local Dashboard
+// or Glow clock) leaves r.addon.pageAt.id set and hijacks all subsequent taps/swipes into
+// addonGesture.
+func (r *renderer) clearStaleGPUPageZones(s scene) {
+	r.addonClear(s)
+	if s.ytapp == nil {
+		r.zmu.Lock()
+		r.ytZones = ytAppZones{}
+		r.zmu.Unlock()
+	}
+	if !s.showDeck {
+		r.zmu.Lock()
+		r.deckZones = nil
+		r.deckClose = image.Rectangle{}
+		r.zmu.Unlock()
+	}
+	if !s.showVideo {
+		r.zmu.Lock()
+		r.videoZones = nil
+		r.zmu.Unlock()
+	}
+	if !s.showCamera {
+		r.drawnSound, r.drawnTalk, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
+		r.publishCameraTaps()
+	}
+}
+
 // tryGPUUI accelerates Settings/Drawer scrolling, Drawer 60 fps slide-in, Drawn Dashboard
 // scrolling, Glow clock, Cue voice-turn light and Forecast weather animations on the GPU using
 // OP_FX_*. Returns (nextWait, true) when handled; false falls back cleanly to CPU.
-func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
+func (d *Display) tryGPUUI(s scene, now time.Time) (next time.Duration, ok bool) {
+	defer func() {
+		if ok && d.r != nil {
+			d.r.clearStaleGPUPageZones(s)
+			if !s.showCamera {
+				d.gpuUI.cam.ovKey = ""
+				d.gpuUI.cam.nv12OverKey = ""
+			}
+		}
+	}()
 	// Track drawer and dashboard open/close transitions before every early return (including shots
 	// and blockers) so a panel opened while blocked never replays a slide when the blocker clears.
 	openingDrawer := s.showDrawer && !d.gpuUI.drawerWasOpen

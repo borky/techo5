@@ -1289,10 +1289,17 @@ func TestLLVMPipeGPUYTAppOptionsFrostedAndScroll(t *testing.T) {
 	}
 	// Present once while typing (keyboard in t4) to verify S2: lastLive must drop t4 overlay quads
 	// so opening Options right after typing never flattens a ghost Options/KB card into t3.
+	// Also seed camera overlay keys to verify tryGPUUI clears them when YouTube returns before
+	// resetCamera (otherwise reopening a camera over YouTube can miss republishing its tap zones).
+	d.gpuUI.cam.ovKey = "cam-ov-yt"
+	d.gpuUI.cam.nv12OverKey = "cam-nv12-yt"
 	typingView := *gridView
 	typingView.typing = true
 	if _, ok := d.tryGPUUI(scene{now: now, phase: "idle", ytapp: &typingView}, now); !ok || d.gpuUI.prof.lastPath != "ytapp" {
 		t.Fatalf("GPU YouTube grid (typing) failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if d.gpuUI.cam.ovKey != "" || d.gpuUI.cam.nv12OverKey != "" {
+		t.Fatalf("tryGPUUI on ytapp left stale camera overlay keys: ov=%q nv12=%q", d.gpuUI.cam.ovKey, d.gpuUI.cam.nv12OverKey)
 	}
 	if len(d.gpuUI.lastLive.frame.set1Quads) != 0 {
 		t.Fatalf("lastLive retained %d t4 keyboard quads", len(d.gpuUI.lastLive.frame.set1Quads))
