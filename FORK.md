@@ -8,14 +8,7 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` includes upstream through `ec5fa8ea8` (`v1.6.90` at `6da9b78e6`, `spot-v1.4.90`,
-`dot-v1.0.118`, `panel-v0.1.516162` — Echo Show 8 1st gen (`crown`) optional Linux 6.18
-kernel/rootfs/installer, animated boot & DRM add-on loading mark, setup page Bass/Treble/Speaker EQ
-tone controls, Show 4.9 ALSA underrun-storm auto-recovery, 2 s V4L2 camera probe cache, Echo 4th gen
-Bluetooth/line-in/Zigbee radio, Spot Rooms menu-hide switch, Realtime default-model refusal
-fallback, and Immich large-library pagination — plus post-`v1.6.90` commits covering unified
-`speaker/volume_curve.go`, `cmp.Or` cleanup, 400 ms slideshow swipe fade, minimum brightness 1%
-clamp, AirPlay gap logging, and `echo-dot-assist` Amazon wake-word tar import).
+`develop` includes upstream through `17f9b6d2c` (`v1.6.90` at `6da9b78e6` plus post-release commits including crown 6.18 TPS65132 5.2 V/tablet-mode panel supply `7216bbac9`, Smart Display 7 `ivy` installer, Smart Clock Bluetooth updates, and HA 2026.12 realtime tool names).
 Stock volume curve, Residual echo suppressor and YouTube cast remain based on `243fb822` (with
 YouTube cast also updated on `develop`). Resources, the video stop fix and the Resources reconnect
 fix all come from upstream now.
@@ -37,6 +30,15 @@ Once upstream merges a pull request, `main` is fast-forwarded, the branch is del
 moves from "Waiting to go upstream" to "Merged upstream".
 
 ## Waiting to go upstream
+
+- **Crown 6.18 DSI continuous-clock burst porches** (`fix/crown-618-dsi-burst-porches`, ready for PR).
+  Adds crown-scoped kernel patch `0139` in `tools/linux/mt8163/kernel/patches/` so MT8163 burst-mode
+  panels running with continuous HS clock (`clk_lp_per_line_enable = 0`, such as
+  `jd936x_wxga_dsi_vdo_crown_st_inx`) preserve Amazon 4.9's full 4-byte-aligned `DSI_HSA_WC` /
+  `DSI_HBP_WC` / `DSI_HFP_WC` (`52/112/48` instead of `50/28/15` after per-line LP subtraction),
+  eliminating fast horizontal screen jitter. A/B tested on real Echo Show 8 1st gen (`pvt`,
+  `jd936x_wxga_dsi_vdo_crown_st_inx`) on Linux 6.18.56; verified with `test_recipe.py` C harness
+  against pristine `linux-6.18.56`.
 
 - **Remove unused `viper` dependency** (`fix/remove-viper`, not yet proposed). Removes `spf13/viper`,
   the unused `--config` flag, `initConfig()` in `echod/internal/cli/echod/root.go`, and nine
