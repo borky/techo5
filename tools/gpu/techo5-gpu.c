@@ -30,6 +30,7 @@
 #include <gbm.h>
 #include <linux/fb.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1030,6 +1031,7 @@ static GLuint panel_program(int frame, int over)
 }
 
 static int fb_start(void);
+static int fb_pan_wait(void);
 static void clock_up(void);
 static void clock_down(void);
 
@@ -1539,6 +1541,7 @@ static int display_open(struct req *r, int *fd, struct rep *out)
 		return err;
 	}
 	if (g.fb >= 0 && !g.fb_test) {
+		fb_pan_wait();
 		// echod may have shown pages of its own since this last did.
 		struct fb_var_screeninfo v;
 		if (!ioctl(g.fb, FBIOGET_VSCREENINFO, &v))
@@ -1642,8 +1645,15 @@ static int fb_show(void);
 // requests (non-ahead presents, lift redraws, video, handoffs) always wait for scanout completion.
 static int show_ex(int sync_wait)
 {
-	if (g.fb >= 0)
-		return fb_show();
+	if (g.fb >= 0) {
+		int err = fb_show();
+		if (sync_wait) {
+			int werr = fb_pan_wait();
+			if (!err)
+				err = werr;
+		}
+		return err;
+	}
 	int err = drm_wait_flip(200);
 	if (err)
 		return err;
@@ -1794,8 +1804,8 @@ static unsigned brightest(const uint8_t *p, size_t n)
 // the next request is read.
 static int (*later)(void);
 
-// redraw draws the canvas last presented again, from its texture, with the gain as it is now.
-static int redraw(void)
+// redraw_ex draws the canvas last presented again, from its texture, with the gain as it is now.
+static int redraw_ex(int sync_wait)
 {
 	if (!g.open || !g.canvas_shown)
 		return -EAGAIN;
@@ -1803,7 +1813,17 @@ static int redraw(void)
 		return -EIO;
 	if (!draw_canvas(0, 0, 0, g.cw, g.ch))
 		return -EINVAL;
-	return show_ex(1);
+	return show_ex(sync_wait);
+}
+
+static int redraw(void)
+{
+	return redraw_ex(1);
+}
+
+static int redraw_later(void)
+{
+	return redraw_ex(0);
 }
 
 static int fx_again_ex(int sync_wait);
@@ -1839,7 +1859,7 @@ static int present(struct req *r, struct rep *out)
 	g.fx_nasked = 0;
 	g.fx_niasked = 0;
 	if (g.fb >= 0 && (r->a[0] & 3) == 2) {
-		later = redraw;
+		later = redraw_later;
 		g.later_op = OP_PRESENT;
 		g.later_serial = 0;
 		return 0;
@@ -3611,7 +3631,7 @@ static int fx_draw_ex(int sync_wait)
 
 static int fx_draw_later(void)
 {
-	return fx_draw_ex(1);
+	return fx_draw_ex(0);
 }
 
 // fx_pass_again draws a pass using cached locations, skipping scissor on full-target passes.
@@ -4125,14 +4145,20 @@ static int fb_test(const char *spec)
 }
 
 // fb_start opens the framebuffer and maps its pages: 32 bits a pixel, bytes B, G, R, A or R, G, B, A.
-// The GPU's clock on the 1st gen Show 5's kernel. Its table (/proc/gpufreq/gpufreq_opp_dump) has 520,
-// 416 and 299 MHz, all at the same voltage, and its frequency follows a utilization that Arm's own
-// user-space driver reports: with Mesa it stays at the lowest. So while this draws, the GPU is kept at
-// the table's highest; the kernel's thermal and power limits still cap it (mt_gpufreq_target), and an
-// idle GPU is powered off whatever its clock. Put back to the lowest when this exits; a reboot does
-// too. TECHO5_GPU_CLOCK=off leaves it alone, and a test's stand-in panel does unless it is set.
+// On MediaTek MT8163 kernels (/proc/gpufreq/gpufreq_opp_dump has 520, 416, and 299 MHz, all at
+// 1150 mV), frequency follows utilization from Arm's proprietary driver so Mesa/Panfrost stays at
+// the lowest OPP. By default we boost to the top OPP during active animation/scroll bursts and drop
+// back to the lowest OPP + kernel control after 600 ms idle (thermal/power limits still apply, and
+// an idle GPU powers off). TECHO5_GPU_CLOCK=max pins high continuously (for benches),
+// TECHO5_GPU_CLOCK=off disables control, and fb_test skips it.
 static const char *const gpufreq_keep = "/proc/gpufreq/gpufreq_opp_freq";
 static int gpufreq_low;
+static int gpufreq_hi;
+static int gpufreq_pinned;
+static int gpufreq_boosted;
+static int gpufreq_relax_fails;
+static double gpufreq_idle_deadline_ms;
+static double fb_last_show_ms;
 
 static int gpufreq_write(int khz)
 {
@@ -4148,10 +4174,10 @@ static int gpufreq_write(int khz)
 
 static void clock_up(void)
 {
-	// The kernel's own DVFS chooses the clock unless TECHO5_GPU_CLOCK=max asks for the highest (for a
-	// bench): held at the top the T720 runs hotter for no gain at the paces echod draws at.
+	if (g.fb_test)
+		return;
 	const char *want = getenv("TECHO5_GPU_CLOCK");
-	if (!want || strcmp(want, "max"))
+	if (want && !strcmp(want, "off"))
 		return;
 	FILE *f = fopen("/proc/gpufreq/gpufreq_opp_dump", "re");
 	if (!f)
@@ -4166,19 +4192,86 @@ static void clock_up(void)
 		}
 	}
 	fclose(f);
-	if (hi && !gpufreq_write(hi)) {
-		gpufreq_low = lo;
-		say("GPU clock kept at %d MHz (lowest %d)", hi / 1000, lo / 1000);
+	if (!hi)
+		return;
+	gpufreq_hi = hi;
+	gpufreq_low = lo;
+	if (want && !strcmp(want, "max")) {
+		if (!gpufreq_write(hi)) {
+			gpufreq_pinned = 1;
+			gpufreq_boosted = 1;
+			say("GPU clock kept at %d MHz (lowest %d)", hi / 1000, lo / 1000);
+		}
+		return;
+	}
+	if (hi > lo)
+		say("GPU burst clock ready (%d-%d MHz)", lo / 1000, hi / 1000);
+}
+
+// On-demand burst boost for MediaTek MT8163+Panfrost where kernel DVFS stays stuck at lowest OPP
+// (299 MHz) because Mesa does not feed Arm's proprietary utilization hook. All OPPs share voltage
+// (1150 mV); boosting only during active animation/scroll bursts and dropping after 600 ms idle
+// gives +74% GPU fillrate with zero idle thermal cost.
+static void clock_burst_touch(double now, int burst)
+{
+	if (gpufreq_pinned || gpufreq_hi <= gpufreq_low)
+		return;
+	if (burst) {
+		if (!gpufreq_boosted && !gpufreq_write(gpufreq_hi)) {
+			gpufreq_boosted = 1;
+			gpufreq_relax_fails = 0;
+		}
+		if (gpufreq_boosted)
+			gpufreq_idle_deadline_ms = now + 600.0;
+	}
+}
+
+static int clock_burst_wait_ms(void)
+{
+	if (!gpufreq_boosted || gpufreq_pinned)
+		return -1;
+	double left = gpufreq_idle_deadline_ms - now_ms();
+	return left > 0 ? (int)(left + 0.999) : 0;
+}
+
+static void clock_burst_maybe_relax(void)
+{
+	if (!gpufreq_boosted || gpufreq_pinned)
+		return;
+	if (now_ms() >= gpufreq_idle_deadline_ms) {
+		// Write the lowest OPP first, then 0 (release fixed hold), matching clock_down(), so
+		// kernels where 0 only releases the hold do not leave Mali parked at max frequency.
+		int err = 0;
+		if (gpufreq_low)
+			err = gpufreq_write(gpufreq_low);
+		int err0 = gpufreq_write(0);
+		if (!err && !err0) {
+			gpufreq_boosted = 0;
+			gpufreq_relax_fails = 0;
+			gpufreq_idle_deadline_ms = 0;
+		} else if (++gpufreq_relax_fails >= 3) {
+			// Stop retrying after 3 consecutive failures so poll() never spins.
+			gpufreq_boosted = 0;
+			gpufreq_idle_deadline_ms = 0;
+		} else {
+			gpufreq_idle_deadline_ms = now_ms() + 1000.0;
+		}
 	}
 }
 
 static void clock_down(void)
 {
-	if (gpufreq_low) {
-		gpufreq_write(gpufreq_low);
+	if (gpufreq_boosted || gpufreq_pinned || gpufreq_relax_fails > 0) {
+		if (gpufreq_low)
+			gpufreq_write(gpufreq_low);
 		gpufreq_write(0); // and the kernel's own choice again
-		gpufreq_low = 0;
 	}
+	gpufreq_low = 0;
+	gpufreq_hi = 0;
+	gpufreq_pinned = 0;
+	gpufreq_boosted = 0;
+	gpufreq_relax_fails = 0;
+	gpufreq_idle_deadline_ms = 0;
 }
 
 static int fb_start(void)
@@ -4269,46 +4362,210 @@ static int fb_open(void)
 	return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE ? 0 : -EINVAL;
 }
 
+static void copy_rgba_neon(uint8_t *dst, const uint8_t *src, size_t bytes)
+{
+#if defined(__ARM_NEON)
+	size_t i = 0;
+	if ((((uintptr_t)dst | (uintptr_t)src) & 15) == 0) {
+		uint64_t *d64 = (uint64_t *)__builtin_assume_aligned(dst, 16);
+		const uint64_t *s64 = (const uint64_t *)__builtin_assume_aligned(src, 16);
+		for (; i + 64 <= bytes; i += 64) {
+			__builtin_prefetch(src + i + 256, 0, 0);
+			uint64x2_t a = vld1q_u64(s64 + (i >> 3) + 0);
+			uint64x2_t b = vld1q_u64(s64 + (i >> 3) + 2);
+			uint64x2_t c = vld1q_u64(s64 + (i >> 3) + 4);
+			uint64x2_t d = vld1q_u64(s64 + (i >> 3) + 6);
+			vst1q_u64(d64 + (i >> 3) + 0, a);
+			vst1q_u64(d64 + (i >> 3) + 2, b);
+			vst1q_u64(d64 + (i >> 3) + 4, c);
+			vst1q_u64(d64 + (i >> 3) + 6, d);
+		}
+	} else {
+		for (; i + 64 <= bytes; i += 64) {
+			__builtin_prefetch(src + i + 256, 0, 0);
+			uint8x16_t a = vld1q_u8(src + i + 0);
+			uint8x16_t b = vld1q_u8(src + i + 16);
+			uint8x16_t c = vld1q_u8(src + i + 32);
+			uint8x16_t d = vld1q_u8(src + i + 48);
+			vst1q_u8(dst + i + 0, a);
+			vst1q_u8(dst + i + 16, b);
+			vst1q_u8(dst + i + 32, c);
+			vst1q_u8(dst + i + 48, d);
+		}
+	}
+	if (i < bytes)
+		memcpy(dst + i, src + i, bytes - i);
+#else
+	memcpy(dst, src, bytes);
+#endif
+}
+
+static void copy_rgba_to_bgra(uint8_t *dst, const uint8_t *src, size_t bytes)
+{
+	size_t i = 0;
+#if defined(__ARM_NEON)
+	for (; i + 64 <= bytes; i += 64) {
+		__builtin_prefetch(src + i + 256, 0, 0);
+		uint8x16x4_t px = vld4q_u8(src + i);
+		uint8x16_t tmp = px.val[0];
+		px.val[0] = px.val[2];
+		px.val[2] = tmp;
+		vst4q_u8(dst + i, px);
+	}
+#endif
+	for (; i + 4 <= bytes; i += 4) {
+		dst[i + 0] = src[i + 2];
+		dst[i + 1] = src[i + 1];
+		dst[i + 2] = src[i + 0];
+		dst[i + 3] = src[i + 3];
+	}
+}
+
+// 1-deep asynchronous fbdev pan worker for 3+ page fbdev rings (e.g. Echo Show 8 MT8163):
+// With >= 3 pages, while the worker blocks inside ioctl(FBIOPAN_DISPLAY, P1) waiting for vsync,
+// the main thread renders Frame N+1 on Mali and copies into untouched page P2 in parallel,
+// waiting for P1 only right before submitting P2. Zero tearing, zero page hazards.
+static struct {
+	int started;
+	int quit;
+	int pending;
+	int err;
+	struct fb_var_screeninfo var;
+	pthread_t tid;
+	pthread_mutex_t mu;
+	pthread_cond_t cv;
+} fb_pan = {
+	.mu = PTHREAD_MUTEX_INITIALIZER,
+	.cv = PTHREAD_COND_INITIALIZER,
+};
+
+static void *fb_pan_worker(void *arg)
+{
+	(void)arg;
+	pthread_mutex_lock(&fb_pan.mu);
+	for (;;) {
+		while (!fb_pan.pending && !fb_pan.quit)
+			pthread_cond_wait(&fb_pan.cv, &fb_pan.mu);
+		if (fb_pan.quit && !fb_pan.pending)
+			break;
+		struct fb_var_screeninfo v = fb_pan.var;
+		pthread_mutex_unlock(&fb_pan.mu);
+
+		int e = 0;
+		if (ioctl(g.fb, FBIOPAN_DISPLAY, &v) != 0)
+			e = -errno;
+
+		pthread_mutex_lock(&fb_pan.mu);
+		fb_pan.err = e;
+		fb_pan.pending = 0;
+		pthread_cond_broadcast(&fb_pan.cv);
+	}
+	pthread_mutex_unlock(&fb_pan.mu);
+	return NULL;
+}
+
+static void fb_pan_ensure_started(void)
+{
+	if (fb_pan.started || g.fb < 0 || g.fb_pages < 3 || g.fb_test)
+		return;
+	const char *env = getenv("TECHO5_GPU_FB_ASYNC");
+	if (env && !strcmp(env, "0"))
+		return;
+	if (pthread_create(&fb_pan.tid, NULL, fb_pan_worker, NULL) == 0)
+		fb_pan.started = 1;
+}
+
+static int fb_pan_wait(void)
+{
+	if (!fb_pan.started)
+		return 0;
+	pthread_mutex_lock(&fb_pan.mu);
+	while (fb_pan.pending)
+		pthread_cond_wait(&fb_pan.cv, &fb_pan.mu);
+	int e = fb_pan.err;
+	fb_pan.err = 0;
+	pthread_mutex_unlock(&fb_pan.mu);
+	if (e < 0)
+		set_err(ERR_CLASS_SCANOUT, 0);
+	return e;
+}
+
+static void fb_pan_stop(void)
+{
+	if (!fb_pan.started)
+		return;
+	pthread_mutex_lock(&fb_pan.mu);
+	fb_pan.quit = 1;
+	pthread_cond_broadcast(&fb_pan.cv);
+	pthread_mutex_unlock(&fb_pan.mu);
+	pthread_join(fb_pan.tid, NULL);
+	fb_pan.started = 0;
+	fb_pan.quit = 0;
+	fb_pan.pending = 0;
+	fb_pan.err = 0;
+}
+
 // fb_show puts the drawn picture on the page not on show, and pans to it.
 static int fb_show(void)
 {
 	double t0 = now_ms();
+	int burst = (g.fx_every > 0) || (fb_last_show_ms > 0 && (t0 - fb_last_show_ms) < 200.0);
+	fb_last_show_ms = t0;
+	clock_burst_touch(t0, burst);
+
+	int need_swap = 0;
 	if (g.page_img != EGL_NO_IMAGE_KHR) {
 		glFinish(); // the picture is whole in its memory once the GPU is done
 	} else {
 		glReadPixels(0, 0, g.pw, g.ph, GL_RGBA, GL_UNSIGNED_BYTE, g.page.p);
-		if (g.fb_bgra)
-			for (size_t i = 0; i < g.page.size; i += 4) {
-				uint8_t *q = (uint8_t *)g.page.p + i, t = q[0];
-				q[0] = q[2], q[2] = t;
-			}
+		need_swap = g.fb_bgra;
 	}
 	if (glGetError() != GL_NO_ERROR) {
 		set_err(ERR_CLASS_GL, 0);
 		return -EIO;
 	}
 	double t1 = debug ? now_ms() : 0;
+	fb_pan_ensure_started();
 	uint32_t next = g.fb_pages > 1 ? (g.fb_page + 1) % g.fb_pages : 0;
 	uint8_t *dst = g.fb_mem + (size_t)next * g.ph * g.fb_line;
 	const uint8_t *src = g.page.p;
-	if (g.fb_line == g.pw * 4)
-		memcpy(dst, src, g.page.size);
-	else
+	if (need_swap) {
+		if (g.fb_line == g.pw * 4)
+			copy_rgba_to_bgra(dst, src, g.page.size);
+		else
+			for (uint32_t y = 0; y < g.ph; y++)
+				copy_rgba_to_bgra(dst + (size_t)y * g.fb_line, src + (size_t)y * g.pw * 4, (size_t)g.pw * 4);
+	} else if (g.fb_line == g.pw * 4) {
+		copy_rgba_neon(dst, src, g.page.size);
+	} else {
 		for (uint32_t y = 0; y < g.ph; y++)
-			memcpy(dst + (size_t)y * g.fb_line, src + (size_t)y * g.pw * 4, (size_t)g.pw * 4);
+			copy_rgba_neon(dst + (size_t)y * g.fb_line, src + (size_t)y * g.pw * 4, (size_t)g.pw * 4);
+	}
 	double t2 = debug ? now_ms() : 0;
 	struct fb_var_screeninfo v = g.fb_var;
 	v.xoffset = 0, v.yoffset = next * g.ph;
-	if (!g.fb_test && ioctl(g.fb, FBIOPAN_DISPLAY, &v)) {
-		set_err(ERR_CLASS_SCANOUT, 0);
-		return -errno;
+	int prev_err = 0;
+	if (!g.fb_test) {
+		if (fb_pan.started) {
+			// Drain any previous pan before queuing next; preserve prior scanout error
+			// without dropping the newly copied frame or desynchronizing g.fb_page.
+			prev_err = fb_pan_wait();
+			pthread_mutex_lock(&fb_pan.mu);
+			fb_pan.var = v;
+			fb_pan.pending = 1;
+			pthread_cond_signal(&fb_pan.cv);
+			pthread_mutex_unlock(&fb_pan.mu);
+		} else if (ioctl(g.fb, FBIOPAN_DISPLAY, &v)) {
+			set_err(ERR_CLASS_SCANOUT, 0);
+			return -errno;
+		}
 	}
 	g.fb_page = next;
 	double t3 = now_ms();
 	record_flip_metric(now_ns(), 0, (uint32_t)((t3 - t0) * 1000.0));
 	if (debug)
 		say("show: the GPU %.2f ms, copy to page %u %.2f ms, pan %.2f ms", t1 - t0, next, t2 - t1, t3 - t2);
-	return 0;
+	return prev_err;
 }
 
 // ---- color ----
@@ -4742,7 +4999,11 @@ int main(int argc, char **argv)
 	struct req r;
 	int fds[3];
 	for (;;) {
+		clock_burst_maybe_relax();
 		int wait = fx_wait();
+		int bwait = clock_burst_wait_ms();
+		if (bwait >= 0 && (wait < 0 || bwait < wait))
+			wait = bwait;
 		int poll_drm = (g.drm >= 0 && g.flip_pending && !g.drm_dead);
 		if (wait >= 0 || poll_drm) {
 			struct pollfd pf[2];
@@ -4811,6 +5072,7 @@ int main(int argc, char **argv)
 			}
 			// Always give queued client socket requests priority over self-timed redraws.
 			if (!(pf[0].revents & POLLIN)) {
+				clock_burst_maybe_relax();
 				if (g.fx_every && !g.flip_pending && fx_wait() == 0) {
 					if (err || deferred) {
 						g.fx_every = 0;
@@ -4907,9 +5169,12 @@ int main(int argc, char **argv)
 			case OP_DEVELOP:
 				out.status = develop(&r, fds, &out, &out_fd);
 				break;
-			case OP_BLANK:
-				out.status = blank(r.a[0]);
+			case OP_BLANK: {
+				int pe = fb_pan_wait();
+				int be = blank(r.a[0]);
+				out.status = be ? be : pe;
 				break;
+			}
 			case OP_COLOR:
 				out.status = color(&r, &fds[0], &out);
 				break;
@@ -4919,6 +5184,8 @@ int main(int argc, char **argv)
 			case OP_SYNC:
 				if (g.drm >= 0 && g.flip_pending)
 					out.status = drm_wait_flip(200);
+				else if (g.fb >= 0)
+					out.status = fb_pan_wait();
 				break;
 			case OP_FX_PROGRAM:
 				out.status = fx_set_program(&r, &fds[0], &out);
@@ -4991,6 +5258,7 @@ int main(int argc, char **argv)
 	}
 	if (g.drm >= 0 && g.flip_pending && !g.drm_dead && !g.flip_timed_out)
 		drm_wait_flip(200);
+	fb_pan_stop();
 	for (uint32_t i = 0; i < VIDEO_SLOTS; i++)
 		video_slot_clear(&g.vslots[i]);
 	free(g.fx_vscratch);

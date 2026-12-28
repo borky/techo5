@@ -399,6 +399,56 @@ files it touches, so it can be carried across upstream updates.
     `echod/internal/hardware/metrics/addresses_panel.go`.
     Reviewed across 10 rounds; deployed and verified on an Echo Show 8 1st gen.
 
+- **Local on-device dashboards, browser preview editor, GPU glass compositor & dashboard sync**
+  (on `develop`, core split cleanly for future upstream PR extraction). Adds rich local JSON
+  dashboards (`schema: 1`, raw-map preservation, canonical 12-char SHA-1 revision hashing) rendered
+  natively on the device with a 12-column card grid, 1–4 weighted section columns, header/footer
+  bands, pinned floating/flat edge docks, built-in `default` and `glass` (light/dark) skins, 19
+  dedicated card types, templates, shareable export/import, offline state caching, an interactive
+  on-device touch editor, a browser visual editor backed by an offscreen `PreviewHost` on `:8181`
+  (`/dashboards/`, behind press-to-open `/setup` authorization), optional house-word-signed
+  leader/follower dashboard sync (`/boards-sync/`, off by default), and a 60 fps GPU Glass/Default
+  surface compositor (`fxProgBoardSurface` slot 31, zero ABI changes) covering live views,
+  Kawase-blurred More-Info popups, on-device Edit Mode, per-tile entity hashing, minute-boundary
+  idle sleep, GPU climate sheet backdrops over local boards, GPU slider drags on HA dashboards,
+  and GPU drifting fog bands (`fxWeatherItemsShader` kind 3).
+  - *Core (upstream-PR ready, CPU-complete, zero fork coupling):* `echod/internal/lib/dashdoc/`
+    (including `direct.go` for direct LAN HTTP lights/switches),
+    `echod/internal/lib/hass/live_watch.go`, `echod/internal/lib/locale/text_boards.go`,
+    `echod/internal/feature/boards/` (including `direct.go` for WLED/Shelly/Tasmota/HTTP),
+    `echod/internal/feature/dashboard/local.go`, `echod/internal/feature/display/board_*.go`
+    (including `board_popup.go` capability-driven More-Info popups, `board_feedback.go`, and fast
+    fixed-point integer CPU glass/blur paths in `board_theme.go`),
+    `echod/internal/feature/remote/boards*.go`,
+    plus minimal surgical hooks in `config/dashboard.go`, `component/all/all.go`,
+    `dashboard/dashboard.go`, `dashboard/drawn.go`, `display/display.go`, `display/display_spot.go`,
+    `display/drawn_cards.go`, `display/drawn.go`, `display/portrait_panel.go`,
+    `display/sheet.go`, `display/pin.go`, `display/tessera.go`, `display/color_sheet.go`,
+    `setup/setup.go`, `setup/dashboard_show.go`, and `remote/remote.go`.
+  - *GPU acceleration layer (fork-isolated, all 32 shader slots 0..31 reused with zero ABI
+    changes):* `echod/internal/feature/display/gpu_board_fork.go`, `gpu_board_fork_test.go`,
+    `gpu_glyph_fork.go`, `gpu_glyph_fork_test.go` (shared GPU glyph/text atlas for zero-repaint
+    live `%` and `MM:SS` readouts), `gpu_sheets_fork.go` (60 fps GPU Alarm Keypad, Vacuum, Media,
+    and Quick Apps sheets over Kawase-blurred `t8` backdrop), `gpu_pages_fork.go`,
+    `gpu_pages_fork_test.go` (GPU Calendar, Alerts, Deck non-overlapping 60 fps push-reveal page
+    switches, Now Playing steady playback with 0 `t0` repaints across 1 s ticks + live `MM:SS`
+    glyph atlas & SDF progress fill/knob, and GPU `fxCloudy` weather forecast with 0-upload
+    drifting cloud sprite + exact premultiplied foreground), plus hooks in `gpu_volume_fork.go`
+    (60 fps zero-repaint GPU Volume drag slider over live GPU & clean CPU pages),
+    `gpu_dash_fork.go`, `gpu_controls_fork.go`, `gpu_blur_fork.go` (4-pass `t0→t7→t9→t7→t9`
+    Kawase Glass frost), `gpu_overlay_fork.go`, `gpu_media_fork.go`, `gpu_clock_fork.go`,
+    `gpu_turn_fork.go`, `gpu_runtime_fork.go`, and `gpu_ui_fork.go` (GPU Wind kind 4 & ClearNight
+    kind 5 twinkling stars + 180 s shooting star with synchronized 125 ms / 16 ms pacing, 60 fps
+    zero-repaint More-Info popup sliders, Local Dashboard card/dock slider drags, zero-upload
+    Set 0 tap pulses, Edit Mode floating drag ghost, and zero-CPU GPU Drawer freeze/blur over
+    Local Dashboards, Classic/Modern Now Playing, and muted clean CPU clocks); optional
+    `tools/gpu/techo5-gpu.c` MT8163 on-demand burst clock boost (`TECHO5_GPU_CLOCK=max|off`,
+    default auto-boost during animation/scroll bursts and relax after 600 ms idle), 1-deep async
+    `fb_pan_worker` pthread overlapping `PresentAhead` pans (`fx_draw_later`/`redraw_later`) on
+    3+ page fbdev rings, and 128-bit aligned ARM NEON streaming copy (`copy_rgba_neon` +
+    `copy_rgba_to_bgra`).
+    Reviewed by Opus 5.6 and Astra across 9 total rounds (0 Must-Fix, 0 Should-Fix).
+
 ## Planned
 
 - Nothing at the moment. (A louder, livelier speaker on the Echo Show 5 1st gen is now Stock volume

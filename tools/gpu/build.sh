@@ -35,7 +35,7 @@ if [ -n "$CROSS" ]; then
 			musl-dev gcc linux-headers mesa-dev libdrm-dev >/dev/null
 		clang --target=armv7-alpine-linux-musleabihf --sysroot=/sysroot -fuse-ld=lld -march=armv7-a -mfpu=neon \
 			-mfloat-abi=hard -mthumb -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
-			-I/sysroot/usr/include/libdrm -o /tmp/techo5-gpu /src/techo5-gpu.c -lEGL -lGLESv2 -lgbm -ldrm
+			-I/sysroot/usr/include/libdrm -o /tmp/techo5-gpu /src/techo5-gpu.c -lEGL -lGLESv2 -lgbm -ldrm -lm -lpthread
 		llvm-strip /tmp/techo5-gpu
 		cp /tmp/techo5-gpu /out/techo5-gpu-arm
 		ls -l /out/techo5-gpu-arm'
@@ -47,7 +47,7 @@ mkdir -p "$ROOT/bin"
 docker run --rm --platform "$PLATFORM" -e ARCH="$ARCH" -v "$ROOT/tools/gpu:/src:ro" -v "$ROOT/bin:/out" "$IMAGE" sh -ec '
 	apk add -q --no-cache build-base mesa-dev libdrm-dev >/dev/null
 	gcc -O2 -Wall -Wextra -Wno-unused-parameter -o /tmp/techo5-gpu /src/techo5-gpu.c \
-		$(pkg-config --cflags --libs egl glesv2 gbm libdrm)
+		$(pkg-config --cflags --libs egl glesv2 gbm libdrm) -lm -lpthread
 	strip /tmp/techo5-gpu
 	cp /tmp/techo5-gpu "/out/techo5-gpu-$ARCH"
 	ls -l "/out/techo5-gpu-$ARCH"'
