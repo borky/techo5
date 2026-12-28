@@ -680,7 +680,9 @@ func (d *Display) tryGPUFlipClock(s scene, now time.Time) (time.Duration, bool) 
 	d.gpuUI.clock.flipAt = r.flip.at
 	d.gpuUI.clock.flipActive = true
 	d.gpuUI.markCanvasFresh(gen, d.dev.CanvasSeq(), gpuSlideBackdropOK(s))
+	d.gpuUI.setCanvasHeaderMeta(s)
 	d.gpuUI.setCanvasClockMeta(false, s.now.Truncate(time.Minute))
+	d.gpuUI.setCanvasUnderKey(s, d.r.dst.Rect)
 	if d.dev.LiftBusy() {
 		return fxLiftPace, true
 	}

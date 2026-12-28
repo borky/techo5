@@ -41,6 +41,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/assistant"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/babymon"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/boards"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/btaudio"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/camstream"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/cast"
@@ -1033,6 +1034,7 @@ func (d *Display) apply(on bool, pct int, save bool) {
 	}
 	d.mu.Unlock()
 	if !on {
+		boards.Get().SetBoardVisible(false)
 		d.alarmSleep() // the screen is going to sleep: an alarm code half typed goes with it
 	}
 	if save && !on {
@@ -3293,6 +3295,7 @@ func (d *Display) Close() error {
 // Run redraws the screen until ctx is canceled: on the second while idle, faster while a turn is
 // on or the volume is showing, and at once when something changes.
 func (d *Display) Run(ctx context.Context) error {
+	d.wireBoardHooks()
 	btCtx, stopBT := context.WithCancel(ctx)
 	btDone := make(chan struct{})
 	go func() {
@@ -3502,6 +3505,7 @@ func (d *Display) frame() (next time.Duration) {
 		lit := d.on
 		d.mu.Unlock()
 		if !lit {
+			boards.Get().SetBoardVisible(false)
 			d.styleCycle.pause()
 			d.addonFaceOff()
 			d.saverDown()
@@ -3528,6 +3532,7 @@ func (d *Display) frame() (next time.Duration) {
 	}
 	d.idleDimTick(now, on, busy, night)
 	if !on || d.firstRunActive() {
+		boards.Get().SetBoardVisible(false)
 		d.styleCycle.pause()
 		d.saverDown() // the frames below that draw no screensaver return before it is looked for
 	}
@@ -4135,6 +4140,9 @@ func (d *Display) frame() (next time.Duration) {
 	if rainbowHere(s) && d.r.rainbow.Busy() {
 		key = "" // the Rainbow light still going out over the deck, or its card going away
 	}
+	if d.gpuUI.deckBusy(s) {
+		key = "" // keep animating 60 fps deck page-switch slide or press highlight
+	}
 	if key != "" && key == d.deckDrawn {
 		// The deck as it was last drawn, and nothing over it: drawing it again would only cost.
 		d.answerShots()
@@ -4260,6 +4268,9 @@ func (d *Display) frame() (next time.Duration) {
 		d.gpuUI.profRecordCPU(now, time.Since(began), drawDur, time.Since(presStart), s, d.dev)
 		d.gpuUI.markCanvasFresh(d.dev.GPUFXGen(), d.dev.CanvasSeq(), gpuSlideBackdropOK(s))
 		d.gpuUI.setCanvasClockMeta(drawerUnderStatic(s, d.r, now), s.now.Truncate(time.Minute))
+		d.gpuUI.setCanvasSheetMeta(s.dashSheetUp() || s.appsPop || s.volSlider.open)
+		d.gpuUI.setCanvasHeaderMeta(s)
+		d.gpuUI.setCanvasUnderKey(s, d.r.dst.Rect)
 		if !s.showVideo && s.phase == "idle" {
 			d.gpuUI.prewarmStep(d.dev)
 		}
@@ -4287,6 +4298,9 @@ func (d *Display) frame() (next time.Duration) {
 		if d.r.picSky.moving {
 			d.calmNext = skyPace(artFxFrame, time.Since(began))
 			return d.calmNext
+		}
+		if boardFeedbackAnimating(now) {
+			return 25 * time.Millisecond
 		}
 		if len(nowPlayingTimers(s)) > 0 {
 			return time.Until(now.Truncate(idleFrame).Add(idleFrame)) // the timers' chip counts, a second at a time

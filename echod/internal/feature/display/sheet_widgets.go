@@ -60,6 +60,15 @@ type paint struct {
 	skipCriticalScreen bool
 	// skipClimateScrim skips CPU full-screen scrim when GPU composites climateSheet over frosted t8.
 	skipClimateScrim bool
+	// skipSeekLive skips CPU live progress fill/knob/elapsed text when GPU Now Playing draws them live.
+	skipSeekLive bool
+	npBarRect    image.Rectangle
+	npFillCol    color.RGBA
+	npTappable   bool
+	npElapsedX   int
+	npElapsedY   int
+	npTextCol    color.RGBA
+	npTextFace   font.Face
 
 	// rowCard is the card the rows are planned for, when a round panel's rows may take more than one
 	// line (row_wrap.go); empty on the Show, whose rows keep one line each.
@@ -715,7 +724,9 @@ const (
 func (r *paint) picker(p pickerView, scroll int) int {
 	fc := r.faces()
 	r.addZone(zone{r: r.dst.Rect, kind: zoneDismiss})
-	r.dimAll(0.5)
+	if !r.skipClimateScrim {
+		r.dimAll(0.5)
+	}
 
 	optH, pad, titleH, gap := r.s(54), r.s(18), r.s(62), r.s(8)
 	k := r.sk()

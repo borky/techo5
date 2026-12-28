@@ -90,16 +90,24 @@ type gpuOverlayState struct {
 	cachedLonger  image.Rectangle
 }
 
-// dashExtraModeB carries dashboard chrome (left-edge handle and optional tile press highlight)
-// drawn into Mode B Set 3 when Set 2 is occupied by a scrolling weather-picture overlay quad.
+// dashExtraModeB carries dashboard chrome (left-edge handle, optional tile press highlight, and
+// local dashboard unreachable pill / transient info toast) drawn into Mode B Set 3.
 type dashExtraModeB struct {
-	handle    bool
-	pressRect image.Rectangle
-	pressCol  color.RGBA
-	pressRad  float64
+	handle           bool
+	pressRect        image.Rectangle
+	pressCol         color.RGBA
+	pressRad         float64
+	pressAlpha       float64
+	boardUnreachable bool
+	boardToast       string
+	boardEditing     bool
+	boardUIScale     float64
+	boardTextScale   float64
 }
 
-func (e dashExtraModeB) active() bool { return e.handle || !e.pressRect.Empty() }
+func (e dashExtraModeB) active() bool {
+	return e.handle || !e.pressRect.Empty() || e.boardUnreachable || e.boardToast != ""
+}
 
 func (g *gpuUIState) invalidateOverlay() {
 	g.overlay.dstValid = false
@@ -226,7 +234,7 @@ func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includ
 	}
 	sk := skin()
 	pack := skinPackOf(sk)
-	return fmt.Sprintf("ov|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%s|%v|%v|%v|%d/%d|%v|%d|%s|%s|%s|%s|%v|%v|%d|%v|%v|%v|%v|%d|%s|%s|%s|%x|%s|%s|%d|%v|%v|%v|%v|%v|%x|%s|%v|%dx%d|%v|%d|%s|%v|%v|%v|%s|%p|%v|%v|%v|%v|%v|%v",
+	return fmt.Sprintf("ov|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%v|%s|%v|%v|%v|%d/%d|%v|%d|%s|%s|%s|%s|%v|%v|%d|%v|%v|%v|%v|%d|%s|%s|%s|%x|%s|%s|%d|%v|%v|%v|%v|%v|%x|%x|%v|%q|%v|%x|%x|%s|%v|%dx%d|%v|%d|%s|%v|%v|%v|%s|%p|%v|%v|%v|%v|%v|%v",
 		// Privacy indicators & resolved header mode (always checked synchronously):
 		s.streaming, s.listening, heardCol,
 		s.showSheet, s.muted, s.unlitMute, s.micOffSaid(), s.linkDown, s.addonListening, s.addonMicShown(),
@@ -240,9 +248,10 @@ func overlayDescKeyWith(s scene, r *renderer, portalPill image.Rectangle, includ
 		s.updateActive, s.ring.any(), updTick, s.updatePhase, s.updateTarget, s.updateMessage, math.Float32bits(s.updateProgress),
 		// Dashboard running timers chip:
 		dashTmrStr,
-		// Longer listening sign & dashboard weather-picture Set 3 extras:
+		// Longer listening sign & dashboard Set 3 extras:
 		s.longer.addon, s.longer.left, s.redClockFace(), r.lcarsDrawn,
-		extra.handle, extra.pressRect, extra.pressCol, math.Float64bits(extra.pressRad),
+		extra.handle, extra.pressRect, extra.pressCol, math.Float64bits(extra.pressRad), math.Float64bits(extra.pressAlpha),
+		extra.boardUnreachable, extra.boardToast, extra.boardEditing, math.Float64bits(extra.boardUIScale), math.Float64bits(extra.boardTextScale),
 		// Press & layout/theme:
 		pressStr, portalPill, r.w, r.h, r.faceKey(), r.textSize, screenLang(),
 		dark(), s.nightDim, cardsUnder(s), sk, pack, walnut, amber, cream, dim, ember, danger)
@@ -427,10 +436,36 @@ func (r *renderer) drawModeBOverlaysWith(s scene, includeHeader, allowDashTimers
 	critPulse := s.showNotification && s.notifyPulse > 0
 	if !critPulse {
 		if !extra.pressRect.Empty() {
-			r.roundOver(extra.pressRect, extra.pressRad, extra.pressCol, pressTint)
+			pa := extra.pressAlpha
+			if pa <= 0 {
+				pa = pressTint
+			}
+			r.roundOver(extra.pressRect, extra.pressRad, extra.pressCol, pa)
 		}
 		if extra.handle {
 			r.dashHandle(s)
+		}
+		if extra.boardUnreachable || extra.boardToast != "" {
+			uiScale := extra.boardUIScale
+			if uiScale <= 0 {
+				uiScale = 1.0
+			}
+			txtScale := extra.boardTextScale
+			if txtScale <= 0 {
+				txtScale = 1.0
+			}
+			th := boardTheme{UIScale: uiScale, TextScale: txtScale}
+			if extra.boardUnreachable {
+				sc := func(px int) int { return scaleBoardPx(px, r.dst.Rect, uiScale) }
+				r.drawBoardUnreachablePill(r.dst.Rect, th, sc)
+			}
+			if extra.boardToast != "" {
+				m := newBoardMetrics(r.dst.Rect, th)
+				r.drawBoardEditToast(r.dst.Rect, extra.boardToast, boardRenderOpts{
+					EditMode:        extra.boardEditing,
+					OnDeviceEditBar: extra.boardEditing,
+				}, th, m)
+			}
 		}
 		if allowDashTimers && dashTimersOverlayActive(s) {
 			r.drawNowPlayingTimers(r.planDashTimers(s, r.h))
@@ -657,11 +692,14 @@ func (d *Display) prepareModeBOverlay(s scene, gen uint64, portalPill image.Rect
 	}, true
 }
 
-func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, portalPill image.Rectangle, clearAlerts, ytappActive bool) time.Duration {
+func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, portalPill image.Rectangle, clearAlerts, ytappActive, appsActive, keepCanvasFresh bool) time.Duration {
 	r := d.r
 	if !prep.active {
 		r.clearGPUOverlaysEx(portalPill, clearAlerts, ytappActive)
-		d.gpuUI.clearCanvasFresh()
+		r.appsDrawn.Store(appsActive)
+		if !keepCanvasFresh {
+			d.gpuUI.clearCanvasFresh()
+		}
 		d.clockDrawn = ""
 		return 0
 	}
@@ -672,7 +710,9 @@ func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, po
 		ov.texHash = prep.hash
 		ov.texHashValid = true
 	} else {
-		d.gpuUI.clearCanvasFresh()
+		if !keepCanvasFresh {
+			d.gpuUI.clearCanvasFresh()
+		}
 		ov.texHashValid = false
 	}
 	ov.dstValid = true
@@ -704,6 +744,7 @@ func (d *Display) commitModeBOverlay(s scene, gen uint64, prep preparedModeB, po
 	r.reviewPages.Store(0)
 	r.reviewAt.Store(0)
 	r.ytappDrawn.Store(ytappActive)
+	r.appsDrawn.Store(appsActive)
 	if clearAlerts {
 		r.clearAlertTaps()
 		r.setTimersAt(prep.timers)
@@ -773,7 +814,7 @@ func (d *Display) presentFXModeB(
 		if _, ok := d.dev.PresentFXFrame(spec, top); !ok {
 			return 0, false
 		}
-		return d.commitModeBOverlay(s, gen, prep, portalPill, clearAlerts, ytappActive), true
+		return d.commitModeBOverlay(s, gen, prep, portalPill, clearAlerts, ytappActive, false, false), true
 	}
 	if len(prep.quads) > 0 {
 		if err := d.dev.SetFXItems(fxProgOverlay, fxOverlayItemSet, prep.quads, nil, 0); err != nil {
@@ -786,5 +827,5 @@ func (d *Display) presentFXModeB(
 		d.dev.AbortFX()
 		return 0, false
 	}
-	return d.commitModeBOverlay(s, gen, prep, portalPill, clearAlerts, ytappActive), true
+	return d.commitModeBOverlay(s, gen, prep, portalPill, clearAlerts, ytappActive, false, false), true
 }

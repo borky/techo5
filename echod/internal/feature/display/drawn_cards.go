@@ -113,6 +113,10 @@ func (r *paint) dashBackground(pal dashPal) {
 // over the whole of area (fillGrid), which is large for any other view. layout is the Dashboard tile
 // layout setting: "" for a tile's name beside its badge, "below" for the name under the badge and state.
 func (r *paint) dashPage(v dashboard.Drawn, scroll int, adj dashAdjusting, area image.Rectangle, size, layout string) {
+	if v.Local != nil {
+		r.boardPage(v.Local, scroll, adj, area)
+		return
+	}
 	pal := r.palette(v.Theme)
 	r.bigTiles = size == "large" || size == "fill"
 	r.nameBelow = layout == "below"

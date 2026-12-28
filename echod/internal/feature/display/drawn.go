@@ -207,6 +207,12 @@ func (r *paint) wrapLines(face font.Face, text string, w int) []string {
 
 // drawnTap is a tap on the drawn dashboard: on a tile, it does what the tile says.
 func (d *Display) drawnTap(x, y int) {
+	if d.boardEditTap(x, y) {
+		return
+	}
+	if d.boardPopupTap(x, y) {
+		return
+	}
 	if d.roomsUp() {
 		d.roomTap(x, y)
 		return
@@ -220,8 +226,13 @@ func (d *Display) drawnTap(x, y int) {
 // tileTap does what tile t says to a tap at x across it. A tap that wandered names its tile as it was
 // when the finger came down: the page may have scrolled under it since (drawnRelease).
 func (d *Display) tileTap(t *dashTile, x int) {
+	d.boardTapFeedback(t)
 	switch {
 	case t == nil:
+	case t.action != nil && t.action.Service == "none":
+		// Explicit tap_action: none — do nothing on tap (long-press still opens More-Info).
+	case t.action != nil && strings.HasPrefix(t.action.View, "techo5:"):
+		d.handleBoardDeepLink(t.action.View)
 	case t.action != nil:
 		slog.Info("dashboard tap", "entity", t.action.Entity, "service", t.action.Service, "view", t.action.View)
 		d.tileAction(t)
@@ -232,6 +243,8 @@ func (d *Display) tileTap(t *dashTile, x int) {
 	case strings.HasPrefix(t.entity, "alarm_control_panel."):
 		// An alarm panel whose card sets no tap of its own (more-info): its buttons and keypad.
 		d.alarmPress(t)
+	default:
+		d.boardMoreInfoTap(t)
 	}
 }
 
@@ -252,6 +265,12 @@ func (d *Display) tileAt(x, y int) *dashTile {
 
 // drawnHold is a finger coming down on the drawn dashboard; what it is doing is decided as it moves.
 func (d *Display) drawnHold(x, y int) {
+	if d.boardEditHold(x, y) {
+		return
+	}
+	if d.boardPopupHold(x, y) {
+		return
+	}
 	if d.roomsUp() {
 		d.roomDown(x, y)
 		return
@@ -288,6 +307,12 @@ const slideStart = 14
 // it, and along a tile with a level is that level following it, a tile's width from one end of its
 // range to the other.
 func (d *Display) drawnMove(x, y int) {
+	if d.boardEditMove(x, y) {
+		return
+	}
+	if d.boardPopupMove(x, y) {
+		return
+	}
 	if d.roomsUp() {
 		d.roomMove(x, y)
 		return
@@ -345,6 +370,12 @@ func (d *Display) drawnMove(x, y int) {
 // drawnRelease is the finger lifting at x, y: a slide sets its level. A finger that stayed put until
 // it was a long press has acted already (tileHeld). With the color sheet up, it is the sheet's.
 func (d *Display) drawnRelease(x, y int) {
+	if d.boardEditRelease(x, y) {
+		return
+	}
+	if d.boardPopupRelease(x, y) {
+		return
+	}
 	if d.roomsUp() {
 		d.roomRelease(x, y)
 		return
@@ -379,15 +410,19 @@ func (d *Display) drawnRelease(x, y int) {
 	}
 	switch {
 	case dr.sliding && dr.tile != nil && dr.tile.adjust != nil:
+		d.recordBoardSlideLift(x, y)
+		boardSetOptimisticLevel(dr.tile.adjust.Entity, clamp01(dr.value/100.0))
 		slog.Info("dashboard slide", "entity", dr.tile.adjust.Entity, "to", dr.value)
 		dashboard.Get().SetLevel(*dr.tile.adjust, dr.value)
-	case d.wanderedTap(dr, x, y):
-		// The little it scrolled on the way is put back: it was a tap.
-		if dr.scrolling {
+	case dr.scrolling:
+		d.recordBoardSlideLift(x, y)
+		if d.wanderedTap(dr, x, y) {
 			d.mu.Lock()
 			d.dashScroll = dr.startScroll
 			d.mu.Unlock()
+			d.tileTap(dr.tile, dr.at.X)
 		}
+	case d.wanderedTap(dr, x, y):
 		// The tile it came down on, not what is under that point now: the last frame was drawn
 		// scrolled, and a press near a tile's edge would land on its neighbor.
 		d.tileTap(dr.tile, dr.at.X)

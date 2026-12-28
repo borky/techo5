@@ -66,6 +66,7 @@ const (
 	// Per-item vertex flags for fxQuadSDFShader (a2.y):
 	fxSDFFlagThumb uint32 = 1 << 0 // scrollbar thumb whose Y tracks animated scroll
 	fxSDFFlagSlide uint32 = 1 << 1 // apply animated horizontal slide X offset
+	fxSDFFlagClipY uint32 = 1 << 2 // clip emitted quad Y to [p[2].x, p[2].y] while keeping original v_rect SDF
 
 	// Layer base modes (p[0].x):
 	fxBaseModeCanvas float32 = 0 // page(c) * dimK
@@ -232,6 +233,7 @@ void item() {
 	float flags = a2.y;
 	float isThumb = mod(flags, 2.0);
 	float doSlide = mod(floor(flags * 0.5), 2.0);
+	float doClipY = mod(floor(flags * 0.25), 2.0);
 
 	vec4 rc = a0;
 	if (isThumb > 0.5) {
@@ -254,7 +256,21 @@ void item() {
 	rc.x += slideX * doSlide;
 	rc.z += slideX * doSlide;
 
-	vec2 pos = mix(rc.xy - vec2(1.0), rc.zw + vec2(1.0), corner);
+	vec2 qmin = rc.xy - vec2(1.0);
+	vec2 qmax = rc.zw + vec2(1.0);
+	if (doClipY > 0.5) {
+		qmin.y = max(qmin.y, p[2].x);
+		qmax.y = min(qmax.y, p[2].y);
+		if (qmax.y <= qmin.y) {
+			v_pos = vec2(0.0);
+			v_rect = vec4(0.0);
+			v_col = vec4(0.0);
+			v_rad = 0.0;
+			gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
+			return;
+		}
+	}
+	vec2 pos = mix(qmin, qmax, corner);
 	v_pos = pos;
 	v_rect = rc;
 	v_col = a1;
@@ -945,6 +961,8 @@ type gpuLayerFrame struct {
 	suppressDashTimers  bool
 	extraModeB          dashExtraModeB
 	ytappActive         bool
+	appsActive          bool
+	keepCanvasFresh     bool   // preserve clean CPU canvas_tex freshness when baseMode==fxBaseModeCanvas and Mode B wrote nothing
 	snapshotSource      string // optional ("dash" or "ytapp") to retain settled frame for v2 t3 flatten
 	snapshotDropSDFTail int    // trailing SDF quads (e.g. tile press tint) excluded from snapshot
 	animTarget          uint8  // optional animation timestamp retimed right at GPU submission
@@ -972,6 +990,11 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 	// Preparing up front also verifies overlay shader availability before touching GPU state.
 	prep, ok := d.prepareModeBOverlay(s, gen, f.portalPill, f.forceHeader, !f.suppressDashTimers, f.extraModeB)
 	if !ok {
+		return 0, false
+	}
+	// If the base shader samples canvas_tex directly (not blurred t8), refuse to present when Mode B
+	// has bands (because Mode B writes transparent overlay strips into canvas_tex, overwriting the backdrop!).
+	if f.baseMode == fxBaseModeCanvas && f.baseProg != fxProgBlurBase && len(prep.bands) > 0 {
 		return 0, false
 	}
 
@@ -1193,7 +1216,7 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 		return 0, false
 	}
 
-	nextCap := d.commitModeBOverlay(s, gen, prep, f.portalPill, f.clearAlerts, f.ytappActive)
+	nextCap := d.commitModeBOverlay(s, gen, prep, f.portalPill, f.clearAlerts, f.ytappActive, f.appsActive, f.keepCanvasFresh)
 	if f.snapshotSource != "" {
 		d.gpuUI.lastLiveSeq++
 		d.gpuUI.lastLive = gpuLastLiveFrame{

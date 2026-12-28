@@ -294,7 +294,7 @@ func (d *Display) tryGPULoneWeatherPicture(s scene, now time.Time, gen uint64, v
 		)
 	}
 
-	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 600.0))
+	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 3600.0))
 	wxParams := gpuWeatherParams(tOff, -1, pic, 0, 0, 0)
 	baseTop := max(ds.lonePicBgTop, weatherParticleTop(s.picFx))
 	if hasOv {
@@ -316,7 +316,7 @@ func (d *Display) tryGPULoneWeatherPicture(s scene, now time.Time, gen uint64, v
 		set1TexH:    r.h,
 		set1Quads:   set1Quads,
 		sdfQuads:    sdfQuads,
-		everyMs:     fxWeatherStepMs,
+		everyMs:     gpuWeatherStepMs(s.picFx, now),
 		untilMs:     1500,
 		baseTop:     baseTop,
 		clearAlerts: true,
@@ -330,6 +330,11 @@ func (d *Display) tryGPULoneWeatherPicture(s scene, now time.Time, gen uint64, v
 	r.picSky.drawn = nil
 	r.picSky.scaled = nil
 	next := time.Second
+	if s.picFx == fxClearNight {
+		if mb := gpuClearNightNextBoundary(now); mb < next {
+			next = mb
+		}
+	}
 	if dashTimersOverlayActive(s) || s.longer.up() {
 		wait := time.Until(now.Truncate(idleFrame).Add(idleFrame))
 		next = min(next, max(wait, 10*time.Millisecond))
@@ -350,9 +355,15 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	if !s.showDash || s.dashMode != config.DashboardDrawn || s.dashKbd.up ||
 		(s.dashSheetUp() && s.dashClimate == nil) {
 		d.gpuUI.resetDash(d.dev)
+		d.gpuUI.resetBoard(d.dev)
 		return 0, false
 	}
-	if s.dashClimate != nil || s.showDrawer || s.dashAdjust.entity != "" || gpuTakeoverBlocked(s) || s.ytapp != nil ||
+	if s.drawn.Local != nil {
+		d.gpuUI.resetDash(d.dev)
+		return d.tryGPUBoard(s, now, openingDash)
+	}
+	d.gpuUI.resetBoard(d.dev)
+	if s.dashClimate != nil || s.showDrawer || gpuTakeoverBlocked(s) || s.ytapp != nil ||
 		s.showCamera || s.showAlert || s.showCalendar || s.addonPage != nil ||
 		s.custom.name != "" || s.showCast || s.showDeck || s.showRadar || s.showWeather || s.eq != nil {
 		return 0, false
@@ -364,13 +375,13 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	if len(v.Sections) == 0 {
 		return 0, false
 	}
-	// Frosted skin packs run WCAG 4.5:1 contrast checks against exact backdrop pixels; keep them on
-	// the CPU frost + card_keep path so readability stays exact.
+	// Frosted skin packs run WCAG 4.5:1 contrast checks against exact blurred backdrop pixels
+	// (skin_frost.go); keep them on the CPU frost + card_keep path so frost and readability stay exact.
 	if p := skinPack(); p != nil && p.Card.Blur > 0 {
 		return 0, false
 	}
 	if p, ok := lonePicture(v); ok {
-		if !p.Weather || !s.picFx.falls() {
+		if !p.Weather || !gpuWeatherSupported(s.picFx) {
 			return 0, false
 		}
 		gen := d.gpuUI.ensureLayerRuntime(d.dev)
@@ -389,14 +400,14 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 			return 0, false
 		}
 	}
-	if s.drawn.Weather() && s.picFx != fxNone && !s.picFx.falls() {
+	if s.drawn.Weather() && s.picFx != fxNone && !gpuWeatherSupported(s.picFx) {
 		return 0, false
 	}
 	gen := d.gpuUI.ensureLayerRuntime(d.dev)
 	if gen == 0 {
 		return 0, false
 	}
-	gpuPicWx := s.drawn.Weather() && s.picFx.falls()
+	gpuPicWx := s.drawn.Weather() && gpuWeatherSupported(s.picFx)
 	if gpuPicWx && !d.gpuUI.weatherOK {
 		return 0, false
 	}
@@ -533,7 +544,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	tileH, _, _ := ringGeometry(r.h, ds.totalH, prefTileH, maxTex)
 	shadowMargin := r.s(32)
 	tileHash := func(tileK int) uint64 {
-		return hashDashTile(v.Sections, ds.secTops, ds.secBottoms, ds.secCols, tileK, tileH, shadowMargin)
+		return hashDashTile(v.Sections, ds.secTops, ds.secBottoms, ds.secCols, tileK, tileH, shadowMargin, s.dashAdjust)
 	}
 	paintTile := func(tileDst *image.RGBA, tileK, cY0, cY1 int) {
 		origDst := r.dst
@@ -557,7 +568,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 			}
 			x := area.Min.X + side + ds.secCols[i]*(ds.colW+gap)
 			y := area.Min.Y + ds.secTops[i]
-			r.section(sec, x, y, ds.colW, pal, dashAdjusting{}, &dummy)
+			r.section(sec, x, y, ds.colW, pal, s.dashAdjust, &dummy)
 		}
 		r.dashVisMode = 0
 		r.onBackdrop = origOnBackdrop
@@ -663,7 +674,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		if len(wxItems) == 0 {
 			return 0, false
 		}
-		tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 600.0))
+		tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 3600.0))
 		set1Prog = fxProgWeatherItems
 		set1Reads = 0
 		set1Params = gpuWeatherParams(tOff, 0, wp.pic, fromScroll, float64(scroll), scrollDur)
@@ -731,8 +742,9 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 			pressCol:  pal.text,
 			pressRad:  pal.rad,
 		}
-		if everyMs == 0 || everyMs > fxWeatherStepMs {
-			everyMs = fxWeatherStepMs
+		wxStep := gpuWeatherStepMs(s.picFx, now)
+		if everyMs == 0 || everyMs > wxStep {
+			everyMs = wxStep
 		}
 		if untilMs < 1500 {
 			untilMs = 1500
@@ -810,6 +822,11 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	r.picSky.drawn = nil
 	r.picSky.scaled = nil
 	next := time.Second
+	if len(visWxPics) == 1 && s.picFx == fxClearNight {
+		if mb := gpuClearNightNextBoundary(now); mb < next {
+			next = mb
+		}
+	}
 	if dashTimersOverlayActive(s) || s.longer.up() {
 		wait := time.Until(now.Truncate(idleFrame).Add(idleFrame))
 		next = min(next, max(wait, 10*time.Millisecond))
@@ -945,8 +962,8 @@ func (f *fnv64) dashPicture(p dashboard.Picture) {
 }
 
 // hashDashTile hashes ONLY the dashboard sections whose vertical extent (plus shadow margin)
-// intersects tile tileK, so a sensor update in one room never dirties unrelated ring tiles.
-func hashDashTile(sections []dashboard.Section, secTops, secBottoms, secCols []int, tileK, tileH, shadowMargin int) uint64 {
+// intersects tile tileK, so a sensor update or slider drag in one room never dirties unrelated ring tiles.
+func hashDashTile(sections []dashboard.Section, secTops, secBottoms, secCols []int, tileK, tileH, shadowMargin int, adj dashAdjusting) uint64 {
 	h := newFNV64()
 	h.u64(uint64(tileK))
 	h.u64(uint64(tileH))
@@ -971,10 +988,18 @@ func hashDashTile(sections []dashboard.Section, secTops, secBottoms, secCols []i
 			h.u64(uint64(len(b.Tiles)))
 			for _, t := range b.Tiles {
 				h.dashTile(t)
+				if adj.entity != "" && t.Entity == adj.entity {
+					h.byte(7)
+					h.u64(math.Float64bits(math.Round(adj.value*10) / 10))
+				}
 			}
 			h.u64(uint64(len(b.Rows)))
 			for _, t := range b.Rows {
 				h.dashTile(t)
+				if adj.entity != "" && t.Entity == adj.entity {
+					h.byte(7)
+					h.u64(math.Float64bits(math.Round(adj.value*10) / 10))
+				}
 			}
 			h.u64(uint64(len(b.Text)))
 			for _, s := range b.Text {

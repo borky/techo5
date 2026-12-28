@@ -124,7 +124,9 @@ func dashboardPanelSection(w http.ResponseWriter, token string) {
 	handle := ""
 	if dashboard.HasTiles() { // the Show draws the handle; the Spot's dashboard has none
 		handle = `<p><label><input type="checkbox" name="handle" value="yes" style="width:auto"` + checked(dashboard.Handle()) +
-			`> ` + tr("web_dashboard_show_handle") + `</label> <span class="note">` + tr("web_dashboard_handle_hidden") + `</span></p>`
+			`> ` + tr("web_dashboard_show_handle") + `</label> <span class="note">` + tr("web_dashboard_handle_hidden") + `</span></p>` +
+			`<p><label><input type="checkbox" name="board_sounds" value="yes" style="width:auto"` + checked(!d.MuteSounds) +
+			`> ` + tr("board_touch_sounds") + `</label> <span class="note">` + tr("board_touch_sounds_sub") + `</span></p>`
 	}
 	var rooms strings.Builder
 	if dashboard.HasRooms() { // Rooms is drawn on the Spot alone
@@ -206,6 +208,11 @@ func saveDashboardPanel(r *http.Request) string {
 	if dashboard.HasTiles() {
 		if on := r.PostFormValue("handle") == "yes"; on != dashboard.Handle() {
 			if err := f.ChooseHandle(on); err != nil {
+				return trf("web_dashboard_could_not_save_s", err.Error())
+			}
+		}
+		if mute := r.PostFormValue("board_sounds") != "yes"; mute != config.Get().Dashboard.MuteSounds {
+			if err := config.Set().Dashboard().MuteSounds(mute); err != nil {
 				return trf("web_dashboard_could_not_save_s", err.Error())
 			}
 		}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/boards"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
@@ -108,6 +109,7 @@ func (d *Display) leaveDashboard() {
 	f := dashboard.Get()
 	if f.Secondary() {
 		f.ClearOverride()
+		resetBoardPopup()
 		d.mu.Lock()
 		d.dash, d.dashHeld, d.dashTouched, d.dashEdge = true, false, time.Now(), edgeNone
 		d.dashAlarm.clear()
@@ -123,6 +125,8 @@ func (d *Display) leaveDashboard() {
 // back to the clock, and when the dashboard is the idle page, the clock for a while (#931).
 func (d *Display) closeDashboard() {
 	dashboard.Get().ClearOverride()
+	resetBoardPopup()
+	boards.Get().SetBoardVisible(false)
 	d.mu.Lock()
 	d.dash, d.dashEdge, d.dashNight = false, edgeNone, false
 	d.dashAlarm.clear()
@@ -177,7 +181,7 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 	f := dashboard.Get()
 	holding := addonHoldingNow()
 	d.mu.Lock()
-	timedOut := d.dash && !d.dashHeld && dashForgotten(d.dashTouched)
+	timedOut := d.dash && !d.dashHeld && !d.boardIsEditing() && dashForgotten(d.dashTouched)
 	if timedOut {
 		d.dash = false
 		d.dashAlarm.clear()
@@ -247,6 +251,15 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 		s.dashFan = d.fanViewNow()
 		s.dashAlarm = d.alarmViewNow()
 		s.dashLibrary = d.libraryViewNow()
+	}
+	localVisible := want && mode == config.DashboardDrawn && s.drawn.Local != nil
+	boards.Get().SetBoardVisible(localVisible)
+	if !localVisible || s.drawn.Local.Editing {
+		resetBoardPopup()
+	} else if s.drawn.Local.Doc != nil {
+		if bid := boardPopupBoardID(); bid != "" && bid != s.drawn.Local.Doc.ID() {
+			resetBoardPopup()
+		}
 	}
 
 	over := d.overDashboard(s)
@@ -358,12 +371,15 @@ func (d *Display) dashGesture(g touch.Gesture) {
 
 	switch g.Kind {
 	case touch.Tap:
+		if d.boardSlideBounced(g.X, g.Y) {
+			return
+		}
 		switch {
 		case keys:
 			d.dashKey(d.r.keyAt(g.X, g.Y, d.dashKeyboardSymbols()))
 		case d.r.timersTapped(image.Pt(g.X, g.Y)):
 			d.openDashTimers()
-		case d.handleTapped(g.X, g.Y, streamed) && !d.colorOpen() && !d.libraryUp():
+		case !d.boardIsEditing() && d.handleTapped(g.X, g.Y, streamed) && !d.colorOpen() && !d.libraryUp():
 			d.leaveDashboard()
 		case streamed:
 			f.Touch("tap", g.X, g.Y)
@@ -373,6 +389,7 @@ func (d *Display) dashGesture(g touch.Gesture) {
 			d.drawnTap(g.X, g.Y)
 		}
 	case touch.Hold:
+		editing := d.boardIsEditing()
 		from := edgeNone
 		// On the dashboard the edges are the strips beside the page, not the clock's wider bands, and
 		// a finger that lands on a tile is the tile's even there: sliding a light on the right-hand
@@ -386,6 +403,8 @@ func (d *Display) dashGesture(g touch.Gesture) {
 		bezel := d.r.s(dashBezel)
 		sheetUp := d.colorOpen() || d.libraryUp()
 		switch {
+		case editing:
+			// Never trigger edge swipes while editing a local dashboard in place.
 		case !keys && !sheetUp && g.X < bezel:
 			from = edgeLeft
 		case !keys && !sheetUp && g.X >= d.r.w-bezel:
@@ -412,12 +431,14 @@ func (d *Display) dashGesture(g touch.Gesture) {
 				f.Touch("down", g.X, g.Y)
 			case tess:
 				d.tessHold(g.X, g.Y)
+			case editing:
+				d.boardEditHoldMoved(g.X, g.Y, g.Moved)
 			default:
 				d.drawnHold(g.X, g.Y)
 			}
 			// A finger that stayed put until it was a hold, rather than one followed because it moved:
 			// a long press, which opens the tile's sheet now and not when it lifts.
-			if !keys && !streamed && !g.Moved {
+			if !keys && !streamed && !editing && !g.Moved {
 				d.tileHeld()
 			}
 		}

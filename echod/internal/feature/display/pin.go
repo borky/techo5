@@ -142,7 +142,7 @@ func everyday(id string) bool {
 		return wakeWordSet()
 	case "snoozed", "snooze", "ringlen", "ringvol", "alarmsound", "alarmwords", "alarmrise", "sunrise", "sunface", "allalarms", "newtimer", // Alarms & Timers
 		"volume", "voicevol", "callvol", "bass", "treble", "output", "mic", "sleep", // Sound
-		"waketone", "ttsvoice", "hasounds", "louder", "quiet", "dnd",
+		"waketone", "ttsvoice", "hasounds", "boardsounds", "louder", "quiet", "dnd",
 		"brightness", "auto", "dimmest", "idledim", "awayoff", // Display
 		"night", "atnight", "nightstyle", "nightbright", "nightglow", "nightinfo", "nightalarm", "nighttap",
 		"skin", "theme", "colors", "colorsdone", "font", "textsize",

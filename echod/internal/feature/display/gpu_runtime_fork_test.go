@@ -484,15 +484,15 @@ func TestDashPartialTileInvalidationAndAnimTouch(t *testing.T) {
 	secBottoms := []int{180, 860}
 	secCols := []int{0, 0}
 
-	t0Before := hashDashTile(secs, secTops, secBottoms, secCols, 0, 256, 32)
-	t2Before := hashDashTile(secs, secTops, secBottoms, secCols, 2, 256, 32)
-	t3Before := hashDashTile(secs, secTops, secBottoms, secCols, 3, 256, 32)
+	t0Before := hashDashTile(secs, secTops, secBottoms, secCols, 0, 256, 32, dashAdjusting{})
+	t2Before := hashDashTile(secs, secTops, secBottoms, secCols, 2, 256, 32, dashAdjusting{})
+	t3Before := hashDashTile(secs, secTops, secBottoms, secCols, 3, 256, 32, dashAdjusting{})
 
 	// Mutate only section 0 (content Y 20..180 -> tile 0 only).
 	secs[0].Blocks[0].Tiles[0].Value = "21.5°"
-	t0After := hashDashTile(secs, secTops, secBottoms, secCols, 0, 256, 32)
-	t2After := hashDashTile(secs, secTops, secBottoms, secCols, 2, 256, 32)
-	t3After := hashDashTile(secs, secTops, secBottoms, secCols, 3, 256, 32)
+	t0After := hashDashTile(secs, secTops, secBottoms, secCols, 0, 256, 32, dashAdjusting{})
+	t2After := hashDashTile(secs, secTops, secBottoms, secCols, 2, 256, 32, dashAdjusting{})
+	t3After := hashDashTile(secs, secTops, secBottoms, secCols, 3, 256, 32, dashAdjusting{})
 
 	if t0After == t0Before {
 		t.Fatal("tile 0 hash did not change after modifying section 0 value")
@@ -500,6 +500,16 @@ func TestDashPartialTileInvalidationAndAnimTouch(t *testing.T) {
 	if t2After != t2Before || t3After != t3Before {
 		t.Fatalf("unrelated tiles changed hash when only section 0 updated: t2 (%x->%x) t3 (%x->%x)",
 			t2Before, t2After, t3Before, t3After)
+	}
+
+	// Live slider drag on light.bed (section 1, tile 2-3) must NOT dirty unrelated tile 0.
+	t0Adj := hashDashTile(secs, secTops, secBottoms, secCols, 0, 256, 32, dashAdjusting{entity: "light.bed", value: 65})
+	t3Adj := hashDashTile(secs, secTops, secBottoms, secCols, 3, 256, 32, dashAdjusting{entity: "light.bed", value: 65})
+	if t0Adj != t0After {
+		t.Fatalf("slider drag in section 1 dirtied unrelated tile 0")
+	}
+	if t3Adj == t3After {
+		t.Fatalf("slider drag in section 1 failed to dirty tile 3")
 	}
 
 	// Verify animated touch coordinate inverse-mapping mid-ease AND M7 settled clipping.
@@ -793,11 +803,21 @@ func TestSpecializedV2ShadersCompileOnLLVMPipe(t *testing.T) {
 			disp.gpuUI.texOwner[fxSlotPage], disp.gpuUI.texOwner[fxSlotStrip])
 	}
 
-	// 2. Non-falling weather (fxFog) falls back cleanly to CPU.
+	// 2. Fog (kind=3), Wind (kind=4), and ClearNight (kind=5) run on GPU, while fxClear falls back cleanly to CPU.
 	fogS := loneS
 	fogS.picFx = fxFog
-	if _, ok := disp.tryGPUDashboard(fogS, now, false); ok {
-		t.Fatal("non-falling fxFog weather picture should fall back to CPU")
+	if _, ok := disp.tryGPUDashboard(fogS, now, false); !ok {
+		t.Fatal("fxFog weather picture should render on GPU")
+	}
+	windS := loneS
+	windS.picFx = fxWind
+	if _, ok := disp.tryGPUDashboard(windS, now, false); !ok {
+		t.Fatal("fxWind weather picture should render on GPU")
+	}
+	clearS := loneS
+	clearS.picFx = fxClear
+	if _, ok := disp.tryGPUDashboard(clearS, now, false); ok {
+		t.Fatal("fxClear weather picture should fall back to CPU")
 	}
 
 	// 3. Multi-card dashboard with one weather picture + longer listening sign runs on GPU with
@@ -922,5 +942,12 @@ func TestSpecializedV2ShadersCompileOnLLVMPipe(t *testing.T) {
 	}
 	if !foundTopSnow {
 		t.Fatal("M1 regression: full-screen clock snow after clipped dashboard picture rendered no pixels outside old clip rect")
+	}
+
+	// M4 regression guardrail: frosted skin packs (Card.Blur > 0) MUST stay on CPU so exact
+	// per-pixel frost and WCAG contrast are never replaced by solid GPU card fills.
+	frostPack(t, 1.0, 0)
+	if _, ok := disp.tryGPUDashboard(multiS, now, false); ok {
+		t.Fatal("M4 regression: frosted skin pack (Card.Blur > 0) bypassed CPU frost onto GPU")
 	}
 }

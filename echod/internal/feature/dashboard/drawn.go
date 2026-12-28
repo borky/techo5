@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/boards"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/redact"
@@ -259,6 +260,7 @@ type Drawn struct {
 	// Rooms is the page a room at a time, while Dashboard as is Rooms and the dashboard has any (a
 	// section with a heading card); empty, the page is drawn as Sections.
 	Rooms   []Room
+	Local   *LocalBoard // non-nil when showing a local on-device dashboard (local.go)
 	Theme   Theme
 	Problem string
 	// Connect is a Problem that is the device having no access to Home Assistant: the screen offers
@@ -461,6 +463,15 @@ func levelReached(p pending, e hass.LiveEntity) bool {
 func (f *Feature) Drawn(width int) Drawn {
 	d := config.Get().Dashboard
 	path := f.ActivePath()
+	if local, ok := drawnLocal(path); ok {
+		f.mu.Lock()
+		hasDrawn := f.drawn != nil
+		f.mu.Unlock()
+		if hasDrawn {
+			f.CloseDrawn()
+		}
+		return local
+	}
 	_, web := WebPage(path) // a dashcast web page, listed or no longer
 	for _, k := range d.Known {
 		web = web || k.Path == path && k.Streamed
@@ -601,6 +612,20 @@ func (f *Feature) CloseDrawn() {
 
 // Tap does what a tile's action says.
 func (f *Feature) Tap(a Action) {
+	if strings.HasPrefix(a.View, "techo5:") {
+		_ = boards.Get().ExecuteLink(a.View)
+		return
+	}
+	if boards.IsLocalPath(a.View) {
+		if bp, vp, ok := boards.SplitLocalPath(a.View); ok {
+			link := "techo5://dashboard/" + bp
+			if vp != "" {
+				link += "/" + vp
+			}
+			_ = boards.Get().ExecuteLink(link)
+			return
+		}
+	}
 	if strings.HasPrefix(a.View, "#") {
 		// A hash names something of the screen's own (LibraryPath, AlarmsPath, WeatherPath, RadarPath),
 		// which the screen opens itself; on a screen without it, it is nowhere to go rather than a view
@@ -636,10 +661,7 @@ func (f *Feature) Tap(a Action) {
 		f.Changed.Emit(struct{}{})
 		return
 	}
-	f.mu.Lock()
-	s := f.drawn
-	f.mu.Unlock()
-	if s == nil || a.Service == "" {
+	if a.Service == "" {
 		return
 	}
 	domain, service, ok := strings.Cut(a.Service, ".")
@@ -647,6 +669,22 @@ func (f *Feature) Tap(a Action) {
 		return
 	}
 	data := serviceData(a)
+	if boards.IsLocalPath(f.ActivePath()) {
+		safe.Go("local board tap service", func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := boards.Get().CallService(ctx, domain, service, data); err != nil {
+				slog.Warn("boards: tap service failed", "service", a.Service, "err", err)
+			}
+		})
+		return
+	}
+	f.mu.Lock()
+	s := f.drawn
+	f.mu.Unlock()
+	if s == nil {
+		return
+	}
 	// A media player's play or pause, next and back reach the whole group when Music Assistant plays
 	// there (transportTo). Which player that is takes a look at Home Assistant, so it is worked out with
 	// the call, off the goroutine the finger is on. Only the tile's own player is routed: a card that
@@ -688,12 +726,6 @@ func serviceData(a Action) map[string]any {
 // SetLevel sets a tile's level to v: a light's brightness, a cover's position, a thermostat's
 // temperature.
 func (f *Feature) SetLevel(a Adjust, v float64) {
-	f.mu.Lock()
-	s := f.drawn
-	f.mu.Unlock()
-	if s == nil {
-		return
-	}
 	v = a.Snap(v)
 	data := map[string]any{"entity_id": a.Entity}
 	var domain, service string
@@ -718,6 +750,22 @@ func (f *Feature) SetLevel(a Adjust, v float64) {
 		domain, service = "media_player", "volume_set"
 		data["volume_level"] = float64(int(v+0.5)) / 100
 	default:
+		return
+	}
+	if boards.IsLocalPath(f.ActivePath()) {
+		safe.Go("local board level service", func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := boards.Get().CallService(ctx, domain, service, data); err != nil {
+				slog.Warn("boards: level service failed", "service", domain+"."+service, "err", err)
+			}
+		})
+		return
+	}
+	f.mu.Lock()
+	s := f.drawn
+	f.mu.Unlock()
+	if s == nil {
 		return
 	}
 	// A player's volume says nothing about whether it is playing: the tile keeps that.

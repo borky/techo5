@@ -92,6 +92,16 @@ func (r *renderer) seekBar(v seekView, x0, x1, y int, pos, dur time.Duration, tr
 	thick := r.s(seekThick)
 	bar := image.Rect(x0, y-thick/2, x1, y-thick/2+thick)
 	r.roundRect(bar, thick/2, track)
+	if r.skipSeekLive {
+		r.npBarRect = bar
+		r.npFillCol = fill
+		r.npTappable = v.tappable()
+		if v.tappable() {
+			reach := r.s(seekReach)
+			r.seekBars.drew(seekZone{view: v, bar: bar, reach: image.Rect(bar.Min.X-r.s(8), y-reach, bar.Max.X+r.s(8), y+reach)})
+		}
+		return
+	}
 	done := bar
 	done.Max.X = bar.Min.X + seekFill(bar.Dx(), v.at(pos), dur)
 	if !done.Empty() {

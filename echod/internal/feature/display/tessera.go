@@ -16,6 +16,7 @@ import (
 	"golang.org/x/image/font"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/boards"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/tessera"
@@ -102,6 +103,9 @@ type sheetSource interface {
 func sheets() sheetSource {
 	if dashboard.Get().ActiveMode() == config.DashboardTessera {
 		return tessSheets{}
+	}
+	if boards.IsLocalPath(dashboard.Get().ActivePath()) {
+		return localBoardSheets{}
 	}
 	return dashboard.Get()
 }

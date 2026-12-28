@@ -1,0 +1,2294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TECHO5 — Local Dashboards</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #090e17;
+    --panel: #111a28;
+    --panel2: #162235;
+    --raised: #1b283b;
+    --border: #26354d;
+    --border-hi: #3a4f70;
+    --text: #f2f6fc;
+    --sub: #9fb0c9;
+    --accent: #60a5fa;
+    --primary: #2563eb;
+    --primary-h: #1d4ed8;
+    --danger: #f87171;
+    --danger-bg: rgba(248, 113, 113, .14);
+    --ok: #34d399;
+    --r-ctrl: 10px;
+    --r-panel: 16px;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .ic { width: 16px; height: 16px; flex: 0 0 auto; stroke: currentColor; fill: none; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  .ic-sm { width: 14px; height: 14px; }
+  .ic-lg { width: 18px; height: 18px; }
+
+  button, select, input, textarea {
+    font: inherit; color: var(--text);
+    background: var(--raised); border: 1px solid var(--border);
+    border-radius: var(--r-ctrl); padding: 7px 11px;
+    transition: background .12s, border-color .12s, opacity .12s;
+  }
+  button {
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    white-space: nowrap; font-weight: 500;
+    transition: background .12s, border-color .12s, opacity .12s, transform .08s ease-out;
+  }
+  button:active:not(:disabled) { transform: scale(.97); }
+  button:hover:not(:disabled) { background: #23334b; border-color: var(--border-hi); }
+  button:disabled { opacity: .42; cursor: not-allowed; }
+  button.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+  button.primary:hover:not(:disabled) { background: var(--primary-h); border-color: var(--primary-h); }
+  button.danger { background: var(--danger-bg); border-color: rgba(248,113,113,.38); color: #fda4af; }
+  button.danger:hover:not(:disabled) { background: rgba(248,113,113,.24); border-color: rgba(248,113,113,.65); }
+  button.ghost { background: transparent; border-color: transparent; color: var(--sub); padding: 6px 8px; }
+  button.ghost:hover:not(:disabled) { background: rgba(255,255,255,.07); color: var(--text); border-color: transparent; }
+  button.icon-btn { padding: 6px; min-width: 30px; min-height: 30px; }
+  button.active { background: rgba(96,165,250,.22); border-color: var(--accent); color: #fff; }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+
+  /* Home dashboard list */
+  header.home-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 22px; background: var(--panel); border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 5;
+  }
+  header.home-hdr h1 { margin: 0; font-size: 17px; display: flex; align-items: center; gap: 10px; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(96,165,250,.16); color: var(--accent); font-weight: 600; }
+  .pill.ok { background: rgba(52,211,153,.16); color: var(--ok); }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+  main.home-main {
+    display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px;
+    padding: 22px; max-width: 1440px; margin: 0 auto;
+  }
+  @media (max-width: 980px) { main.home-main { grid-template-columns: 1fr; } }
+
+  .card-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; align-content: start; }
+  .board-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-panel);
+    padding: 16px; display: flex; flex-direction: column; gap: 12px;
+    transition: border-color .15s, transform .12s;
+  }
+  .board-card:hover { border-color: var(--border-hi); }
+  .board-card h3 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .meta { color: var(--sub); font-size: 12px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .screen-box {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-panel);
+    padding: 16px; align-self: start;
+  }
+  .screen-box img { width: 100%; border-radius: 10px; background: #000; display: block; margin-top: 10px; border: 1px solid var(--border); }
+
+  /* Full-screen Studio Visual Editor */
+  #editorModal {
+    position: fixed; inset: 0; background: var(--bg); z-index: 40;
+    display: none; flex-direction: column;
+  }
+  #editorModal.open { display: flex; }
+
+  .ed-top {
+    min-height: 58px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border); flex: 0 0 auto;
+    flex-wrap: wrap;
+  }
+  body.session-expired #editorModal { top: 42px; }
+  .entity-hint { font-size: 11.5px; color: var(--sub); margin-top: 2px; }
+  .entity-hint.ok { color: var(--ok); }
+  .entity-hint.err { color: var(--danger); }
+  @keyframes dropSettle {
+    0% { box-shadow: 0 0 0 6px rgba(96,165,250,.55); transform: scale(1.015); }
+    100% { box-shadow: 0 0 0 3px rgba(96,165,250,.28); transform: scale(1); }
+  }
+  .ov-card.just-dropped { animation: dropSettle .28s ease-out; }
+  .ed-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  #edTitle { font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+  .save-status { font-size: 12px; color: var(--sub); padding: 2px 8px; border-radius: 999px; background: rgba(255,255,255,.05); }
+  .save-status.saving { color: var(--accent); background: rgba(96,165,250,.14); }
+  .save-status.err { color: #fda4af; background: var(--danger-bg); }
+
+  .ed-body {
+    flex: 1; display: grid; grid-template-columns: 248px minmax(0, 1fr) 324px; min-height: 0;
+  }
+  @media (max-width: 1120px) {
+    .ed-body { grid-template-columns: 210px minmax(0, 1fr) 290px; }
+  }
+  @media (max-width: 860px) {
+    .ed-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(260px, 1fr) 300px; }
+    .ed-tree { max-height: 160px; border-right: none; border-bottom: 1px solid var(--border); }
+    .ed-side { border-left: none; border-top: 1px solid var(--border); }
+  }
+
+  /* Left Structure Panel */
+  .ed-tree {
+    background: var(--panel); border-right: 1px solid var(--border);
+    overflow-y: auto; padding: 12px 10px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .tree-group { display: flex; flex-direction: column; gap: 4px; }
+  .tree-hdr {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em;
+    color: var(--sub); padding: 2px 6px;
+  }
+  .tree-row {
+    display: flex; align-items: center; gap: 7px; padding: 6px 8px; border-radius: 8px;
+    cursor: pointer; color: var(--text); font-size: 13px; border: 1px solid transparent;
+    min-height: 32px;
+  }
+  .tree-row:hover { background: rgba(255,255,255,.05); }
+  .tree-row.sel { background: rgba(96,165,250,.18); border-color: rgba(96,165,250,.55); color: #fff; }
+  .tree-row.indent { padding-left: 22px; font-size: 12.5px; color: #dbe6f7; }
+  .tree-row.indent2 { padding-left: 36px; font-size: 12px; color: var(--sub); }
+  .tree-row .t-lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tree-row .t-meta { font-size: 11px; color: var(--sub); flex: 0 0 auto; }
+  .tree-row .t-acts { display: flex; gap: 2px; opacity: .7; flex: 0 0 auto; }
+  .tree-row:hover .t-acts, .tree-row.sel .t-acts { opacity: 1; }
+  .tree-mini-btn {
+    background: transparent; border: none; color: var(--sub); padding: 3px; border-radius: 6px;
+    min-width: 22px; min-height: 22px;
+  }
+  .tree-mini-btn:hover { background: rgba(255,255,255,.12); color: var(--text); }
+  .tree-mini-btn.del:hover { background: var(--danger-bg); color: #fda4af; }
+
+  /* Center Canvas */
+  .stage-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #070b12; }
+  .stage-wrap {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    padding: 20px; overflow: auto; min-height: 0; position: relative;
+  }
+  .stage {
+    position: relative; display: inline-block; max-width: 100%; max-height: 100%;
+    border-radius: 14px; overflow: hidden;
+    box-shadow: 0 22px 64px rgba(0,0,0,.62), 0 0 0 1px rgba(255,255,255,.12);
+    user-select: none;
+  }
+  .stage img { display: block; max-width: 100%; max-height: calc(100vh - 150px); width: auto; height: auto; pointer-events: none; }
+  .overlay-layer { position: absolute; inset: 0; }
+  .stage-foot {
+    height: 40px; padding: 0 14px; background: var(--panel); border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--sub);
+    flex: 0 0 auto;
+  }
+
+  /* Interactive Canvas Overlays (strict z-order: sec < band < dock < card < slot < grip) */
+  .ov-sec {
+    position: absolute; border: 1px solid rgba(148,163,184,.28); border-radius: 12px;
+    pointer-events: auto; z-index: 1; transition: border-color .12s, background .12s;
+  }
+  .ov-sec.sel { border: 2px solid var(--accent); background: rgba(96,165,250,.06); }
+  .ov-sec.drop-hi { border: 2px solid var(--accent); background: rgba(96,165,250,.16); }
+  .ov-sec-hdr {
+    position: absolute; z-index: 4; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 8px; border-radius: 8px; cursor: pointer; font-size: 11px; font-weight: 600;
+    color: #dbeafe; background: rgba(17,26,40,.78); border: 1px solid rgba(96,165,250,.32);
+    backdrop-filter: blur(4px);
+  }
+  .ov-sec-hdr:hover, .ov-sec-hdr.drop-hi { border-color: var(--accent); background: rgba(30,48,74,.92); }
+  .ov-sec-hdr.sel { border-color: var(--accent); background: rgba(37,99,235,.88); color: #fff; }
+
+  .ov-band {
+    position: absolute; z-index: 2; border: 1px dashed rgba(148,163,184,.35); border-radius: 10px;
+    cursor: pointer; display: flex; align-items: center; padding: 0 10px; font-size: 11px; color: var(--sub);
+  }
+  .ov-band.has-cards { border-color: rgba(148,163,184,.18); }
+  .ov-band.drop-hi { border-color: var(--accent); background: rgba(96,165,250,.16); }
+
+  .ov-dock {
+    position: absolute; z-index: 3; border: 1.5px solid rgba(96,165,250,.38); border-radius: 12px;
+    cursor: pointer; transition: border-color .12s, background .12s;
+  }
+  .ov-dock:hover { border-color: rgba(96,165,250,.75); background: rgba(96,165,250,.06); }
+  .ov-dock.sel { border: 2px solid var(--accent); box-shadow: 0 0 0 2px rgba(96,165,250,.25); }
+  .ov-dock.drop-hi { border: 2px solid var(--accent); background: rgba(96,165,250,.18); }
+  .ov-dock-chip {
+    position: absolute; z-index: 8; display: flex; align-items: center; justify-content: center; gap: 5px;
+    padding: 0 6px; border-radius: 8px; cursor: pointer; font-size: 11px; font-weight: 600;
+    background: rgba(17,26,40,.88); color: #fff; border: 1px solid rgba(96,165,250,.48);
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
+  .ov-dock-chip:hover, .ov-dock-chip.sel { background: var(--primary); border-color: var(--accent); }
+  .ov-dock-add {
+    position: absolute; z-index: 8; display: flex; align-items: center; justify-content: center;
+    border-radius: 8px; cursor: pointer; background: rgba(37,99,235,.82); color: #fff;
+    border: 1px solid rgba(147,197,253,.55);
+  }
+  .ov-dock-add:hover { background: var(--primary); }
+
+  .ov-card {
+    position: absolute; z-index: 5; border: 1.5px solid transparent; border-radius: 12px;
+    cursor: grab; transition: border-color .1s, box-shadow .1s, background .1s;
+  }
+  .ov-card:hover { border-color: rgba(96,165,250,.75); background: rgba(96,165,250,.05); }
+  .ov-card.sel { border: 2px solid var(--accent); box-shadow: 0 0 0 3px rgba(96,165,250,.28); }
+  .ov-card.dragging { opacity: .45; cursor: grabbing; }
+  .ov-card.drop-hi { border: 2px solid var(--accent); background: rgba(96,165,250,.20); box-shadow: inset 0 3px 0 var(--accent); }
+  .ov-card-grip {
+    position: absolute; top: 4px; right: 4px; width: 22px; height: 22px; border-radius: 6px;
+    background: rgba(17,26,40,.82); color: #cbd5e1; border: 1px solid rgba(255,255,255,.15);
+    display: none; align-items: center; justify-content: center; pointer-events: none;
+  }
+  .ov-card:hover .ov-card-grip, .ov-card.sel .ov-card-grip { display: flex; }
+
+  .ov-slot {
+    position: absolute; z-index: 6; border: 1.5px dashed rgba(96,165,250,.48); border-radius: 10px;
+    cursor: pointer; background: rgba(96,165,250,.06);
+    display: flex; align-items: center; justify-content: center; gap: 5px;
+    font-size: 12px; font-weight: 600; color: var(--accent);
+    transition: background .12s, border-color .12s;
+  }
+  .ov-slot:hover, .ov-slot.drop-hi { background: rgba(96,165,250,.20); border-color: var(--accent); border-style: solid; }
+
+  .ov-grip {
+    position: absolute; z-index: 7; cursor: col-resize; touch-action: none;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .ov-grip::after {
+    content: ""; width: 4px; height: 42px; max-height: 60%; border-radius: 999px;
+    background: rgba(148,163,184,.42); transition: background .12s, height .12s, width .12s;
+  }
+  .ov-grip:hover::after, .ov-grip.dragging::after {
+    width: 5px; height: 64px; background: var(--accent);
+    box-shadow: 0 0 0 3px rgba(96,165,250,.25);
+  }
+  .ov-grip-guide {
+    position: absolute; top: 0; bottom: 0; width: 2px; background: var(--accent);
+    z-index: 9; pointer-events: none; box-shadow: 0 0 10px rgba(96,165,250,.7);
+  }
+  .ov-grip-badge {
+    position: absolute; top: 50%; transform: translate(-50%, -50%);
+    padding: 4px 9px; border-radius: 999px; background: #172554; color: #fff;
+    border: 1px solid var(--accent); font-size: 11px; font-weight: 600; white-space: nowrap;
+    pointer-events: none; z-index: 10; box-shadow: 0 6px 18px rgba(0,0,0,.45);
+  }
+  .session-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 18px; background: rgba(185,28,28,.92); color: #fff; font-size: 13px;
+    position: sticky; top: 0; z-index: 95; border-bottom: 1px solid rgba(255,255,255,.18);
+  }
+  .session-banner.show { display: flex; }
+  .session-banner a { color: #fff; font-weight: 600; text-decoration: underline; }
+
+  /* Right Inspector Panel */
+  .ed-side {
+    background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .insp-head {
+    padding: 14px 16px; border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 10px; flex: 0 0 auto;
+  }
+  .insp-title { font-size: 15px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .insp-sub { font-size: 12px; color: var(--sub); }
+  .insp-body { padding: 14px 16px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px; }
+  .row-field { display: flex; flex-direction: column; gap: 5px; }
+  .row-field label { font-size: 12px; font-weight: 500; color: var(--sub); }
+  .row-field input[type=checkbox] { width: auto; accent-color: var(--primary); }
+  .check-line { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); cursor: pointer; }
+  .seg-group {
+    display: flex; gap: 4px; padding: 3px; border-radius: 9px;
+    background: #0c121d; border: 1px solid var(--border);
+  }
+  .seg-btn {
+    flex: 1; justify-content: center; padding: 6px 8px; font-size: 12px; border-radius: 6px;
+    background: transparent; border: 1px solid transparent; color: var(--sub);
+  }
+  .seg-btn:hover { color: var(--text); background: rgba(255,255,255,.04); }
+  .seg-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+
+  /* List Editor (entities / navigation views) */
+  .list-ed { display: flex; flex-direction: column; gap: 6px; }
+  .list-item {
+    display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; font-size: 12.5px;
+  }
+  .list-item .li-main { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .list-item .li-sub { font-size: 11px; color: var(--sub); display: block; overflow: hidden; text-overflow: ellipsis; }
+  .list-add-row { display: flex; gap: 6px; margin-top: 4px; }
+  .list-add-row input, .list-add-row select { flex: 1; min-width: 0; }
+
+  /* Modal Dialogs */
+  .modal-sm {
+    position: fixed; inset: 0; background: rgba(4,7,13,.72); backdrop-filter: blur(4px);
+    display: none; align-items: center; justify-content: center; z-index: 70; padding: 16px;
+  }
+  .modal-sm.open { display: flex; }
+  .modal-card {
+    background: var(--panel); border: 1px solid var(--border-hi); border-radius: var(--r-panel);
+    padding: 20px; width: min(500px, 100%); max-height: 86vh; overflow-y: auto;
+    box-shadow: 0 24px 64px rgba(0,0,0,.6);
+  }
+  .modal-card.wide { width: min(640px, 100%); }
+  .modal-card h3 { margin: 0 0 12px; font-size: 16px; }
+  .card-pick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; margin: 12px 0; }
+  .card-pick-btn {
+    flex-direction: column; align-items: flex-start; text-align: left; padding: 10px 12px; gap: 3px;
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .card-pick-btn:hover { background: var(--raised); border-color: var(--accent); }
+  .card-pick-btn small { color: var(--sub); font-weight: 400; font-size: 11.5px; white-space: normal; }
+  .edge-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin: 8px 0; }
+  .edge-opt { justify-content: flex-start; padding: 10px 12px; background: var(--panel2); }
+  .edge-opt.active { background: rgba(37,99,235,.22); border-color: var(--accent); }
+
+  .empty-box {
+    padding: 24px; text-align: center; color: var(--sub);
+    border: 1px dashed var(--border); border-radius: 12px; background: rgba(255,255,255,.02);
+  }
+
+  .toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    background: #172338; border: 1px solid var(--border-hi); color: #fff;
+    padding: 9px 16px; border-radius: 999px; font-size: 13px; display: none; z-index: 90;
+    box-shadow: 0 10px 30px rgba(0,0,0,.5);
+  }
+</style>
+</head>
+<body>
+<div class="session-banner" id="sessionBanner">
+  <span id="sessionBannerMsg">Setup session expired — re-open Setup on the device to continue editing.</span>
+  <a id="sessionBannerLink" href="/setup" target="_blank" rel="noopener">Re-open Setup →</a>
+</div>
+<header class="home-hdr">
+  <h1><span id="homeTitle">Local Dashboards</span> <span class="pill" id="haStatus">Home Assistant</span></h1>
+  <div class="bar">
+    <button id="btnSoundToggle" class="ghost" title="Toggle dashboard touch sounds"><svg class="ic"><use href="#i-sound"/></svg><span id="lblSoundToggle">Sounds on</span></button>
+    <button id="btnNewTemplate" class="primary"><svg class="ic"><use href="#i-spark"/></svg><span id="lblNewTemplate">New from template</span></button>
+    <button id="btnNewBlank"><svg class="ic"><use href="#i-plus"/></svg><span id="lblNewBlank">Blank dashboard</span></button>
+    <button id="btnImport"><svg class="ic"><use href="#i-upload"/></svg><span id="lblImport">Import</span></button>
+    <a id="lnkBackSetup" href="/setup" style="color:var(--sub);text-decoration:none;margin-left:6px;font-size:13px">← Setup</a>
+  </div>
+</header>
+
+<main class="home-main">
+  <section class="card-list" id="boardList"></section>
+  <aside class="screen-box">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+      <strong id="lblDeviceScreen">Device Screen</strong>
+      <div class="bar">
+        <button id="btnLiveToggle" class="ghost">Still</button>
+        <button id="btnSnap" class="ghost"><svg class="ic ic-sm"><use href="#i-refresh"/></svg><span id="lblRefresh">Refresh</span></button>
+      </div>
+    </div>
+    <img id="screenImg" alt="Device screen">
+    <div id="screenAgo" style="font-size:12px;color:var(--sub);margin-top:8px"></div>
+  </aside>
+</main>
+
+<!-- Studio Visual Editor -->
+<div id="editorModal">
+  <div class="ed-top">
+    <div class="ed-title-wrap">
+      <button id="edClose" class="ghost"><svg class="ic"><use href="#i-back"/></svg><span id="lblBack">Back</span></button>
+      <span id="edTitle"></span>
+      <span class="save-status" id="edSaveStatus">Saved</span>
+    </div>
+    <div class="bar">
+      <button id="edUndo" class="icon-btn" title="Undo (Ctrl+Z)" disabled><svg class="ic"><use href="#i-undo"/></svg></button>
+      <button id="edRedo" class="icon-btn" title="Redo (Ctrl+Y)" disabled><svg class="ic"><use href="#i-redo"/></svg></button>
+      <select id="edViewport" title="Preview viewport">
+        <option id="optVpDevice" value="device">This device</option>
+        <option id="optVpCreated" value="created">Created size</option>
+        <option value="960x480">Show 5 (960×480)</option>
+        <option value="1280x800">Show 8 (1280×800)</option>
+        <option value="480x960">Portrait Panel (480×960)</option>
+        <option value="1920x1080">Skylight (1920×1080)</option>
+        <option value="1280x720">Tablet (1280×720)</option>
+      </select>
+      <select id="edThemeMode" title="Theme preview">
+        <option id="optThAuto" value="auto">Theme: Auto</option>
+        <option id="optThDark" value="dark">Dark</option>
+        <option id="optThLight" value="light">Light</option>
+      </select>
+      <button id="edSoundToggle" class="icon-btn ghost" title="Toggle touch sounds"><svg class="ic"><use href="#i-sound"/></svg></button>
+      <button id="edPreviewToggle" title="Toggle clean viewing preview"><svg class="ic"><use href="#i-eye"/></svg><span id="lblPreview">Preview</span></button>
+      <button id="edDiscard" class="danger"><svg class="ic"><use href="#i-x"/></svg><span id="lblDiscard">Discard</span></button>
+      <button id="edDone" class="primary"><svg class="ic"><use href="#i-check"/></svg><span id="lblDone">Done</span></button>
+    </div>
+  </div>
+
+  <div class="ed-body">
+    <aside class="ed-tree" id="edTree"></aside>
+
+    <div class="stage-col">
+      <div class="stage-wrap" id="edStageWrap">
+        <div class="stage" id="edStage">
+          <img id="edPreviewImg" alt="Dashboard preview">
+          <div class="overlay-layer" id="edOverlay"></div>
+        </div>
+      </div>
+      <div class="stage-foot">
+        <span id="edVpInfo">1280 × 800</span>
+        <div class="bar">
+          <button id="edScrollUp" class="ghost icon-btn" title="Scroll up" disabled><svg class="ic ic-sm"><use href="#i-up"/></svg></button>
+          <span id="edScrollInfo">Top</span>
+          <button id="edScrollDown" class="ghost icon-btn" title="Scroll down" disabled><svg class="ic ic-sm"><use href="#i-down"/></svg></button>
+        </div>
+      </div>
+    </div>
+
+    <aside class="ed-side">
+      <div class="insp-head">
+        <div class="insp-title">
+          <span id="propTitle">Board</span>
+        </div>
+        <div class="insp-sub" id="propSub"></div>
+        <div class="bar" id="propActions"></div>
+      </div>
+      <div class="insp-body" id="propForm"></div>
+    </aside>
+  </div>
+</div>
+
+<!-- Shared Modal & Entity Datalist -->
+<div class="modal-sm" id="dialogModal"><div class="modal-card" id="dialogBody"></div></div>
+<datalist id="entityCatalogList"></datalist>
+<div class="toast" id="toast"></div>
+
+<!-- Inline 24x24 SVG Icon Sprite (zero external dependencies) -->
+<svg style="display:none" aria-hidden="true">
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M19 12H5M12 19l-7-7 7-7"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/></symbol>
+  <symbol id="i-dock" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15h18"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 17l9 5 9-5"/></symbol>
+  <symbol id="i-card" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10h6M7 14h10"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2Z"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5"/></symbol>
+  <symbol id="i-tv" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></symbol>
+  <symbol id="i-sound" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></symbol>
+  <symbol id="i-sound-off" viewBox="0 0 24 24"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="m23 9-6 6M17 9l6 6"/></symbol>
+</svg>
+
+<script>
+(() => {
+  const T = window.__T || {};
+  const t = (k, fallback) => T[k] || fallback;
+  const fieldLabelMap = {
+    'Title': 'board_web_name', 'Name': 'board_web_name',
+    'Edge': 'board_edge', 'Style': 'board_style',
+    'Color': 'board_popup_color', 'Views': 'board_web_views',
+    'Docks': 'board_web_docks', 'Dashboard': 'board_web_dashboard',
+    'Section': 'board_section', 'Card': 'board_card',
+  };
+  const tFieldLabel = (lbl) => (fieldLabelMap[lbl] ? t(fieldLabelMap[lbl], lbl) : lbl);
+  if (window.__LANG) document.documentElement.lang = window.__LANG;
+
+  let ws = null, nextId = 1, pending = new Map();
+  const studioClientId = 'tab_' + Math.random().toString(36).slice(2, 10) + '_' + Date.now().toString(36);
+  let screenSize = {width: 1280, height: 800};
+  let liveScreen = localStorage.getItem('techo5_live_screen') === '1';
+  let liveTimer = null;
+  let lastScreenTime = '';
+  let touchSounds = true;
+  let audioCtx = null;
+  let catalogEntities = [];
+
+  // Subtle Web Audio tactile feedback synced with device's touch_sounds setting.
+  function playWebClick(kind = 'tap') {
+    if (!touchSounds) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!audioCtx) audioCtx = new AC();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = 'sine';
+      if (kind === 'pick') {
+        osc.frequency.setValueAtTime(520, now);
+        osc.frequency.exponentialRampToValueAtTime(760, now + 0.035);
+      } else if (kind === 'drop') {
+        osc.frequency.setValueAtTime(720, now);
+        osc.frequency.exponentialRampToValueAtTime(520, now + 0.045);
+      } else {
+        osc.frequency.setValueAtTime(920, now);
+      }
+      g.gain.setValueAtTime(0.035, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + (kind === 'tap' ? 0.025 : 0.05));
+      osc.connect(g); g.connect(audioCtx.destination);
+      osc.start(now); osc.stop(now + 0.055);
+    } catch (_) {}
+  }
+
+  function applyStaticLocale() {
+    const set = (id, k, fb) => { const el = document.getElementById(id); if (el) el.textContent = t(k, fb); };
+    set('homeTitle', 'board_web_title', 'Local Dashboards');
+    set('lblNewTemplate', 'board_web_new_template', 'New from template');
+    set('lblNewBlank', 'board_web_new_blank', 'Blank dashboard');
+    set('lblImport', 'board_web_import', 'Import');
+    set('lnkBackSetup', 'board_web_back_setup', '← Setup');
+    set('lblDeviceScreen', 'board_web_device_screen', 'Device Screen');
+    set('lblRefresh', 'board_web_refresh', 'Refresh');
+    set('lblBack', 'board_web_back', 'Back');
+    set('edSaveStatus', 'board_web_saved', 'Saved');
+    set('optVpDevice', 'board_web_this_device', 'This device');
+    set('optVpCreated', 'board_web_created_size', 'Created size');
+    set('optThAuto', 'board_web_theme_auto', 'Theme: Auto');
+    set('optThDark', 'board_web_theme_dark', 'Dark');
+    set('optThLight', 'board_web_theme_light', 'Light');
+    set('lblPreview', 'board_web_preview', 'Preview');
+    set('lblDiscard', 'board_discard', 'Discard');
+    set('lblDone', 'board_done', 'Done');
+    set('sessionBannerMsg', 'board_web_session_exp', 'Setup session expired — re-open Setup on the device to continue editing.');
+    set('sessionBannerLink', 'board_web_reopen_setup', 'Re-open Setup →');
+    document.title = 'TECHO5 — ' + t('board_web_title', 'Local Dashboards');
+  }
+
+  function updateSoundButtons() {
+    const ic = touchSounds ? 'i-sound' : 'i-sound-off';
+    const lbl = touchSounds ? t('board_web_sounds_on', 'Sounds on') : t('board_web_sounds_off', 'Sounds off');
+    const b1 = document.getElementById('btnSoundToggle');
+    if (b1) b1.innerHTML = svg(ic) + `<span>${esc(lbl)}</span>`;
+    const b2 = document.getElementById('edSoundToggle');
+    if (b2) { b2.innerHTML = svg(ic); b2.title = lbl; }
+  }
+
+  async function toggleTouchSounds() {
+    try {
+      const res = await cmd('dashboardSoundPref', {enabled: !touchSounds});
+      touchSounds = !!res.enabled;
+      updateSoundButtons();
+      if (touchSounds) playWebClick('tap');
+      toast(touchSounds ? t('board_web_sounds_on', 'Sounds on') : t('board_web_sounds_off', 'Sounds off'));
+    } catch (e) { toast(e.message); }
+  }
+
+  // Serialized mutation queue prevents fast clicks from racing on ed.rev or wiping undo history.
+  let editQueue = Promise.resolve();
+  let previewSeq = 0, settingsSeq = 0;
+
+  let ed = {
+    open: false, id: null, rev: null, doc: null, initialDoc: null, view: '',
+    ownRevs: new Set(), pendingEdits: 0, deferredRevs: [], gripDragging: false,
+    cleanPreview: false, scroll: 0, maxScroll: 0, scrollTimer: null,
+    undo: [], redo: [], report: null, sel: {kind: 'dashboard'}, drag: null
+  };
+
+  function svg(id, cls = 'ic') {
+    return `<svg class="${cls}"><use href="#${id}"/></svg>`;
+  }
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function toast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg; el.style.display = 'block';
+    clearTimeout(toast._t); toast._t = setTimeout(() => el.style.display = 'none', 3000);
+  }
+  function setSaveStatus(text, cls = '') {
+    const el = document.getElementById('edSaveStatus');
+    el.textContent = text;
+    el.className = 'save-status' + (cls ? ' ' + cls : '');
+  }
+
+  // --- Transport (WebSocket + HTTP CSRF fallback) ---
+  function connectWS() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const sock = new WebSocket(proto + '//' + location.host + '/dashboards/api/ws');
+    ws = sock;
+    sock.onopen = () => {
+      hideSessionExpired();
+      sock.send(JSON.stringify({type:'subscribe', topics:['dashboards']}));
+      if (ed.open && ed.pendingEdits === 0) checkExternalRev();
+    };
+    sock.onmessage = (ev) => {
+      const m = JSON.parse(ev.data);
+      const mid = m.id !== undefined && m.id !== null ? String(m.id) : '';
+      if (m.type === 'result' && pending.has(mid)) {
+        const p = pending.get(mid); pending.delete(mid);
+        m.ok ? p.resolve(m.data) : p.reject(new Error(m.error || 'Command failed'));
+      } else if (m.type === 'session_expired') {
+        showSessionExpired(t('board_web_session_exp', 'Setup session expired — re-open Setup on the device to continue editing.'));
+      } else if (m.type === 'update') {
+        handleEvent(m.event);
+      } else if (m.type === 'event') {
+        handleEvent(m.data || m.event);
+      }
+    };
+    sock.onclose = () => {
+      if (ws === sock) ws = null;
+      for (const [, p] of pending) {
+        p.reject(new Error('Connection closed'));
+      }
+      pending.clear();
+      setTimeout(connectWS, 2000);
+    };
+  }
+
+  function cmd(name, params = {}) {
+    if (ws && ws.readyState === 1) {
+      return new Promise((resolve, reject) => {
+        const id = String(nextId++);
+        pending.set(id, {resolve, reject});
+        ws.send(JSON.stringify({type:'command', id, name, params}));
+      });
+    }
+    return fetch('/dashboards/api/commands/' + encodeURIComponent(name), {
+      method: 'POST',
+      headers: {'Content-Type':'application/json', 'X-Requested-With':'XMLHttpRequest'},
+      body: JSON.stringify(params || {})
+    }).then(async (r) => {
+      const j = await r.json().catch(() => ({ok: false, error: 'HTTP ' + r.status}));
+      if (r.status === 401) {
+        showSessionExpired(t('board_web_session_exp', 'Setup session expired — re-open Setup on the device to continue editing.'));
+      } else if (r.ok && j.ok) {
+        hideSessionExpired();
+      }
+      if (!r.ok || !j.ok) throw new Error(j.error || ('HTTP ' + r.status));
+      return j.data;
+    });
+  }
+
+  function showSessionExpired(msg) {
+    const b = document.getElementById('sessionBanner');
+    if (b) {
+      document.getElementById('sessionBannerMsg').textContent = msg;
+      b.classList.add('show');
+      document.body.classList.add('session-expired');
+    }
+    toast(msg);
+  }
+
+  function hideSessionExpired() {
+    const b = document.getElementById('sessionBanner');
+    if (b) b.classList.remove('show');
+    document.body.classList.remove('session-expired');
+  }
+
+  function enqueue(fn) {
+    const run = editQueue.then(fn, fn);
+    editQueue = run.catch(() => {});
+    return run;
+  }
+
+  function flushDeferredRevs() {
+    if (ed.pendingEdits > 0 || !ed.deferredRevs.length) return;
+    const revs = ed.deferredRevs.splice(0);
+    const hasForeign = revs.some(r => r && !ed.ownRevs.has(r));
+    if (hasForeign && ed.open) {
+      toast('Dashboard updated elsewhere — reloaded');
+      ed.undo = []; ed.redo = [];
+      reloadEditorDoc(true);
+    }
+  }
+
+  async function checkExternalRev() {
+    if (!ed.open || !ed.id || ed.pendingEdits > 0) return;
+    try {
+      const res = await cmd('dashboardRev', {id: ed.id});
+      if (ed.open && res && res.rev && res.rev !== ed.rev) {
+        toast('Dashboard updated elsewhere — reloaded');
+        ed.undo = []; ed.redo = [];
+        await reloadEditorDoc(true);
+      }
+    } catch (_) {}
+  }
+
+  function handleEvent(ev) {
+    if (!ev) return;
+    if (ev.action === 'created' || ev.action === 'updated' || ev.action === 'deleted' || ev.action === 'default_changed' || ev.action === 'sync_applied') {
+      refreshList();
+    }
+    if (ed.open && ev.action === 'sync_applied') {
+      if (ed.pendingEdits === 0) checkExternalRev();
+      else ed.deferredRevs.push('__sync__');
+      return;
+    }
+    if (ed.open && ev.action === 'deleted' && ev.id === ed.id) {
+      toast('Dashboard was deleted elsewhere');
+      closeEditor(false);
+      return;
+    }
+    if (ed.open && ev.id === ed.id && ev.rev && ev.rev !== ed.rev && !ed.ownRevs.has(ev.rev)) {
+      if (ed.pendingEdits > 0) {
+        ed.deferredRevs.push(ev.rev);
+      } else {
+        toast('Dashboard updated elsewhere — reloaded');
+        ed.undo = []; ed.redo = [];
+        reloadEditorDoc(true);
+      }
+    }
+  }
+
+  // --- Catalog for Entity Autocomplete ---
+  async function loadCatalog() {
+    try {
+      const res = await cmd('dashboardCatalog');
+      catalogEntities = (res.entities || []).sort((a, b) => a.entity_id.localeCompare(b.entity_id));
+      const dl = document.getElementById('entityCatalogList');
+      dl.innerHTML = catalogEntities.map(e =>
+        `<option value="${esc(e.entity_id)}">${esc(e.friendly_name || e.entity_id)}${e.area ? ' · ' + esc(e.area) : ''}</option>`
+      ).join('');
+      const st = document.getElementById('haStatus');
+      st.textContent = res.connected ? `Home Assistant · ${catalogEntities.length} entities` : 'Home Assistant offline';
+      st.className = 'pill' + (res.connected ? ' ok' : '');
+    } catch (_) {}
+  }
+
+  // --- Home Dashboard List ---
+  async function refreshList() {
+    try {
+      const data = await cmd('dashboardList');
+      if (data.screen_size) screenSize = data.screen_size;
+      if (typeof data.touch_sounds === 'boolean') {
+        touchSounds = data.touch_sounds;
+        updateSoundButtons();
+      }
+      const list = document.getElementById('boardList');
+      list.innerHTML = '';
+      const boards = data.dashboards || [];
+      if (!boards.length) {
+        list.innerHTML = `<div class="empty-box" style="grid-column:1/-1">
+          <p style="margin:0 0 12px">No local dashboards yet. Start from a template to auto-fill cards from your Home Assistant entities.</p>
+          <button class="primary" onclick="document.getElementById('btnNewTemplate').click()">${svg('i-spark')}New from template</button>
+        </div>`;
+        return;
+      }
+      for (const b of boards) {
+        const viewCount = Array.isArray(b.views) ? b.views.length : Number(b.views || 0);
+        const el = document.createElement('div');
+        el.className = 'board-card';
+        el.innerHTML = `
+          <div>
+            <h3>${esc(b.title)} ${b.default ? '<span class="pill ok">Default</span>' : ''}</h3>
+            <div class="meta"><span>/${esc(b.path)}</span><span>${viewCount} view${viewCount === 1 ? '' : 's'}</span><span>Skin: ${esc(b.skin)}</span></div>
+          </div>
+          <div class="bar">
+            <button class="primary" data-act="edit">${svg('i-edit','ic ic-sm')}${esc(t('board_web_edit','Edit'))}</button>
+            <button data-act="open">${svg('i-tv','ic ic-sm')}${esc(t('board_web_show','Show'))}</button>
+            <button data-act="devEdit">${esc(t('board_web_on_device','On device'))}</button>
+            <button class="ghost icon-btn" data-act="dup" title="${esc(t('board_duplicate','Duplicate'))}">${svg('i-copy','ic ic-sm')}</button>
+            <button class="ghost icon-btn" data-act="export" title="Export JSON">${svg('i-download','ic ic-sm')}</button>
+            <button class="danger icon-btn" data-act="del" title="${esc(t('board_remove','Remove'))}">${svg('i-trash','ic ic-sm')}</button>
+          </div>`;
+        el.querySelector('[data-act="edit"]').onclick = () => openEditor(b.id);
+        el.querySelector('[data-act="open"]').onclick = async () => {
+          await cmd('openNativeDashboard', {path: b.path});
+          toast('Opened on device');
+          setTimeout(refreshScreen, 400);
+        };
+        el.querySelector('[data-act="devEdit"]').onclick = async () => {
+          try { await cmd('editNativeDashboard', {id: b.id}); toast('Opened on-device editor'); setTimeout(refreshScreen, 400); }
+          catch (e) { toast(e.message); }
+        };
+        el.querySelector('[data-act="dup"]').onclick = async () => {
+          await cmd('dashboardDuplicate', {id: b.id});
+          toast('Dashboard duplicated'); refreshList();
+        };
+        el.querySelector('[data-act="export"]').onclick = async () => {
+          const res = await cmd('dashboardExport', {id: b.id, entities: true});
+          const blob = new Blob([res.json], {type:'application/json'});
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob); a.download = res.filename || (b.path + '.dashboard.json'); a.click();
+        };
+        el.querySelector('[data-act="del"]').onclick = () => confirmModal(
+          `Remove "${b.title}"?`,
+          'This permanently deletes this local dashboard from the device.',
+          'Remove dashboard',
+          async () => { await cmd('dashboardDelete', {id: b.id, rev: b.rev}); toast('Dashboard removed'); refreshList(); }
+        );
+        list.appendChild(el);
+      }
+    } catch (e) { toast(e.message); }
+  }
+
+  async function refreshScreen() {
+    const img = document.getElementById('screenImg');
+    const ago = document.getElementById('screenAgo');
+    try {
+      const r = await fetch('/dashboards/api/screen.png?t=' + Date.now(), {cache: 'no-store'});
+      if (r.status === 401) {
+        showSessionExpired(t('board_web_session_exp', 'Setup session expired — re-open Setup on the device to continue editing.'));
+        img.style.opacity = '.42';
+        ago.textContent = (lastScreenTime ? lastScreenTime + ' · ' : '') + 'Session expired';
+        return;
+      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const old = img.dataset.blobUrl;
+      img.onload = () => { if (old) URL.revokeObjectURL(old); };
+      img.dataset.blobUrl = url;
+      img.style.display = 'block';
+      img.style.opacity = '1';
+      img.src = url;
+      lastScreenTime = 'Updated ' + new Date().toLocaleTimeString();
+      ago.textContent = lastScreenTime;
+    } catch (_) {
+      if (!img.getAttribute('src')) img.style.display = 'none';
+      else img.style.opacity = '.45';
+      ago.textContent = (lastScreenTime ? lastScreenTime + ' · ' : '') + 'Screen capture unavailable';
+    }
+  }
+  function updateLiveUI() {
+    const btn = document.getElementById('btnLiveToggle');
+    btn.textContent = liveScreen ? t('board_web_live', 'Live (5s)') : t('board_web_still', 'Still');
+    btn.className = liveScreen ? 'active' : 'ghost';
+    clearInterval(liveTimer);
+    if (liveScreen) liveTimer = setInterval(() => { if (!document.hidden) refreshScreen(); }, 5000);
+  }
+
+  // --- Studio Editor Lifecycle ---
+  async function openEditor(id) {
+    const res = await cmd('dashboardGet', {id});
+    ed.open = true; ed.id = res.id; ed.rev = res.rev; ed.doc = res.doc;
+    ed.initialDoc = structuredClone(res.doc);
+    ed.view = (res.doc.views && res.doc.views[0]) ? res.doc.views[0].path : 'main';
+    ed.cleanPreview = false; ed.scroll = 0; ed.maxScroll = 0;
+    ed.undo = []; ed.redo = []; ed.ownRevs = new Set([res.rev]); ed.deferredRevs = [];
+    ed.sel = {kind: 'dashboard'};
+    ed.justDroppedSel = null;
+    document.getElementById('edPreviewToggle').classList.remove('active');
+    history.pushState({techo5Editor: id}, '');
+    document.getElementById('editorModal').classList.add('open');
+    setSaveStatus(t('board_web_saved', 'Saved'));
+    syncEditorChrome();
+    loadCatalog(); // refresh HA entity catalog in background so newly added entities resolve
+    await renderPreview();
+    await loadSettings(ed.sel);
+  }
+
+  function closeEditor(fromPop) {
+    if (!ed.open) return;
+    ed.open = false;
+    document.getElementById('editorModal').classList.remove('open');
+    if (!fromPop && history.state && history.state.techo5Editor) history.back();
+    refreshList();
+  }
+  window.addEventListener('popstate', () => { if (ed.open) closeEditor(true); });
+
+  async function reloadEditorDoc(resetDiscard = false) {
+    const res = await cmd('dashboardGet', {id: ed.id, passive: true});
+    ed.rev = res.rev; ed.doc = res.doc; ed.ownRevs.add(res.rev);
+    if (resetDiscard) ed.initialDoc = structuredClone(res.doc);
+    if (!ed.doc.views.some(v => v.path === ed.view) && ed.doc.views.length) {
+      ed.view = ed.doc.views[0].path;
+    }
+    syncEditorChrome();
+    await renderPreview(true);
+    await loadSettings(ed.sel, true);
+  }
+
+  function syncEditorChrome() {
+    document.getElementById('edTitle').textContent = ed.doc.title || ed.id;
+    document.getElementById('edUndo').disabled = ed.undo.length === 0;
+    document.getElementById('edRedo').disabled = ed.redo.length === 0;
+    renderStructureTree();
+  }
+
+  function cardDisplayName(c) {
+    if (!c) return 'Card';
+    return c.name || c.heading || c.title || c.entity || c.type || 'Card';
+  }
+
+  function selMatches(a, b) {
+    if (!a || !b || a.kind !== b.kind) return false;
+    switch (a.kind) {
+      case 'dashboard': return true;
+      case 'view': return a.view === b.view;
+      case 'dock': return a.dock === b.dock;
+      case 'section': return a.view === b.view && a.section === b.section;
+      case 'card':
+        if (a.band === 'dock' || b.band === 'dock') return a.band === 'dock' && b.band === 'dock' && a.dock === b.dock && a.index === b.index;
+        return a.view === b.view && (a.band||'') === (b.band||'') && a.section === b.section && a.index === b.index;
+    }
+    return false;
+  }
+
+  async function selectTarget(target, switchView = false) {
+    if (switchView && target.view && target.view !== ed.view) {
+      ed.view = target.view;
+      ed.scroll = 0;
+    }
+    ed.sel = target;
+    renderStructureTree();
+    drawOverlay(ed.report);
+    if (switchView) await renderPreview();
+    await loadSettings(ed.sel);
+  }
+
+  // --- Left Structure Tree (Dashboard -> Views -> Sections & Cards -> Docks) ---
+  function renderStructureTree() {
+    const tree = document.getElementById('edTree');
+    if (!ed.doc) { tree.innerHTML = ''; return; }
+    tree.innerHTML = '';
+
+    // 1. Dashboard root
+    const gBoard = document.createElement('div');
+    gBoard.className = 'tree-group';
+    gBoard.innerHTML = `<div class="tree-hdr"><span>${esc(t('board_web_dashboard', 'Dashboard'))}</span></div>`;
+    const rBoard = makeTreeRow(svg('i-layers','ic ic-sm'), ed.doc.title || ed.id, ed.doc.theme?.id || 'default', selMatches(ed.sel, {kind:'dashboard'}), '');
+    rBoard.onclick = () => selectTarget({kind:'dashboard'});
+    gBoard.appendChild(rBoard);
+    tree.appendChild(gBoard);
+
+    // 2. Views + Active View's Sections & Cards
+    const gViews = document.createElement('div');
+    gViews.className = 'tree-group';
+    const vh = document.createElement('div');
+    vh.className = 'tree-hdr';
+    vh.innerHTML = `<span>${esc(t('board_web_views', 'Views'))} · ${(ed.doc.views||[]).length}</span>`;
+    const btnAddV = document.createElement('button');
+    btnAddV.className = 'tree-mini-btn'; btnAddV.title = t('board_web_add_view', 'Add view'); btnAddV.innerHTML = svg('i-plus','ic ic-sm');
+    btnAddV.onclick = () => openAddViewDialog();
+    vh.appendChild(btnAddV);
+    gViews.appendChild(vh);
+
+    for (const v of (ed.doc.views || [])) {
+      const isCur = v.path === ed.view;
+      const vr = makeTreeRow(svg('i-grid','ic ic-sm'), v.title || v.path, isCur ? t('board_web_active', 'Active') : '', selMatches(ed.sel, {kind:'view', view:v.path}), '');
+      vr.onclick = () => selectTarget({kind:'view', view:v.path}, true);
+      if ((ed.doc.views || []).length > 1) {
+        const delBtn = document.createElement('button');
+        delBtn.className = 'tree-mini-btn del'; delBtn.title = t('board_web_remove_view', 'Remove view'); delBtn.innerHTML = svg('i-trash','ic ic-sm');
+        delBtn.onclick = (e) => { e.stopPropagation(); confirmRemoveView(v); };
+        vr.querySelector('.t-acts').appendChild(delBtn);
+      }
+      gViews.appendChild(vr);
+
+      if (isCur) {
+        // Header band cards (when present)
+        const hCards = v.header || [];
+        if (hCards.length) {
+          const hr = makeTreeRow(svg('i-layers','ic ic-sm'), t('board_header_band', 'Header band'), `${hCards.length}`, false, 'indent');
+          const addH = document.createElement('button');
+          addH.className = 'tree-mini-btn'; addH.title = t('board_add_card', 'Add card'); addH.innerHTML = svg('i-plus','ic ic-sm');
+          addH.onclick = (e) => { e.stopPropagation(); showAddCardDialog({view:v.path, band:'header', in_dock:false}); };
+          hr.querySelector('.t-acts').appendChild(addH);
+          gViews.appendChild(hr);
+          for (let ci = 0; ci < hCards.length; ci++) {
+            const cSel = {kind:'card', view:v.path, band:'header', section:0, index:ci};
+            const cr = makeTreeRow(svg('i-card','ic ic-sm'), cardDisplayName(hCards[ci]), hCards[ci].type, selMatches(ed.sel, cSel), 'indent2');
+            cr.onclick = () => selectTarget(cSel);
+            gViews.appendChild(cr);
+          }
+        }
+        // Sections of active view
+        const secs = v.sections || [];
+        for (let si = 0; si < secs.length; si++) {
+          const sec = secs[si];
+          const cards = sec.cards || [];
+          const sr = makeTreeRow(svg('i-grid','ic ic-sm'), `${t('board_section', 'Section')} ${si + 1}`, `${cards.length}`, selMatches(ed.sel, {kind:'section', view:v.path, section:si}), 'indent');
+          sr.onclick = () => selectTarget({kind:'section', view:v.path, section:si});
+          const addC = document.createElement('button');
+          addC.className = 'tree-mini-btn'; addC.title = t('board_add_card', 'Add card'); addC.innerHTML = svg('i-plus','ic ic-sm');
+          addC.onclick = (e) => { e.stopPropagation(); showAddCardDialog({view:v.path, section:si, in_dock:false}); };
+          const delS = document.createElement('button');
+          delS.className = 'tree-mini-btn del'; delS.title = t('board_web_remove_section', 'Remove section'); delS.innerHTML = svg('i-trash','ic ic-sm');
+          delS.onclick = (e) => { e.stopPropagation(); confirmRemoveSection(v.path, si, cards.length); };
+          sr.querySelector('.t-acts').append(addC, delS);
+          gViews.appendChild(sr);
+
+          for (let ci = 0; ci < cards.length; ci++) {
+            const c = cards[ci];
+            const cSel = {kind:'card', view:v.path, band:'', section:si, index:ci};
+            const cr = makeTreeRow(svg('i-card','ic ic-sm'), cardDisplayName(c), c.type, selMatches(ed.sel, cSel), 'indent2');
+            cr.onclick = () => selectTarget(cSel);
+            gViews.appendChild(cr);
+          }
+        }
+        // Footer band cards (when present)
+        const fCards = v.footer || [];
+        if (fCards.length) {
+          const fr = makeTreeRow(svg('i-layers','ic ic-sm'), t('board_footer_band', 'Footer band'), `${fCards.length}`, false, 'indent');
+          const addF = document.createElement('button');
+          addF.className = 'tree-mini-btn'; addF.title = t('board_add_card', 'Add card'); addF.innerHTML = svg('i-plus','ic ic-sm');
+          addF.onclick = (e) => { e.stopPropagation(); showAddCardDialog({view:v.path, band:'footer', in_dock:false}); };
+          fr.querySelector('.t-acts').appendChild(addF);
+          gViews.appendChild(fr);
+          for (let ci = 0; ci < fCards.length; ci++) {
+            const cSel = {kind:'card', view:v.path, band:'footer', section:0, index:ci};
+            const cr = makeTreeRow(svg('i-card','ic ic-sm'), cardDisplayName(fCards[ci]), fCards[ci].type, selMatches(ed.sel, cSel), 'indent2');
+            cr.onclick = () => selectTarget(cSel);
+            gViews.appendChild(cr);
+          }
+        }
+        const addSecRow = makeTreeRow(svg('i-plus','ic ic-sm'), t('board_add_section', 'Add section'), '', false, 'indent');
+        addSecRow.style.color = 'var(--accent)';
+        addSecRow.onclick = () => applyEdit('section.add', {view: v.path});
+        gViews.appendChild(addSecRow);
+      }
+    }
+    tree.appendChild(gViews);
+
+    // 3. Global Docks (always visible so stacked/empty docks can be edited or removed with one click!)
+    const docks = ed.doc.docks || [];
+    const gDocks = document.createElement('div');
+    gDocks.className = 'tree-group';
+    const dh = document.createElement('div');
+    dh.className = 'tree-hdr';
+    dh.innerHTML = `<span>${esc(t('board_web_docks', 'Docks'))} · ${docks.length}</span>`;
+    const btnAddD = document.createElement('button');
+    btnAddD.className = 'tree-mini-btn'; btnAddD.title = t('board_web_add_dock', 'Add dock'); btnAddD.innerHTML = svg('i-plus','ic ic-sm');
+    btnAddD.onclick = () => openAddDockDialog();
+    dh.appendChild(btnAddD);
+    gDocks.appendChild(dh);
+
+    if (!docks.length) {
+      const empty = makeTreeRow(svg('i-plus','ic ic-sm'), t('board_web_add_dock', 'Add dock'), '', false, '');
+      empty.style.color = 'var(--sub)';
+      empty.onclick = () => openAddDockDialog();
+      gDocks.appendChild(empty);
+    }
+    for (let di = 0; di < docks.length; di++) {
+      const dk = docks[di];
+      const dCards = dk.cards || [];
+      const edgeName = (dk.edge || 'bottom').replace(/^./, s => s.toUpperCase());
+      const dr = makeTreeRow(svg('i-dock','ic ic-sm'), `${edgeName} ${di + 1}`, `${dCards.length}`, selMatches(ed.sel, {kind:'dock', dock:di}), '');
+      dr.onclick = () => selectTarget({kind:'dock', dock:di});
+      const addDC = document.createElement('button');
+      addDC.className = 'tree-mini-btn'; addDC.title = t('board_add_card', 'Add card'); addDC.innerHTML = svg('i-plus','ic ic-sm');
+      addDC.onclick = (e) => { e.stopPropagation(); showAddCardDialog({dock:di, in_dock:true}); };
+      const delD = document.createElement('button');
+      delD.className = 'tree-mini-btn del'; delD.title = t('board_web_remove_dock', 'Remove dock'); delD.innerHTML = svg('i-trash','ic ic-sm');
+      delD.onclick = (e) => { e.stopPropagation(); confirmRemoveDock(di, edgeName, dCards.length); };
+      dr.querySelector('.t-acts').append(addDC, delD);
+      gDocks.appendChild(dr);
+
+      for (let ci = 0; ci < dCards.length; ci++) {
+        const c = dCards[ci];
+        const cSel = {kind:'card', band:'dock', dock:di, index:ci};
+        const cr = makeTreeRow(svg('i-card','ic ic-sm'), cardDisplayName(c), c.type, selMatches(ed.sel, cSel), 'indent');
+        cr.onclick = () => selectTarget(cSel);
+        gDocks.appendChild(cr);
+      }
+    }
+    tree.appendChild(gDocks);
+  }
+
+  function makeTreeRow(iconHTML, label, meta, selected, extraCls) {
+    const el = document.createElement('div');
+    el.className = 'tree-row' + (extraCls ? ' ' + extraCls : '') + (selected ? ' sel' : '');
+    el.innerHTML = `${iconHTML}<span class="t-lbl">${esc(label)}</span>${meta ? `<span class="t-meta">${esc(meta)}</span>` : ''}<span class="t-acts"></span>`;
+    return el;
+  }
+
+  // --- Preview Rendering & Scroll ---
+  function currentViewport() {
+    const val = document.getElementById('edViewport').value;
+    if (val === 'device') return screenSize;
+    if (val === 'created' && ed.doc.created_size) return ed.doc.created_size;
+    const [w, h] = val.split('x').map(Number);
+    return (w >= 240 && h >= 240) ? {width: w, height: h} : screenSize;
+  }
+
+  function updateScrollChrome() {
+    document.getElementById('edScrollUp').disabled = ed.scroll <= 0;
+    document.getElementById('edScrollDown').disabled = ed.scroll >= ed.maxScroll;
+    document.getElementById('edScrollInfo').textContent = ed.maxScroll > 0 ? `${ed.scroll} / ${ed.maxScroll} px` : t('board_web_fits_vp', 'Fits viewport');
+  }
+
+  function nudgeScroll(delta) {
+    if (!ed.open || ed.maxScroll <= 0) return;
+    const next = Math.max(0, Math.min(ed.maxScroll, Math.round(ed.scroll + delta)));
+    if (next === ed.scroll) return;
+    ed.scroll = next;
+    updateScrollChrome();
+    clearTimeout(ed.scrollTimer);
+    ed.scrollTimer = setTimeout(() => renderPreview(), 50);
+  }
+
+  async function renderPreview(passive = false, retry = 0) {
+    if (!ed.open) return;
+    const seq = ++previewSeq;
+    const vp = currentViewport();
+    document.getElementById('edVpInfo').textContent = `${vp.width} × ${vp.height}`;
+    const tm = document.getElementById('edThemeMode').value;
+    const params = {id: ed.id, view: ed.view, width: vp.width, height: vp.height, scroll: ed.scroll, edit: !ed.cleanPreview, ratio: 1, client_id: studioClientId};
+    if (passive) params.passive = true;
+    if (tm === 'dark') params.dark = true;
+    if (tm === 'light') params.dark = false;
+    try {
+      const res = await cmd('dashboardPreview', params);
+      if (seq !== previewSeq) return;
+      const nextSrc = 'data:' + res.mime + ';base64,' + res.image;
+      const pre = new Image();
+      pre.src = nextSrc;
+      await pre.decode();
+      if (seq !== previewSeq) return;
+      document.getElementById('edPreviewImg').src = nextSrc;
+      ed.scroll = res.scroll || 0;
+      ed.maxScroll = res.max_scroll || 0;
+      updateScrollChrome();
+      ed.report = res.report;
+      if (!ed.gripDragging) drawOverlay(res.report);
+    } catch (e) {
+      if (e.message === 'superseded') {
+        if (seq === previewSeq && ed.open && retry < 2) {
+          const delay = 160 + retry * 140 + Math.floor(Math.random() * 80);
+          setTimeout(() => { if (seq === previewSeq && ed.open) renderPreview(passive, retry + 1); }, delay);
+        }
+        return;
+      }
+      toast(e.message);
+    }
+  }
+
+  // --- Shared Drop Target Helper (works for cards, add slots, empty docks, sections, and bands!) ---
+  function makeDropTarget(el, dest, hiEl = el) {
+    el.ondragover = (e) => {
+      if (!ed.drag) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      hiEl.classList.add('drop-hi');
+    };
+    el.ondragleave = () => hiEl.classList.remove('drop-hi');
+    el.ondrop = async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      hiEl.classList.remove('drop-hi');
+      if (!ed.drag) return;
+      const src = ed.drag; ed.drag = null;
+
+      // Ignore dropping a card onto itself.
+      if (dest.to_index !== undefined &&
+          !!src.in_dock === !!dest.in_dock &&
+          (src.in_dock ? (src.dock === dest.to_dock && src.index === dest.to_index)
+                       : (src.view === dest.to_view && (src.band||'') === (dest.to_band||'') && src.section === dest.to_section && src.index === dest.to_index))) {
+        return;
+      }
+
+      const p = {};
+      if (src.in_dock) {
+        p.dock = src.dock; p.index = src.index;
+      } else {
+        p.view = src.view; p.band = src.band || ''; p.section = src.section; p.index = src.index;
+      }
+      if (dest.in_dock) {
+        p.to_dock = dest.to_dock;
+      } else {
+        p.to_view = dest.to_view; p.to_band = dest.to_band || ''; p.to_section = dest.to_section;
+      }
+      let targetIdx = dest.to_index;
+      if (targetIdx !== undefined && targetIdx >= 0) {
+        p.to_index = targetIdx;
+      }
+
+      await applyEdit('card.place', p, (newDoc) => {
+        playWebClick('drop');
+        // Compute exact new container + index for selection (never rely on stale positional ID!).
+        const nextSel = dest.in_dock
+          ? {kind:'card', band:'dock', dock:dest.to_dock, index:targetIdx}
+          : {kind:'card', view:dest.to_view, band:dest.to_band || '', section:dest.to_section, index:targetIdx};
+        const arr = getCardListFromDoc(newDoc, nextSel);
+        if (nextSel.index === undefined || nextSel.index < 0 || nextSel.index >= arr.length) {
+          nextSel.index = Math.max(0, arr.length - 1);
+        }
+        ed.justDroppedSel = nextSel;
+        return nextSel;
+      });
+    };
+  }
+
+  function getCardListFromDoc(doc, sel) {
+    if (!doc || !sel) return [];
+    if (sel.band === 'dock') {
+      return (doc.docks && doc.docks[sel.dock] && doc.docks[sel.dock].cards) || [];
+    }
+    const v = (doc.views || []).find(vw => vw.path === sel.view);
+    if (!v) return [];
+    if (sel.band === 'header') return v.header || [];
+    if (sel.band === 'footer') return v.footer || [];
+    return (v.sections && v.sections[sel.section] && v.sections[sel.section].cards) || [];
+  }
+
+  function drawOverlay(rep) {
+    const ov = document.getElementById('edOverlay');
+    ov.innerHTML = '';
+    if (ed.cleanPreview || !rep || !rep.width || !rep.height) return;
+    const sx = (x) => (x / rep.width * 100) + '%';
+    const sy = (y) => (y / rep.height * 100) + '%';
+    const place = (el, r) => {
+      el.style.left = sx(r.x); el.style.top = sy(r.y);
+      el.style.width = sx(r.w); el.style.height = sy(r.h);
+    };
+
+    // 1. Section outlines + clickable section headers (both accept drops & highlight section body)
+    for (const sec of (rep.sections || [])) {
+      const box = document.createElement('div');
+      box.className = 'ov-sec' + (selMatches(ed.sel, {kind:'section', view:sec.view, section:sec.index}) ? ' sel' : '');
+      place(box, sec.rect);
+      box.onclick = (e) => { e.stopPropagation(); selectTarget({kind:'section', view:sec.view, section:sec.index}); };
+      makeDropTarget(box, {in_dock:false, to_view:sec.view, to_band:'', to_section:sec.index}, box);
+      ov.appendChild(box);
+
+      if (sec.tab_rect && sec.tab_rect.w > 0 && sec.tab_rect.h > 0) {
+        const hdr = document.createElement('div');
+        hdr.className = 'ov-sec-hdr' + (selMatches(ed.sel, {kind:'section', view:sec.view, section:sec.index}) ? ' sel' : '');
+        place(hdr, sec.tab_rect);
+        hdr.innerHTML = `<span>Section ${sec.index + 1}</span><span>${svg('i-edit','ic ic-sm')}</span>`;
+        hdr.onclick = (e) => { e.stopPropagation(); selectTarget({kind:'section', view:sec.view, section:sec.index}); };
+        makeDropTarget(hdr, {in_dock:false, to_view:sec.view, to_band:'', to_section:sec.index}, box);
+        ov.appendChild(hdr);
+      }
+    }
+
+    // 2. Header & Footer bands (valid drop targets; hide placeholder text when band has cards)
+    for (const bnd of (rep.bands || [])) {
+      const hasBandCards = (rep.cards || []).some(c => !c.in_dock && c.band === bnd.band);
+      const el = document.createElement('div');
+      el.className = 'ov-band' + (hasBandCards ? ' has-cards' : '');
+      place(el, bnd.rect);
+      if (!hasBandCards) {
+        el.textContent = bnd.band === 'header' ? 'Header band (drop card here)' : 'Footer band (drop card here)';
+      }
+      el.onclick = (e) => { e.stopPropagation(); showAddCardDialog({view:bnd.view, band:bnd.band, in_dock:false}); };
+      makeDropTarget(el, {in_dock:false, to_view:bnd.view, to_band:bnd.band, to_section:0});
+      ov.appendChild(el);
+    }
+
+    // 3. Pinned Docks (clickable background + labeled edge chip + add button + drop target!)
+    for (const dk of (rep.docks || [])) {
+      const isSel = selMatches(ed.sel, {kind:'dock', dock:dk.index});
+      const box = document.createElement('div');
+      box.className = 'ov-dock' + (isSel ? ' sel' : '');
+      place(box, dk.rect);
+      box.onclick = (e) => { e.stopPropagation(); selectTarget({kind:'dock', dock:dk.index}); };
+      makeDropTarget(box, {in_dock:true, to_dock:dk.index});
+      ov.appendChild(box);
+
+      if (dk.settings_rect && dk.settings_rect.w > 0) {
+        const chip = document.createElement('div');
+        chip.className = 'ov-dock-chip' + (isSel ? ' sel' : '');
+        place(chip, dk.settings_rect);
+        const edgeLbl = (dk.edge || 'bottom').replace(/^./, s => s.toUpperCase());
+        const isVert = dk.edge === 'left' || dk.edge === 'right';
+        chip.innerHTML = isVert
+          ? svg('i-dock','ic ic-sm')
+          : `${svg('i-dock','ic ic-sm')}<span>${edgeLbl} ${dk.index + 1}</span>`;
+        chip.title = `${edgeLbl} dock ${dk.index + 1} — click to edit or remove`;
+        chip.onclick = (e) => { e.stopPropagation(); selectTarget({kind:'dock', dock:dk.index}); };
+        ov.appendChild(chip);
+      }
+      if (dk.add_rect && dk.add_rect.w > 0) {
+        const add = document.createElement('div');
+        add.className = 'ov-dock-add';
+        place(add, dk.add_rect);
+        add.innerHTML = svg('i-plus','ic ic-sm');
+        add.title = 'Add card to dock';
+        add.onclick = (e) => { e.stopPropagation(); showAddCardDialog({dock:dk.index, in_dock:true}); };
+        makeDropTarget(add, {in_dock:true, to_dock:dk.index});
+        ov.appendChild(add);
+      }
+    }
+
+    // 4. Cards (draggable + selectable + drop targets!)
+    for (const c of (rep.cards || [])) {
+      const cSel = c.in_dock
+        ? {kind:'card', band:'dock', dock:c.dock, index:c.index}
+        : {kind:'card', view:c.view, band:c.band || '', section:c.section, index:c.index};
+      const el = document.createElement('div');
+      const isDropped = ed.justDroppedSel && selMatches(ed.justDroppedSel, cSel);
+      el.className = 'ov-card' + (selMatches(ed.sel, cSel) ? ' sel' : '') + (isDropped ? ' just-dropped' : '');
+      if (isDropped) {
+        ed.justDroppedSel = null;
+        setTimeout(() => el.classList.remove('just-dropped'), 260);
+      }
+      place(el, c.rect);
+      el.draggable = true;
+      el.innerHTML = `<div class="ov-card-grip">${svg('i-grip','ic ic-sm')}</div>`;
+      el.onclick = (e) => { e.stopPropagation(); selectTarget(cSel); };
+      el.ondragstart = (e) => {
+        ed.drag = c;
+        el.classList.add('dragging');
+        playWebClick('pick');
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', c.id || String(c.index));
+      };
+      el.ondragend = () => {
+        el.classList.remove('dragging');
+        ed.drag = null;
+        ov.querySelectorAll('.drop-hi').forEach(n => n.classList.remove('drop-hi'));
+      };
+      makeDropTarget(el, c.in_dock
+        ? {in_dock:true, to_dock:c.dock, to_index:c.index}
+        : {in_dock:false, to_view:c.view, to_band:c.band || '', to_section:c.section, to_index:c.index});
+      ov.appendChild(el);
+    }
+
+    // 5. Scrollable Add-Card & Add-Section slots (add_card slots are ALSO drop targets!)
+    for (const sl of (rep.add_slots || [])) {
+      if (sl.in_dock) continue; // rendered by dock overlay above
+      const el = document.createElement('div');
+      el.className = 'ov-slot';
+      place(el, sl.rect);
+      el.innerHTML = sl.kind === 'add_section'
+        ? `${svg('i-grid','ic ic-sm')}<span>${esc(t('board_add_section', 'Add section'))}</span>`
+        : `${svg('i-plus','ic ic-sm')}<span>${esc(t('board_add_card', 'Add card'))}</span>`;
+      el.onclick = (e) => {
+        e.stopPropagation();
+        if (sl.kind === 'add_section') {
+          applyEdit('section.add', {view: sl.view, column: sl.column});
+        } else {
+          showAddCardDialog(sl);
+        }
+      };
+      if (sl.kind === 'add_card') {
+        makeDropTarget(el, {in_dock:false, to_view:sl.view, to_band:sl.band || '', to_section:sl.section});
+      }
+      ov.appendChild(el);
+    }
+
+    // 6. Column gap resize grips (real pointer drag over usable column width + Escape cancel + dblclick equalize)
+    for (const g of (rep.gap_grips || [])) {
+      const el = document.createElement('div');
+      el.className = 'ov-grip';
+      place(el, g.rect);
+      el.title = 'Drag to resize columns · Esc to cancel · Double-click to equalize';
+      el.onpointerdown = (e) => {
+        if (e.button !== 0) return;
+        e.stopPropagation();
+        e.preventDefault();
+        const shares = [...(rep.column_shares || [0.5, 0.5])];
+        const n = shares.length;
+        if (g.left + 1 >= n) return;
+        const ovRect = ov.getBoundingClientRect();
+        if (ovRect.width <= 0) return;
+        // Scale drag delta against the exact usable column width (excluding side docks & column gaps).
+        const usablePx = ((rep.columns_inner_w > 0 ? rep.columns_inner_w : rep.width) / rep.width) * ovRect.width;
+        if (usablePx <= 0) return;
+        const startX = e.clientX;
+        const baseLeft = shares[g.left];
+        const pairSum = shares[g.left] + shares[g.left + 1];
+        const minShare = Math.min(0.20, pairSum / 3);
+        const startCenterPx = (g.rect.x + g.rect.w / 2) / rep.width * ovRect.width;
+        let curShares = shares;
+        let moved = false;
+
+        ed.gripDragging = true;
+        playWebClick('pick');
+        el.setPointerCapture(e.pointerId);
+        el.classList.add('dragging');
+
+        const guide = document.createElement('div');
+        guide.className = 'ov-grip-guide';
+        guide.style.left = startCenterPx + 'px';
+        const badge = document.createElement('div');
+        badge.className = 'ov-grip-badge';
+        badge.style.left = startCenterPx + 'px';
+        badge.textContent = `${Math.round(baseLeft * 100)}% / ${Math.round((pairSum - baseLeft) * 100)}%`;
+        ov.append(guide, badge);
+
+        const onMove = (ev) => {
+          const dx = ev.clientX - startX;
+          if (Math.abs(dx) >= 4) moved = true;
+          const deltaFrac = dx / usablePx;
+          const nextLeft = Math.max(minShare, Math.min(pairSum - minShare, baseLeft + deltaFrac));
+          const nextRight = pairSum - nextLeft;
+          curShares = [...shares];
+          curShares[g.left] = nextLeft;
+          curShares[g.left + 1] = nextRight;
+          const clampedDx = (nextLeft - baseLeft) * usablePx;
+          const gx = Math.max(8, Math.min(ovRect.width - 8, startCenterPx + clampedDx));
+          guide.style.left = gx + 'px';
+          badge.style.left = gx + 'px';
+          badge.textContent = `${Math.round(nextLeft * 100)}% / ${Math.round(nextRight * 100)}%`;
+        };
+
+        const onKey = (ev) => {
+          if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+        };
+        const finish = (commit) => {
+          ed.gripDragging = false;
+          el.classList.remove('dragging');
+          el.removeEventListener('pointermove', onMove);
+          el.removeEventListener('pointerup', onUp);
+          el.removeEventListener('pointercancel', onCancel);
+          window.removeEventListener('keydown', onKey);
+          guide.remove();
+          badge.remove();
+          if (commit && moved) {
+            playWebClick('drop');
+            // Save weights scaled by column count (average = 1.0) so adding new columns stays proportional.
+            const weights = curShares.map(s => Number((s * n).toFixed(3)));
+            applyEdit('view.columns', {view: g.view, column_widths: weights});
+          } else if (ed.report) {
+            drawOverlay(ed.report);
+          }
+        };
+        const onUp = () => finish(true);
+        const onCancel = () => finish(false);
+        el.addEventListener('pointermove', onMove);
+        el.addEventListener('pointerup', onUp);
+        el.addEventListener('pointercancel', onCancel);
+        window.addEventListener('keydown', onKey);
+      };
+      el.ondblclick = (e) => {
+        e.stopPropagation();
+        playWebClick('drop');
+        const n = (rep.column_shares || [0.5, 0.5]).length;
+        applyEdit('view.columns', {view: g.view, column_widths: Array(n).fill(1)});
+      };
+      ov.appendChild(el);
+    }
+  }
+
+  // --- Serialized Edit & Setting Writes ---
+  function applyEdit(op, params, nextSelFn = null) {
+    return enqueue(async () => {
+      const prev = structuredClone(ed.doc);
+      ed.pendingEdits++;
+      setSaveStatus(t('board_web_saving', 'Saving…'), 'saving');
+      try {
+        const res = await cmd('dashboardEdit', {id: ed.id, rev: ed.rev, op, ...params});
+        ed.undo.push(prev);
+        if (ed.undo.length > 80) ed.undo.shift();
+        ed.redo = [];
+        ed.rev = res.rev; ed.doc = res.doc; ed.ownRevs.add(res.rev);
+        if (nextSelFn) {
+          const ns = nextSelFn(res.doc);
+          if (ns) ed.sel = ns;
+        }
+        if (!ed.doc.views.some(v => v.path === ed.view) && ed.doc.views.length) {
+          ed.view = ed.doc.views[0].path;
+        }
+        setSaveStatus(t('board_web_saved', 'Saved'));
+        syncEditorChrome();
+        await renderPreview();
+        await loadSettings(ed.sel);
+      } catch (e) {
+        setSaveStatus(t('board_web_save_error', 'Save error'), 'err');
+        toast(e.message);
+        if (e.message.includes('stale') || e.message.includes('changed')) {
+          await reloadEditorDoc(true);
+        }
+      } finally {
+        ed.pendingEdits--;
+        flushDeferredRevs();
+      }
+    });
+  }
+
+  function applySetting(target, key, value) {
+    return enqueue(async () => {
+      const prev = structuredClone(ed.doc);
+      ed.pendingEdits++;
+      setSaveStatus(t('board_web_saving', 'Saving…'), 'saving');
+      try {
+        const res = await cmd('dashboardSetting', {id: ed.id, rev: ed.rev, target, key, value});
+        ed.undo.push(prev);
+        if (ed.undo.length > 80) ed.undo.shift();
+        ed.redo = [];
+        ed.rev = res.rev;
+        if (res.doc) ed.doc = res.doc;
+        ed.ownRevs.add(res.rev);
+        if (target.kind === 'view' && key === 'path' && value) {
+          ed.view = value;
+          ed.sel = {kind:'view', view:value};
+        }
+        setSaveStatus(t('board_web_saved', 'Saved'));
+        syncEditorChrome();
+        await renderPreview();
+        if (key === 'direct.protocol') {
+          await loadSettings(ed.sel);
+        }
+      } catch (e) {
+        setSaveStatus(t('board_web_save_error', 'Save error'), 'err');
+        toast(e.message);
+        if (e.message.includes('stale') || e.message.includes('changed')) {
+          ed.undo = []; ed.redo = [];
+          await reloadEditorDoc(true);
+        }
+      } finally {
+        ed.pendingEdits--;
+        flushDeferredRevs();
+      }
+    });
+  }
+
+  // --- Inspector Panel (Settings + Contextual Actions + List Editors) ---
+  function cardBaseFromSel(sel) {
+    return sel.band === 'dock'
+      ? {dock: sel.dock, index: sel.index}
+      : {view: sel.view, band: sel.band || '', section: sel.section, index: sel.index};
+  }
+
+  async function loadSettings(sel, passive = false) {
+    const seq = ++settingsSeq;
+    const form = document.getElementById('propForm');
+    const acts = document.getElementById('propActions');
+    const sub = document.getElementById('propSub');
+    acts.innerHTML = ''; sub.textContent = '';
+
+    try {
+      const sp = {id: ed.id, target: sel};
+      if (passive) sp.passive = true;
+      const panel = await cmd('dashboardSettings', sp);
+      if (seq !== settingsSeq) return;
+      document.getElementById('propTitle').textContent = panel.title || 'Settings';
+
+      // Contextual labeled SVG icon actions per selection kind (never "Dup"/"Del"!).
+      if (sel.kind === 'card') {
+        if (sel.band === 'dock') sub.textContent = `${t('board_web_docks', 'Dock')} ${sel.dock + 1} · ${t('board_card', 'Card')} ${sel.index + 1}`;
+        else if (sel.band === 'header') sub.textContent = `${t('board_header_band', 'Header')} · ${t('board_card', 'Card')} ${sel.index + 1}`;
+        else if (sel.band === 'footer') sub.textContent = `${t('board_footer_band', 'Footer')} · ${t('board_card', 'Card')} ${sel.index + 1}`;
+        else sub.textContent = `${t('board_section', 'Section')} ${sel.section + 1} · ${t('board_card', 'Card')} ${sel.index + 1}`;
+        const dup = mkBtn(svg('i-copy','ic ic-sm') + esc(t('board_duplicate', 'Duplicate')), '', () => {
+          const cur = ed.sel;
+          applyEdit('card.duplicate', cardBaseFromSel(cur), () => ({...cur, index: cur.index + 1}));
+        });
+        const del = mkBtn(svg('i-trash','ic ic-sm') + esc(t('board_remove', 'Remove')), 'danger', () => {
+          const cur = ed.sel;
+          applyEdit('card.remove', cardBaseFromSel(cur), () => cur.band === 'dock' ? {kind:'dock', dock:cur.dock} : (cur.band ? {kind:'view', view:cur.view} : {kind:'section', view:cur.view, section:cur.section}));
+        });
+        acts.append(dup, del);
+      } else if (sel.kind === 'dock') {
+        const dk = (ed.doc.docks || [])[sel.dock];
+        const cnt = dk && dk.cards ? dk.cards.length : 0;
+        const edgeLbl = ((dk && dk.edge) || 'bottom').replace(/^./, s => s.toUpperCase());
+        document.getElementById('propTitle').textContent = `${edgeLbl} ${sel.dock + 1}`;
+        sub.textContent = `${t('board_web_docks', 'Docks')} · ${cnt}`;
+        acts.append(
+          mkBtn(svg('i-plus','ic ic-sm') + esc(t('board_add_card', 'Add card')), '', () => showAddCardDialog({dock:sel.dock, in_dock:true})),
+          mkBtn(svg('i-trash','ic ic-sm') + esc(t('board_web_remove_dock', 'Remove dock')), 'danger', () => confirmRemoveDock(sel.dock, edgeLbl, cnt))
+        );
+      } else if (sel.kind === 'section') {
+        const v = (ed.doc.views || []).find(vw => vw.path === sel.view);
+        const cnt = (v && v.sections && v.sections[sel.section] && v.sections[sel.section].cards || []).length;
+        sub.textContent = `${t('board_view', 'View')} "${sel.view}" · ${cnt}`;
+        acts.append(
+          mkBtn(svg('i-plus','ic ic-sm') + esc(t('board_add_card', 'Add card')), '', () => showAddCardDialog({view:sel.view, section:sel.section, in_dock:false})),
+          mkBtn(svg('i-copy','ic ic-sm') + esc(t('board_duplicate', 'Duplicate')), '', () => applyEdit('section.duplicate', {view:sel.view, section:sel.section})),
+          mkBtn(svg('i-trash','ic ic-sm') + esc(t('board_web_remove_section', 'Remove section')), 'danger', () => confirmRemoveSection(sel.view, sel.section, cnt))
+        );
+      } else if (sel.kind === 'view') {
+        sub.textContent = `/${sel.view}`;
+        const vObj = (ed.doc.views || []).find(vw => vw.path === sel.view) || {path: sel.view, title: sel.view};
+        const delV = mkBtn(svg('i-trash','ic ic-sm') + esc(t('board_web_remove_view', 'Remove view')), 'danger', () => confirmRemoveView(vObj));
+        delV.disabled = (ed.doc.views || []).length <= 1;
+        acts.append(
+          mkBtn(svg('i-plus','ic ic-sm') + esc(t('board_add_section', 'Add section')), '', () => applyEdit('section.add', {view:sel.view})),
+          delV
+        );
+      } else {
+        sub.textContent = `${(ed.doc.views||[]).length} ${t('board_web_views', 'Views')} · ${(ed.doc.docks||[]).length} ${t('board_web_docks', 'Docks')}`;
+        acts.append(
+          mkBtn(svg('i-dock','ic ic-sm') + esc(t('board_web_add_dock', 'Add dock')), '', () => openAddDockDialog()),
+          mkBtn(svg('i-plus','ic ic-sm') + esc(t('board_web_add_view', 'Add view')), '', () => openAddViewDialog())
+        );
+      }
+
+      form.innerHTML = '';
+      for (const row of (panel.rows || [])) {
+        // Hide unimplemented URL background option if present.
+        if (row.key === 'theme.background' && row.options) {
+          row.options = row.options.filter(o => o.value !== 'url');
+        }
+        const wrap = document.createElement('div');
+        wrap.className = 'row-field';
+        if (row.kind !== 'bool') {
+          const lbl = document.createElement('label');
+          lbl.textContent = tFieldLabel(row.label);
+          wrap.appendChild(lbl);
+        }
+
+        if (row.kind === 'entity_list') {
+          wrap.appendChild(buildEntityListEditor(sel, row.key, row.value || []));
+        } else if (row.kind === 'view_list') {
+          wrap.appendChild(buildViewListEditor(sel, row.key, row.value || []));
+        } else if (row.kind === 'bool') {
+          const lbl = document.createElement('label');
+          lbl.className = 'check-line';
+          const inp = document.createElement('input');
+          inp.type = 'checkbox'; inp.checked = !!row.value;
+          inp.onchange = () => applySetting(sel, row.key, inp.checked);
+          lbl.append(inp, document.createTextNode(tFieldLabel(row.label)));
+          wrap.appendChild(lbl);
+        } else if (row.kind === 'select') {
+          const opts = row.options || [];
+          const useSegmented = opts.length >= 2 && opts.length <= 4 && opts.every(o => (o.label || '').length <= 12);
+          if (useSegmented) {
+            const grp = document.createElement('div');
+            grp.className = 'seg-group';
+            for (const o of opts) {
+              const btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'seg-btn' + (String(o.value) === String(row.value) ? ' active' : '');
+              btn.textContent = tFieldLabel(o.label);
+              btn.onclick = () => {
+                grp.querySelectorAll('.seg-btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                applySetting(sel, row.key, o.value);
+              };
+              grp.appendChild(btn);
+            }
+            wrap.appendChild(grp);
+          } else {
+            const inp = document.createElement('select');
+            for (const o of opts) {
+              const opt = document.createElement('option');
+              opt.value = o.value; opt.textContent = tFieldLabel(o.label);
+              if (String(o.value) === String(row.value)) opt.selected = true;
+              inp.appendChild(opt);
+            }
+            inp.onchange = () => applySetting(sel, row.key, inp.value);
+            wrap.appendChild(inp);
+          }
+        } else if (row.kind === 'textarea') {
+          const inp = document.createElement('textarea');
+          inp.rows = 4; inp.value = row.value || '';
+          inp.onchange = () => applySetting(sel, row.key, inp.value);
+          wrap.appendChild(inp);
+        } else if (row.kind === 'number') {
+          const inp = document.createElement('input');
+          inp.type = 'number'; inp.value = row.value ?? '';
+          if (row.min !== undefined) inp.min = row.min;
+          if (row.max !== undefined) inp.max = row.max;
+          if (row.step !== undefined) inp.step = row.step;
+          inp.onchange = () => applySetting(sel, row.key, Number(inp.value));
+          wrap.appendChild(inp);
+        } else if (row.kind === 'direct_url') {
+          const rWrap = document.createElement('div');
+          rWrap.className = 'list-add-row';
+          const inp = document.createElement('input');
+          inp.type = 'text';
+          inp.value = row.value ?? '';
+          inp.placeholder = 'http://192.168.1.50';
+          const hint = document.createElement('div');
+          hint.className = 'entity-hint';
+          inp.onchange = () => {
+            row.value = inp.value.trim();
+            applySetting(sel, row.key, row.value);
+          };
+          const testBtn = mkBtn(esc(t('board_web_test', 'Test')), '', async () => {
+            const urlVal = inp.value.trim();
+            if (!urlVal) return;
+            await applySetting(sel, row.key, urlVal);
+            hint.className = 'entity-hint';
+            hint.textContent = t('board_web_testing', 'Testing…');
+            try {
+              const cardObj = getCardListFromDoc(ed.doc, sel)[sel.index] || {};
+              const dm = cardObj.direct || {};
+              const res = await cmd('dashboardDirectTest', {
+                card_type: cardObj.type || '',
+                entity: cardObj.entity || '',
+                protocol: dm.protocol || '',
+                url: urlVal,
+                channel: dm.channel || 0,
+                kind: dm.kind || '',
+                method: dm.method || '',
+                on_path: dm.on_path || '',
+                off_path: dm.off_path || '',
+                state_path: dm.state_path || '',
+                token: dm.token || '',
+              });
+              if (res && res.online) {
+                playWebClick('tap');
+                hint.className = 'entity-hint ok';
+                const parts = [res.name || res.protocol, res.state || 'ok'];
+                if (res.presets) parts.push(`${res.presets} presets`);
+                if (res.effects) parts.push(`${res.effects} effects`);
+                hint.textContent = parts.join(' · ');
+              } else {
+                hint.className = 'entity-hint err';
+                hint.textContent = (res && res.error) || 'Unreachable';
+              }
+            } catch (err) {
+              hint.className = 'entity-hint err';
+              hint.textContent = err.message;
+            }
+          });
+          rWrap.append(inp, testBtn);
+          wrap.append(rWrap, hint);
+        } else if (row.kind === 'entity') {
+          const inp = document.createElement('input');
+          inp.type = 'text'; inp.value = row.value ?? '';
+          const hint = document.createElement('div');
+          hint.className = 'entity-hint';
+          let listId = 'entityCatalogList';
+          const domainPrefix = row.domain ? (row.domain + '.') : '';
+          if (row.domain) {
+            listId = 'entityCatalog_' + row.domain.replace(/[^a-z0-9_]/gi, '');
+            let dl = document.getElementById(listId);
+            if (!dl) {
+              dl = document.createElement('datalist');
+              dl.id = listId;
+              document.body.appendChild(dl);
+            }
+            dl.innerHTML = catalogEntities
+              .filter(e => e.entity_id.startsWith(domainPrefix))
+              .map(e => `<option value="${esc(e.entity_id)}">${esc(e.friendly_name || e.entity_id)}${e.area ? ' · ' + esc(e.area) : ''}</option>`)
+              .join('');
+          }
+          inp.setAttribute('list', listId);
+          inp.placeholder = row.domain === 'media_player' ? 'This device (or pick media_player.…)' : (row.domain ? `e.g. ${row.domain}.…` : 'Search entity ID…');
+
+          const updateEntityHint = (val) => {
+            if (!val) {
+              hint.className = 'entity-hint';
+              hint.textContent = row.domain === 'media_player' ? t('board_web_linked_dev', 'Linked to this device') : '';
+              return;
+            }
+            const m = catalogEntities.find(e => e.entity_id === val);
+            if (m) {
+              hint.className = 'entity-hint ok';
+              hint.textContent = `${m.friendly_name || m.entity_id}`;
+            } else if (catalogEntities.length > 0) {
+              hint.className = 'entity-hint err';
+              hint.textContent = t('board_web_not_found', 'Not found in Home Assistant');
+            } else {
+              hint.className = 'entity-hint';
+              hint.textContent = val;
+            }
+          };
+          updateEntityHint(inp.value.trim());
+
+          inp.onchange = async () => {
+            const raw = inp.value.trim();
+            if (!raw) {
+              updateEntityHint('');
+              applySetting(sel, row.key, '');
+              return;
+            }
+            const res = await resolveEntityInput(raw, row.domain || '');
+            if (!res.ok) {
+              hint.className = 'entity-hint err';
+              hint.textContent = res.error;
+              toast(res.error);
+              inp.value = row.value ?? '';
+              return;
+            }
+            inp.value = res.id;
+            row.value = res.id;
+            updateEntityHint(res.id);
+            playWebClick('tap');
+            applySetting(sel, row.key, res.id);
+          };
+          wrap.append(inp, hint);
+        } else if (row.kind === 'password') {
+          const inp = document.createElement('input');
+          inp.type = 'password';
+          inp.autocomplete = 'off';
+          inp.value = row.value ?? '';
+          inp.placeholder = '••••••••';
+          inp.onchange = () => applySetting(sel, row.key, inp.value);
+          wrap.appendChild(inp);
+        } else {
+          const inp = document.createElement('input');
+          inp.type = 'text'; inp.value = row.value ?? '';
+          inp.onchange = () => applySetting(sel, row.key, inp.value);
+          wrap.appendChild(inp);
+        }
+        form.appendChild(wrap);
+      }
+    } catch (e) {
+      form.innerHTML = `<div class="empty-box">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function resolveEntityInput(raw, domain = '') {
+    const domainPrefix = domain ? (domain + '.') : '';
+    const matchInCatalog = () => {
+      const low = raw.toLowerCase();
+      const exact = catalogEntities.find(e => e.entity_id.toLowerCase() === low);
+      if (exact) return exact.entity_id;
+      const byName = catalogEntities.find(e =>
+        (!domainPrefix || e.entity_id.startsWith(domainPrefix)) &&
+        (e.friendly_name || '').toLowerCase() === low
+      ) || catalogEntities.find(e => (e.friendly_name || '').toLowerCase() === low);
+      return byName ? byName.entity_id : '';
+    };
+    let resolved = matchInCatalog();
+    if (!resolved) {
+      // Refresh catalog once so newly created HA entities aren't falsely rejected.
+      await loadCatalog();
+      resolved = matchInCatalog();
+    }
+    if (!resolved) resolved = raw;
+    const validFormat = /^[a-z0-9_]+\.[a-z0-9_]+$/i.test(resolved);
+    const inCatalog = catalogEntities.some(e => e.entity_id === resolved);
+    if (!validFormat || (catalogEntities.length > 0 && !inCatalog)) {
+      return {ok: false, error: t('board_web_unknown_ent', 'Entity not found — choose a valid entity from the list')};
+    }
+    if (domainPrefix && !resolved.startsWith(domainPrefix)) {
+      return {ok: false, error: `${domain}.*`};
+    }
+    return {ok: true, id: resolved};
+  }
+
+  function buildEntityListEditor(sel, key, initial) {
+    const items = structuredClone(Array.isArray(initial) ? initial : []);
+    const box = document.createElement('div');
+    box.className = 'list-ed';
+
+    const save = async () => {
+      await applySetting(sel, key, items);
+      render();
+    };
+
+    const render = () => {
+      box.innerHTML = '';
+      if (!items.length) {
+        const em = document.createElement('div');
+        em.className = 'empty-box'; em.style.padding = '12px';
+        em.textContent = 'No entities yet — add one below.';
+        box.appendChild(em);
+      }
+      items.forEach((entry, idx) => {
+        const isObj = entry && typeof entry === 'object';
+        const eid = isObj ? (entry.entity || '') : String(entry || '');
+        const customName = isObj ? (entry.name || '') : '';
+        const cat = catalogEntities.find(c => c.entity_id === eid);
+        const row = document.createElement('div');
+        row.className = 'list-item';
+        row.innerHTML = `<div class="li-main"><strong>${esc(customName || (cat && cat.friendly_name) || eid)}</strong><span class="li-sub">${esc(eid)}</span></div>`;
+        const up = mkBtn(svg('i-up','ic ic-sm'), 'tree-mini-btn', () => {
+          if (idx > 0) { [items[idx-1], items[idx]] = [items[idx], items[idx-1]]; save(); }
+        });
+        const dn = mkBtn(svg('i-down','ic ic-sm'), 'tree-mini-btn', () => {
+          if (idx < items.length - 1) { [items[idx], items[idx+1]] = [items[idx+1], items[idx]]; save(); }
+        });
+        const rm = mkBtn(svg('i-trash','ic ic-sm'), 'tree-mini-btn del', () => {
+          items.splice(idx, 1); save();
+        });
+        row.append(up, dn, rm);
+        box.appendChild(row);
+      });
+
+      const addRow = document.createElement('div');
+      addRow.className = 'list-add-row';
+      const inp = document.createElement('input');
+      inp.type = 'text'; inp.setAttribute('list', 'entityCatalogList');
+      inp.placeholder = t('board_web_add_ent_ph', 'Add entity ID…');
+      const addBtn = mkBtn(svg('i-plus','ic ic-sm') + esc(t('board_web_add', 'Add')), 'primary', async () => {
+        const v = inp.value.trim();
+        if (!v) return;
+        const res = await resolveEntityInput(v, '');
+        if (!res.ok) { toast(res.error); return; }
+        items.push(res.id); inp.value = ''; playWebClick('tap'); save();
+      });
+      inp.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addBtn.click(); } };
+      addRow.append(inp, addBtn);
+      box.appendChild(addRow);
+    };
+    render();
+    return box;
+  }
+
+  function buildViewListEditor(sel, key, initial) {
+    const items = structuredClone(Array.isArray(initial) ? initial : []);
+    const box = document.createElement('div');
+    box.className = 'list-ed';
+    const save = async () => { await applySetting(sel, key, items); render(); };
+
+    const render = () => {
+      box.innerHTML = '';
+      if (!items.length) {
+        const em = document.createElement('div');
+        em.className = 'empty-box'; em.style.padding = '12px';
+        em.textContent = 'Empty list automatically shows all views.';
+        box.appendChild(em);
+      }
+      items.forEach((entry, idx) => {
+        const isObj = entry && typeof entry === 'object';
+        const p = isObj ? (entry.path || entry.view || '') : String(entry || '');
+        const t = isObj ? (entry.title || entry.name || p) : p;
+        const row = document.createElement('div');
+        row.className = 'list-item';
+        row.innerHTML = `<div class="li-main"><strong>${esc(t)}</strong><span class="li-sub">/${esc(p)}</span></div>`;
+        const up = mkBtn(svg('i-up','ic ic-sm'), 'tree-mini-btn', () => {
+          if (idx > 0) { [items[idx-1], items[idx]] = [items[idx], items[idx-1]]; save(); }
+        });
+        const dn = mkBtn(svg('i-down','ic ic-sm'), 'tree-mini-btn', () => {
+          if (idx < items.length - 1) { [items[idx], items[idx+1]] = [items[idx+1], items[idx]]; save(); }
+        });
+        const rm = mkBtn(svg('i-trash','ic ic-sm'), 'tree-mini-btn del', () => {
+          items.splice(idx, 1); save();
+        });
+        row.append(up, dn, rm);
+        box.appendChild(row);
+      });
+
+      const addRow = document.createElement('div');
+      addRow.className = 'list-add-row';
+      const selEl = document.createElement('select');
+      for (const v of (ed.doc.views || [])) {
+        const opt = document.createElement('option');
+        opt.value = v.path; opt.textContent = `${v.title || v.path} (/${v.path})`;
+        selEl.appendChild(opt);
+      }
+      const addBtn = mkBtn(svg('i-plus','ic ic-sm') + esc(t('board_web_add', 'Add')), 'primary', () => {
+        const vp = selEl.value;
+        if (!vp) return;
+        const vObj = (ed.doc.views || []).find(v => v.path === vp);
+        items.push({path: vp, title: (vObj && vObj.title) || vp, icon: (vObj && vObj.icon) || 'mdi:view-dashboard'});
+        save();
+      });
+      addRow.append(selEl, addBtn);
+      box.appendChild(addRow);
+    };
+    render();
+    return box;
+  }
+
+  function mkBtn(html, cls, fn) {
+    const b = document.createElement('button');
+    if (cls) b.className = cls;
+    b.innerHTML = html;
+    b.onclick = fn;
+    return b;
+  }
+
+  // --- Clean Modal Dialogs (no browser prompt/confirm!) ---
+  function openDialog(html, wide = false) {
+    const card = document.getElementById('dialogBody');
+    card.className = 'modal-card' + (wide ? ' wide' : '');
+    card.innerHTML = html;
+    document.getElementById('dialogModal').classList.add('open');
+  }
+  function closeDialog() {
+    document.getElementById('dialogModal').classList.remove('open');
+  }
+  document.getElementById('dialogModal').addEventListener('click', (e) => {
+    if (e.target.id === 'dialogModal') closeDialog();
+  });
+
+  function confirmModal(title, desc, confirmLabel, onConfirm) {
+    openDialog(`<h3>${esc(title)}</h3>
+      <p style="margin:0 0 16px;color:var(--sub)">${esc(desc)}</p>
+      <div class="bar" style="justify-content:flex-end">
+        <button id="dlgCancel">${esc(t('board_web_cancel', 'Cancel'))}</button>
+        <button id="dlgConfirm" class="danger">${svg('i-trash','ic ic-sm')}${esc(confirmLabel)}</button>
+      </div>`);
+    document.getElementById('dlgCancel').onclick = closeDialog;
+    document.getElementById('dlgConfirm').onclick = async () => { closeDialog(); await onConfirm(); };
+  }
+
+  function confirmRemoveDock(dockIdx, edgeLbl, cardCount) {
+    const desc = cardCount > 0
+      ? `Remove ${edgeLbl} dock ${dockIdx + 1} and its ${cardCount} card${cardCount === 1 ? '' : 's'} from all views? You can Undo this.`
+      : `Remove empty ${edgeLbl} dock ${dockIdx + 1}?`;
+    const run = () => applyEdit('dock.remove', {dock: dockIdx}, () => ({kind:'dashboard'}));
+    if (cardCount === 0) { run(); return; }
+    confirmModal(`Remove ${edgeLbl} dock ${dockIdx + 1}?`, desc, 'Remove dock', run);
+  }
+
+  function confirmRemoveSection(viewPath, secIdx, cardCount) {
+    const run = () => applyEdit('section.remove', {view: viewPath, section: secIdx}, () => ({kind:'view', view:viewPath}));
+    if (cardCount === 0) { run(); return; }
+    confirmModal(`Remove Section ${secIdx + 1}?`, `This section has ${cardCount} card${cardCount === 1 ? '' : 's'}. You can Undo this.`, 'Remove section', run);
+  }
+
+  function confirmRemoveView(v) {
+    if ((ed.doc.views || []).length <= 1) return;
+    confirmModal(`Remove view "${v.title || v.path}"?`, 'All sections and cards in this view will be removed. You can Undo this.', 'Remove view', () =>
+      applyEdit('view.remove', {view: v.path}, (newDoc) => {
+        const nextV = newDoc.views[0]?.path || 'main';
+        ed.view = nextV;
+        return {kind:'view', view:nextV};
+      })
+    );
+  }
+
+  function openAddViewDialog() {
+    openDialog(`<h3>${esc(t('board_web_add_view', 'Add View'))}</h3>
+      <div class="row-field" style="margin-bottom:14px"><label>${esc(t('board_web_name', 'Name'))}</label><input id="nvTitle" value="Room" autofocus></div>
+      <div class="bar" style="justify-content:flex-end">
+        <button id="dlgCancel">${esc(t('board_web_cancel', 'Cancel'))}</button>
+        <button id="dlgOk" class="primary">${svg('i-plus','ic ic-sm')}${esc(t('board_web_add_view', 'Add view'))}</button>
+      </div>`);
+    document.getElementById('dlgCancel').onclick = closeDialog;
+    const go = () => {
+      const title = document.getElementById('nvTitle').value.trim();
+      if (!title) return;
+      closeDialog();
+      applyEdit('view.add', {title}, (newDoc) => {
+        const nv = newDoc.views[newDoc.views.length - 1];
+        ed.view = nv.path; ed.scroll = 0;
+        return {kind:'view', view:nv.path};
+      });
+    };
+    document.getElementById('dlgOk').onclick = go;
+    document.getElementById('nvTitle').onkeydown = (e) => { if (e.key === 'Enter') go(); };
+  }
+
+  function openAddDockDialog() {
+    let chosenEdge = 'bottom';
+    let chosenStyle = 'floating';
+    const docks = ed.doc.docks || [];
+    const countOn = (edge) => docks.filter(d => d.edge === edge).length;
+
+    const renderDlg = () => {
+      const existingIdx = docks.findIndex(d => d.edge === chosenEdge);
+      openDialog(`<h3>${esc(t('board_web_add_dock', 'Add dock'))}</h3>
+        <div class="row-field"><label>${esc(t('board_edge', 'Edge'))}</label>
+          <div class="edge-grid">
+            ${['bottom','top','left','right'].map(e => `
+              <button class="edge-opt ${chosenEdge===e?'active':''}" data-edge="${e}">
+                ${svg('i-dock','ic ic-sm')} ${e[0].toUpperCase()+e.slice(1)} ${countOn(e) ? `<span class="pill">${countOn(e)}</span>` : ''}
+              </button>`).join('')}
+          </div>
+        </div>
+        ${existingIdx >= 0 ? `<div style="font-size:12px;color:#fcd34d;margin:8px 0 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.3);border-radius:8px">
+          <span>This edge already has ${countOn(chosenEdge)} dock${countOn(chosenEdge)>1?'s':''}.</span>
+          <button id="dlgEditExisting" style="padding:4px 8px;font-size:12px">Edit existing</button>
+        </div>` : ''}
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0 16px">
+          <div class="row-field"><label>${esc(t('board_style', 'Style'))}</label>
+            <select id="dkStyle"><option value="floating" ${chosenStyle==='floating'?'selected':''}>Floating pill</option><option value="flat" ${chosenStyle==='flat'?'selected':''}>Flat edge bar</option></select>
+          </div>
+          <div class="row-field"><label>Size (px)</label><input id="dkSize" type="number" min="44" max="240" value="64"></div>
+        </div>
+        <div class="bar" style="justify-content:flex-end">
+          <button id="dlgCancel">${esc(t('board_web_cancel', 'Cancel'))}</button>
+          <button id="dlgAddDock" class="primary">${svg('i-plus','ic ic-sm')}${esc(t('board_web_add_dock', 'Add dock'))}</button>
+        </div>`);
+      document.querySelectorAll('[data-edge]').forEach(b => b.onclick = () => { chosenEdge = b.dataset.edge; renderDlg(); });
+      document.getElementById('dkStyle').onchange = (e) => { chosenStyle = e.target.value; };
+      document.getElementById('dlgCancel').onclick = closeDialog;
+      const ee = document.getElementById('dlgEditExisting');
+      if (ee) ee.onclick = () => { closeDialog(); selectTarget({kind:'dock', dock:existingIdx}); };
+      document.getElementById('dlgAddDock').onclick = () => {
+        const size = Number(document.getElementById('dkSize').value) || 64;
+        closeDialog();
+        applyEdit('dock.add', {edge: chosenEdge, style: chosenStyle, size}, (newDoc) => ({
+          kind: 'dock', dock: Math.max(0, (newDoc.docks || []).length - 1)
+        }));
+      };
+    };
+    renderDlg();
+  }
+
+  function showAddCardDialog(slot) {
+    const types = [
+      ['tile','Tile','Compact entity toggle & status'],
+      ['light','Light','Brightness slider & color glow'],
+      ['thermostat','Thermostat','Dial arc, target temp & steppers'],
+      ['cover','Cover','Open, Stop & Close controls'],
+      ['button','Button','Single-tap icon action'],
+      ['clock-weather','Clock & Weather','Time, date, temp & forecast'],
+      ['clock','Clock','Minimal digital clock'],
+      ['mini-media-player','Media Player','Home Assistant or device media player'],
+      ['sensor','Sensor','Big numeric reading'],
+      ['mini-graph','History Graph','Sparkline over recent hours'],
+      ['navigation','Navigation','View switcher pills'],
+      ['badges','Badges','Compact status chip strip'],
+      ['entities','Entities List','Multi-row entity table'],
+      ['glance','Glance Grid','Multi-column compact stats'],
+      ['heading','Heading','Section title divider'],
+      ['markdown','Markdown','Formatted text note'],
+      ['template','Template','Custom primary & secondary text'],
+      ['picture-entity','Camera / Entity','Entity icon & status banner']
+    ];
+    openDialog(`<h3>${esc(t('board_add_card', 'Add Card'))}</h3>
+      <div class="card-pick-grid">${types.map(([t, lbl, desc]) =>
+        `<button class="card-pick-btn" data-ct="${t}"><strong>${lbl}</strong><small>${desc}</small></button>`
+      ).join('')}</div>
+      <div class="bar" style="justify-content:flex-end"><button id="dlgCancel">${esc(t('board_web_cancel', 'Cancel'))}</button></div>`, true);
+    document.getElementById('dlgCancel').onclick = closeDialog;
+    for (const btn of document.querySelectorAll('[data-ct]')) {
+      btn.onclick = () => {
+        const ct = btn.dataset.ct;
+        closeDialog();
+        const p = slot.in_dock
+          ? {dock: slot.dock, type: ct}
+          : {view: slot.view || ed.view, band: slot.band || '', section: slot.section || 0, type: ct};
+        applyEdit('card.add', p, (newDoc) => {
+          const nextSel = slot.in_dock
+            ? {kind:'card', band:'dock', dock:slot.dock, index:0}
+            : {kind:'card', view:p.view, band:p.band, section:p.section, index:0};
+          const arr = getCardListFromDoc(newDoc, nextSel);
+          nextSel.index = Math.max(0, arr.length - 1);
+          return nextSel;
+        });
+      };
+    }
+  }
+
+  // --- Home & Toolbar Event Listeners ---
+  document.getElementById('btnNewBlank').onclick = () => {
+    openDialog(`<h3>${esc(t('board_web_new_blank', 'New Blank Dashboard'))}</h3>
+      <div class="row-field" style="margin-bottom:14px"><label>${esc(t('board_web_name', 'Name'))}</label><input id="nbTitle" value="Home" autofocus></div>
+      <div class="bar" style="justify-content:flex-end"><button id="dlgCancel">${esc(t('board_web_cancel', 'Cancel'))}</button><button id="dlgOk" class="primary">${esc(t('board_web_create', 'Create'))}</button></div>`);
+    document.getElementById('dlgCancel').onclick = closeDialog;
+    document.getElementById('dlgOk').onclick = async () => {
+      const title = document.getElementById('nbTitle').value.trim();
+      if (!title) return;
+      closeDialog();
+      const res = await cmd('dashboardCreate', {title});
+      await refreshList();
+      openEditor(res.id);
+    };
+  };
+
+  document.getElementById('btnNewTemplate').onclick = async () => {
+    const tpls = await cmd('dashboardTemplates');
+    openDialog(`<h3>Start from Template</h3>
+      <div class="row-field" style="margin-bottom:10px"><label>Dashboard name</label><input id="tplTitle" value="Home"></div>
+      <div style="display:flex;flex-direction:column;gap:8px;margin:10px 0">${tpls.map(t =>
+        `<button class="card-pick-btn" style="width:100%" data-tid="${t.id}"><strong>${esc(t.name)}</strong><small>${esc(t.description)}</small></button>`
+      ).join('')}</div>
+      <label class="check-line" style="margin:10px 0"><input type="checkbox" id="tplDef">Set as default dashboard</label>
+      <div class="bar" style="justify-content:flex-end"><button id="dlgCancel">${esc(t('board_web_cancel', 'Cancel'))}</button></div>`);
+    document.getElementById('dlgCancel').onclick = closeDialog;
+    for (const btn of document.querySelectorAll('[data-tid]')) {
+      btn.onclick = async () => {
+        const title = document.getElementById('tplTitle').value.trim() || 'Home';
+        const setDef = document.getElementById('tplDef').checked;
+        closeDialog();
+        const res = await cmd('dashboardFromTemplate', {template: btn.dataset.tid, title, set_default: setDef});
+        await refreshList();
+        openEditor(res.id);
+      };
+    }
+  };
+
+  document.getElementById('btnImport').onclick = () => {
+    openDialog(`<h3>${esc(t('board_web_import', 'Import'))}</h3>
+      <div class="row-field" style="margin-bottom:10px"><label>${esc(t('board_web_name', 'Name'))}</label><input id="impTitle" value="Imported"></div>
+      <div class="row-field" style="margin-bottom:10px"><label>.dashboard.json</label><input type="file" id="impFile" accept=".json"></div>
+      <label class="check-line" style="margin-bottom:14px"><input type="checkbox" id="impKeep">Keep original entity IDs (if present)</label>
+      <div class="bar" style="justify-content:flex-end"><button id="dlgCancel">${esc(t('board_web_cancel', 'Cancel'))}</button><button class="primary" id="impGo">${esc(t('board_web_import', 'Import'))}</button></div>`);
+    document.getElementById('dlgCancel').onclick = closeDialog;
+    document.getElementById('impGo').onclick = async () => {
+      const f = document.getElementById('impFile').files[0];
+      if (!f) return;
+      const text = await f.text();
+      closeDialog();
+      const res = await cmd('dashboardImport', {title: document.getElementById('impTitle').value, file: text, keep_entities: document.getElementById('impKeep').checked});
+      await refreshList();
+      openEditor(res.id);
+    };
+  };
+
+  document.getElementById('edClose').onclick = () => closeEditor(false);
+  document.getElementById('edDone').onclick = () => enqueue(() => closeEditor(false));
+  document.getElementById('edViewport').onchange = () => { ed.scroll = 0; renderPreview(); };
+  document.getElementById('edThemeMode').onchange = () => renderPreview();
+  document.getElementById('edPreviewToggle').onclick = () => {
+    ed.cleanPreview = !ed.cleanPreview;
+    document.getElementById('edPreviewToggle').classList.toggle('active', ed.cleanPreview);
+    renderPreview();
+  };
+  document.getElementById('edScrollUp').onclick = () => nudgeScroll(-180);
+  document.getElementById('edScrollDown').onclick = () => nudgeScroll(180);
+  document.getElementById('edStage').addEventListener('wheel', (e) => {
+    if (ed.maxScroll > 0) { e.preventDefault(); nudgeScroll(e.deltaY); }
+  }, {passive: false});
+  document.getElementById('edStageWrap').onclick = (e) => {
+    if (e.target.id === 'edStageWrap' || e.target.id === 'edOverlay') {
+      selectTarget({kind:'view', view:ed.view});
+    }
+  };
+
+  document.getElementById('edUndo').onclick = () => enqueue(async () => {
+    if (!ed.undo.length) return;
+    const prev = ed.undo[ed.undo.length - 1];
+    ed.pendingEdits++;
+    setSaveStatus(t('board_web_undoing', 'Undoing…'), 'saving');
+    try {
+      const res = await cmd('dashboardEdit', {id: ed.id, rev: ed.rev, op: 'doc', doc: prev});
+      ed.undo.pop();
+      ed.redo.push(structuredClone(ed.doc));
+      ed.rev = res.rev; ed.doc = res.doc; ed.ownRevs.add(res.rev);
+      ed.sel = {kind:'dashboard'};
+      setSaveStatus(t('board_web_saved', 'Saved'));
+      syncEditorChrome(); await renderPreview(); await loadSettings(ed.sel);
+    } catch (e) {
+      setSaveStatus(t('board_web_save_error', 'Save error'), 'err'); toast(e.message);
+      if (e.message.includes('stale') || e.message.includes('changed')) { ed.undo = []; ed.redo = []; await reloadEditorDoc(true); }
+    }
+    finally { ed.pendingEdits--; flushDeferredRevs(); }
+  });
+
+  document.getElementById('edRedo').onclick = () => enqueue(async () => {
+    if (!ed.redo.length) return;
+    const next = ed.redo[ed.redo.length - 1];
+    ed.pendingEdits++;
+    setSaveStatus(t('board_web_redoing', 'Redoing…'), 'saving');
+    try {
+      const res = await cmd('dashboardEdit', {id: ed.id, rev: ed.rev, op: 'doc', doc: next});
+      ed.redo.pop();
+      ed.undo.push(structuredClone(ed.doc));
+      ed.rev = res.rev; ed.doc = res.doc; ed.ownRevs.add(res.rev);
+      ed.sel = {kind:'dashboard'};
+      setSaveStatus('Saved');
+      syncEditorChrome(); await renderPreview(); await loadSettings(ed.sel);
+    } catch (e) {
+      setSaveStatus('Error', 'err'); toast(e.message);
+      if (e.message.includes('stale') || e.message.includes('changed')) { ed.undo = []; ed.redo = []; await reloadEditorDoc(true); }
+    }
+    finally { ed.pendingEdits--; flushDeferredRevs(); }
+  });
+
+  document.getElementById('edDiscard').onclick = () => confirmModal(
+    'Discard session changes?',
+    'This restores the dashboard to how it looked when you opened the editor.',
+    'Discard changes',
+    () => enqueue(async () => {
+      ed.pendingEdits++;
+      try {
+        const res = await cmd('dashboardEdit', {id: ed.id, rev: ed.rev, op: 'doc', doc: ed.initialDoc});
+        ed.rev = res.rev; ed.doc = res.doc; ed.ownRevs.add(res.rev);
+        ed.undo = []; ed.redo = []; ed.sel = {kind:'dashboard'};
+        syncEditorChrome(); await renderPreview(); await loadSettings(ed.sel);
+        toast('Session changes discarded');
+      } catch (e) {
+        toast(e.message);
+        if (e.message.includes('stale') || e.message.includes('changed')) { ed.undo = []; ed.redo = []; await reloadEditorDoc(true); }
+      }
+      finally { ed.pendingEdits--; flushDeferredRevs(); }
+    })
+  );
+
+  // Keyboard shortcuts (Escape / Undo / Redo) disabled while typing in fields.
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && document.getElementById('dialogModal').classList.contains('open')) {
+      closeDialog(); return;
+    }
+    if (!ed.open || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) document.getElementById('edRedo').click();
+      else document.getElementById('edUndo').click();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+      e.preventDefault();
+      document.getElementById('edRedo').click();
+    }
+  });
+
+  document.getElementById('btnLiveToggle').onclick = () => {
+    liveScreen = !liveScreen; localStorage.setItem('techo5_live_screen', liveScreen ? '1' : '0'); updateLiveUI();
+  };
+  document.getElementById('btnSnap').onclick = refreshScreen;
+  document.getElementById('btnSoundToggle').onclick = toggleTouchSounds;
+  document.getElementById('edSoundToggle').onclick = toggleTouchSounds;
+
+  applyStaticLocale();
+  updateSoundButtons();
+  connectWS();
+  refreshList();
+  loadCatalog();
+  refreshScreen();
+  updateLiveUI();
+})();
+</script>
+</body>
+</html>

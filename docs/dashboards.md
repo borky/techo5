@@ -666,3 +666,51 @@ same way taps do. The layout is kept on the device, so a restart doesn't lose it
 
 Turn **Tessera screen** off to stop. The device restarts and no longer offers the tessera device.
 If Home Assistant still lists it as unavailable, delete it from the device's page.
+
+## Local dashboards
+
+In addition to reading dashboards from Home Assistant, the device can keep and draw **local
+dashboards** of its own, stored as `.dashboard.json` documents in the device's state folder.
+
+- **Layout:** each view has 1 to 4 weighted columns of sections, a 12-column card grid inside each
+  section (`grid_options.columns` / `rows`), optional full-width `header` and `footer` bands, and
+  pinned `floating` or `flat` edge docks that stay put across view switches.
+- **Skins:** built-in `default` and `glass` skins (light and dark), per-dashboard wallpapers, and
+  independent UI and text scaling. On devices with GPU acceleration, glass cards, scrolling, docks,
+  and view transitions run on the GPU with automatic fallback to the CPU renderer.
+- **Cards & More-Info popups:** `heading`, `tile` (with inline features and vertical layout), `light`, `thermostat`
+  (inline dial and steppers), `cover`, `button`, `sensor`, `mini-graph`, `clock-weather`, `clock`,
+  `mini-media-player` (bound to any Home Assistant `media_player.*` entity or the device's own player when left blank), `navigation`, `badges`, `entities`,
+  `glance`, `picture-entity`, `picture`, `markdown`, and `template`. Unknown card types stay
+  visible with their type name instead of failing. Long-pressing any card (or tapping a `more-info`
+  card) opens a capability-driven More-Info popup exposing only what that entity supports (for lights:
+  brightness, Kelvin color temperature, rainbow spectrum/swatches, presets, and effects; for covers:
+  open/stop/close, position, and tilt; for climate: single or dual target temperature, HVAC/preset/fan
+  modes; for fans: speed, oscillate, and presets; for media players: transport, volume, mute, and
+  sources; for locks: safe Lock/Unlock; for sensors/weather: history sparklines and forecast; alarms
+  and vacuums open their full native sheets).
+- **Direct LAN HTTP devices (lights & switches, works without Home Assistant):** `light`, `tile`, and
+  `button` cards can optionally link directly to a local LAN device (`wled`, `shelly` Gen2 RPC/Gen1,
+  `tasmota`, or generic `http`) via the Browser Studio inspector (with a live **Test** probe). Direct
+  devices work standalone with no Home Assistant entity or as automatic fallback whenever Home
+  Assistant is offline or an integration reports `unavailable`. Only RFC 1918 / ULA LAN addresses are
+  allowed, redirects are refused, polling pauses when the dashboard is hidden, and tokens/credentials
+  are stripped on export.
+- **Animations, tactile sounds & localization:** directional slide + fade view transitions (GPU and
+  CPU), smooth popup open/close and press feedback, optional synthesized click/drag chimes (toggleable
+  under Settings → Sound → Touch sounds, `/setup` → Dashboard, or the Browser Studio top bar), and
+  full localization across all 13 device screen languages.
+- **Browser & on-device editing:** open the device's setup page (`http://<device>:8181/setup`),
+  authorize with a press on the device, and open **`/dashboards/`**. The browser editor shows live
+  previews rendered directly by the device (`PreviewHost`) with drag-and-drop overlays, viewport
+  emulation, templates (`tablet`, `small`, `extra-small`), shareable export/import (with or without
+  entity IDs), and revision-checked saves. Basic edits can also be made directly on the screen in
+  place.
+- **Offline resilience & links:** entity states are cached across restarts and shown immediately on
+  cold start; an *Home Assistant unreachable* pill appears after 5 seconds offline or immediately on
+  a failed tap without queuing stale writes. Cards can navigate using `techo5://dashboard/<path>/<view>`
+  and device links (`techo5://alarms`, `techo5://weather`, `techo5://radar`, `techo5://library`,
+  `techo5://player/toggle`).
+- **Dashboard sync (optional, off by default):** a leader device holds the master copy of shared
+  local dashboards over house-word-signed `/boards-sync/` requests with optimistic revision checks
+  (`409`) and pushes updates to pinned followers; leaving sync keeps all local copies on the device.

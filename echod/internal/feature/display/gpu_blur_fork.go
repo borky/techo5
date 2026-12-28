@@ -47,7 +47,7 @@ vec4 pass(vec2 c) {
 // fxKawasePassShader runs a 4-tap diagonal Kawase kernel.
 //
 //	p[0] = (srcMode, offsetTexels, dimK, 0)
-//	       srcMode: 0=canvas, 1=t0, 2=t2, 3=t7, 4=t3
+//	       srcMode: 0=canvas, 1=t0, 2=t2, 3=t7, 4=t3, 5=t9
 //	p[1] = (invSrcW, invSrcH, 0, 0)
 const fxKawasePassShader = `
 vec3 kawaseTap(vec2 u, float mode) {
@@ -64,7 +64,10 @@ vec3 kawaseTap(vec2 u, float mode) {
 	if (mode < 3.5) {
 		return texture2D(t7, cu).rgb;
 	}
-	return texture2D(t3, cu).rgb;
+	if (mode < 4.5) {
+		return texture2D(t3, cu).rgb;
+	}
+	return texture2D(t9, cu).rgb;
 }
 
 vec4 pass(vec2 c) {
@@ -216,7 +219,7 @@ func (d *Display) flattenLayerToT3(gen uint64, source, key string, liveSeq uint6
 		return false
 	}
 	if fr.gen != gen || fr.w != w || fr.h != h || d.gpuUI.texOwner[fxSlotFrozen] != fxOwnerFreeze {
-		pin := uint32(1<<fxSlotFrozen) | f.baseReads | f.set0Reads | f.set1Reads
+		pin := uint32(1<<fxSlotFrozen) | f.baseReads | f.set0Reads | f.set1Reads | f.set2Reads
 		unpin := d.gpuUI.pinSlots(pin)
 		defer unpin()
 		d.gpuUI.claimSlot(fxSlotFrozen, fxOwnerFreeze)
@@ -237,10 +240,16 @@ func (d *Display) flattenLayerToT3(gen uint64, source, key string, liveSeq uint6
 		}
 	}
 	if len(f.set0Quads) > 0 {
-		p := [][4]float32{
-			{float32(f.toScroll), float32(f.toScroll), 0, float32(f.maxScroll)},
-			{0, 0, 0, f.fadePx},
-			{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set0TexW, 1)), float32(max(f.set0TexH, 1))},
+		p := f.set0Params
+		if len(p) == 0 {
+			p = [][4]float32{
+				{float32(f.toScroll), float32(f.toScroll), 0, float32(f.maxScroll)},
+				{0, 0, 0, f.fadePx},
+				{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set0TexW, 1)), float32(max(f.set0TexH, 1))},
+			}
+		} else {
+			p = append([][4]float32(nil), p...)
+			p[0][0], p[0][1], p[0][2] = float32(f.toScroll), float32(f.toScroll), 0
 		}
 		if err := d.dev.SetFXItems(f.set0Prog, fxItemSetPrimary, f.set0Quads, p, f.set0Reads); err != nil {
 			slog.Warn("gpu ui: flatten set0 items failed", "err", err)
@@ -249,10 +258,13 @@ func (d *Display) flattenLayerToT3(gen uint64, source, key string, liveSeq uint6
 		queued = true
 	}
 	if len(f.set1Quads) > 0 {
-		p := [][4]float32{
-			{float32(f.toScroll), float32(f.toScroll), 0, float32(f.maxScroll)},
-			{0, 0, 0, f.fadePx},
-			{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set1TexW, 1)), float32(max(f.set1TexH, 1))},
+		p := f.set1Params
+		if len(p) == 0 {
+			p = [][4]float32{
+				{float32(f.toScroll), float32(f.toScroll), 0, float32(f.maxScroll)},
+				{0, 0, 0, f.fadePx},
+				{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set1TexW, 1)), float32(max(f.set1TexH, 1))},
+			}
 		}
 		if err := d.dev.SetFXItems(f.set1Prog, fxItemSetList, f.set1Quads, p, f.set1Reads); err != nil {
 			drainQueued()
@@ -261,7 +273,22 @@ func (d *Display) flattenLayerToT3(gen uint64, source, key string, liveSeq uint6
 		}
 		queued = true
 	}
-	if len(f.sdfQuads) > 0 {
+	if f.set2Prog != 0 && len(f.set2Quads) > 0 {
+		p := f.set2Params
+		if len(p) == 0 {
+			p = [][4]float32{
+				{0, 0, 0, 0},
+				{0, 0, 0, 0},
+				{0, float32(h), float32(max(f.set2TexW, 1)), float32(max(f.set2TexH, 1))},
+			}
+		}
+		if err := d.dev.SetFXItems(f.set2Prog, fxItemSetSDF, f.set2Quads, p, f.set2Reads); err != nil {
+			drainQueued()
+			slog.Warn("gpu ui: flatten set2 items failed", "err", err)
+			return false
+		}
+		queued = true
+	} else if len(f.sdfQuads) > 0 {
 		p := [][4]float32{
 			{float32(f.toScroll), float32(f.toScroll), 0, float32(f.maxScroll)},
 			{0, 0, 0, 0},
@@ -279,7 +306,7 @@ func (d *Display) flattenLayerToT3(gen uint64, source, key string, liveSeq uint6
 		dim = 1
 	}
 	copyParams := [][4]float32{{f.baseMode, dim, 0, 0}}
-	withItems := len(f.set0Quads) > 0 || len(f.set1Quads) > 0 || len(f.sdfQuads) > 0
+	withItems := len(f.set0Quads) > 0 || len(f.set1Quads) > 0 || len(f.set2Quads) > 0 || len(f.sdfQuads) > 0
 	if err := d.dev.SetFXPassEx(fxProgCopyPass, fxSlotFrozen, copyParams, f.baseReads, image.Rect(0, 0, w, h), true, withItems); err != nil {
 		drainQueued()
 		slog.Warn("gpu ui: flatten pass to t3 failed", "err", err)
@@ -305,15 +332,21 @@ func (d *Display) snapshotLivePageToT3(gen uint64, source string) (string, bool)
 		return fr.key, true
 	}
 	wantOwner := fxOwnerNone
+	needStrip := true
 	switch source {
 	case "dash":
 		wantOwner = fxOwnerDash
+	case "board":
+		wantOwner = fxOwnerBoard
 	case "ytapp":
 		wantOwner = fxOwnerYTApp
+	case "calendar", "alert", "deck", "nowplaying":
+		wantOwner = fxOwnerPages
+		needStrip = false
 	default:
 		return "", false
 	}
-	if d.gpuUI.texOwner[fxSlotPage] != wantOwner || d.gpuUI.texOwner[fxSlotStrip] != wantOwner {
+	if d.gpuUI.texOwner[fxSlotPage] != wantOwner || (needStrip && d.gpuUI.texOwner[fxSlotStrip] != wantOwner) {
 		return "", false
 	}
 	if !d.flattenLayerToT3(gen, source, key, ll.seq, ll.frame) {
@@ -391,5 +424,87 @@ func (g *gpuUIState) prepareKawaseBlur(
 		return false
 	}
 	b.gen, b.key, b.w, b.h = gen, key, bw, bh
+	return true
+}
+
+// prepareKawaseBlurToSlot renders a 2-pass 1/4-res Kawase blur of srcMode (0=canvas, 1=t0,
+// 2=t2, 3=t7, 4=t3) into dstSlot (e.g. fxSlotAux t9 for Local Dashboard Glass wallpapers) using
+// fxSlotBlurA (t7) as a transient scratch buffer. Runs in <1 ms on Mali vs ~84 ms on CPU.
+func (g *gpuUIState) prepareKawaseBlurToSlot(
+	dev interface {
+		GPUFXGen() uint64
+		SetFXProgram(slot, kind uint32, src string) error
+		AllocFXTexture(slot uint32, w, h int, linear bool) error
+		SetFXPassEx(progSlot, toSlot uint32, params [][4]float32, reads uint32, rect image.Rectangle, oneShot, withItems bool) error
+	},
+	dstSlot uint32,
+	dstOwner fxTexOwner,
+	srcMode float32,
+	srcReads uint32,
+	srcW, srcH int,
+	dimK float32,
+) bool {
+	gen := g.ensureBlurV2(dev)
+	if gen == 0 || srcW <= 0 || srcH <= 0 {
+		return false
+	}
+	bw := max(srcW/4, 32)
+	bh := max(srcH/4, 32)
+	pin := uint32((1<<fxSlotBlurA)|(1<<dstSlot)) | srcReads
+	defer g.pinSlots(pin)()
+
+	if g.blur.gen != gen || g.blur.w != bw || g.blur.h != bh || g.texOwner[fxSlotBlurA] != fxOwnerBlur {
+		g.claimSlot(fxSlotBlurA, fxOwnerBlur)
+		if err := dev.AllocFXTexture(fxSlotBlurA, bw, bh, true); err != nil {
+			if g.texOwner[fxSlotBlurA] == fxOwnerBlur {
+				g.texOwner[fxSlotBlurA] = fxOwnerNone
+			}
+			slog.Warn("gpu ui: blur scratch t7 alloc failed", "err", err)
+			return false
+		}
+		g.blur.w, g.blur.h = bw, bh
+	}
+	g.claimSlot(dstSlot, dstOwner)
+	if err := dev.AllocFXTexture(dstSlot, bw, bh, true); err != nil {
+		if g.texOwner[dstSlot] == dstOwner {
+			g.texOwner[dstSlot] = fxOwnerNone
+		}
+		slog.Warn("gpu ui: blur dst alloc failed", "slot", dstSlot, "err", err)
+		return false
+	}
+
+	rect := image.Rect(0, 0, bw, bh)
+	// Four 1/4-res Kawase ping-pong passes (offsets 1.5, 3.5, 5.5, 8.5) match CPU blurQuarterRes's
+	// wide frost even on detailed high-contrast wallpapers while staying <1 ms on Mali.
+	passes := []struct {
+		srcMode float32
+		reads   uint32
+		toSlot  uint32
+		off     float32
+		invW    float32
+		invH    float32
+		dim     float32
+	}{
+		{srcMode, srcReads, fxSlotBlurA, 1.5, 1.0 / float32(srcW), 1.0 / float32(srcH), 1.0},
+		{3.0, 1 << fxSlotBlurA, dstSlot, 3.5, 1.0 / float32(bw), 1.0 / float32(bh), 1.0},
+		{5.0, 1 << dstSlot, fxSlotBlurA, 5.5, 1.0 / float32(bw), 1.0 / float32(bh), 1.0},
+		{3.0, 1 << fxSlotBlurA, dstSlot, 8.5, 1.0 / float32(bw), 1.0 / float32(bh), dimK},
+	}
+	// If dstSlot != fxSlotAux (t9), fallback to the 2-pass blur since fxKawaseShader mode 5 samples t9.
+	if dstSlot != fxSlotAux {
+		passes = passes[:2]
+		passes[1].off = 3.2
+		passes[1].dim = dimK
+	}
+	for i, ps := range passes {
+		p := [][4]float32{
+			{ps.srcMode, ps.off, ps.dim, 0},
+			{ps.invW, ps.invH, 0, 0},
+		}
+		if err := dev.SetFXPassEx(fxProgKawase, ps.toSlot, p, ps.reads, rect, true, false); err != nil {
+			slog.Warn("gpu ui: kawase slot pass failed", "pass", i+1, "err", err)
+			return false
+		}
+	}
 	return true
 }

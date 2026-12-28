@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"image/color"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addonhost"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/tessera"
@@ -215,7 +217,8 @@ func rendererLet() { port.swap.RUnlock() }
 
 // tallDash is whether mode is a dashboard drawn on the whole canvas of a portrait Panel.
 func tallDash(mode config.DashboardMode) bool {
-	return mode == config.DashboardStreamed || mode == config.DashboardTessera
+	return mode == config.DashboardStreamed || mode == config.DashboardTessera ||
+		(mode == config.DashboardDrawn && strings.HasPrefix(dashboard.Get().ActivePath(), "local:"))
 }
 
 // portraitAim settles, with the frame's scene made, what it is drawn on: the whole canvas for a tall

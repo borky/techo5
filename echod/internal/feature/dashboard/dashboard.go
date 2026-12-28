@@ -212,6 +212,7 @@ func Get() *Feature {
 		}
 		f.handle.OnCommand = func(on bool) { _ = f.ChooseHandle(on) }
 		f.drawnLayout.OnCommand = func(v string) { _ = f.ChooseDrawnLayout(v) }
+		wireLocalBoards(f)
 		shared = f
 	})
 	return shared
@@ -270,9 +271,10 @@ func (f *Feature) listBoards(d config.Dashboard) {
 // showing.
 func boardOptions(d config.Dashboard) (opts []string, chosen string) {
 	opts, chosen = []string{automatic}, automatic
-	path := listedPath(d.Path, d.Known)
-	keep := fitBoards(d.Known, path)
-	for i, b := range d.Known {
+	all := allBoardChoices(d.Known)
+	path := listedPath(d.Path, all)
+	keep := fitBoards(all, path)
+	for i, b := range all {
 		if !keep[i] {
 			continue
 		}
@@ -313,7 +315,7 @@ func fitBoards(known []config.DashboardChoice, path string) []bool {
 	}
 	firsts := make(map[string]bool)
 	for i, b := range known {
-		dash, _, _ := strings.Cut(b.Path, "/")
+		dash := boardGroupKey(b.Path)
 		if !firsts[dash] {
 			firsts[dash] = true
 			take(i)
@@ -362,6 +364,9 @@ func listedPath(p string, known []config.DashboardChoice) string {
 // navPath is a dashboard path as it is kept: no slashes at its ends, and no query or hash, which a
 // navigation path may carry ("/dash/lights?edit=1", "dash/lights#popup") and which name no other view.
 func navPath(p string) string {
+	if lp := navPathNormalized(p); lp != "" {
+		return lp
+	}
 	p, _, _ = strings.Cut(strings.TrimSpace(p), "#")
 	p, _, _ = strings.Cut(p, "?")
 	return strings.Trim(p, "/")
@@ -371,7 +376,7 @@ func navPath(p string) string {
 func (f *Feature) chooseBoard(label string) {
 	d := config.Get().Dashboard
 	path, ok := "", label == automatic
-	for _, b := range d.Known {
+	for _, b := range allBoardChoices(d.Known) {
 		if b.Label == label {
 			path, ok = b.Path, true
 		}
@@ -581,7 +586,14 @@ func (f *Feature) ActiveMode() config.DashboardMode {
 	if active && tm != config.DashboardOff {
 		return modeOf(tm)
 	}
-	return f.Mode()
+	saved := f.Mode()
+	if saved == config.DashboardOff {
+		return config.DashboardOff
+	}
+	if p := f.ActivePath(); strings.HasPrefix(boardGroupKey(p), "local:") {
+		return config.DashboardDrawn
+	}
+	return saved
 }
 
 // ActivePath is the dashboard path currently shown: the temporary path from dashboard_show_view (or a

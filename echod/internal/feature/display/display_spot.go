@@ -1757,6 +1757,7 @@ func (d *Display) Close() error {
 
 // Run redraws until ctx is canceled: on the second while idle, faster while something moves.
 func (d *Display) Run(ctx context.Context) error {
+	d.wireBoardHooks()
 	btCtx, stopBT := context.WithCancel(ctx)
 	btDone := make(chan struct{})
 	go func() {

@@ -94,7 +94,11 @@ func (r *renderer) labelRow(s scene, label string, bar bool, timers nowPlayingTi
 	w, room := r.width(r.tiny, total), r.s(14)
 	mid := y - r.s(9) // level with the middle of the label's letters
 	r.seekBar(s.musicSeek, x0+w+room, r.w-r.margin-w-room, mid, elapsed, p.Dur, ember, amber)
-	r.text(r.tiny, musicTime(s.musicSeek.at(elapsed)), x0, mid+r.s(7), dim)
+	if r.skipSeekLive {
+		r.npElapsedX, r.npElapsedY, r.npTextCol, r.npTextFace = x0, mid+r.s(7), dim, r.tiny
+	} else {
+		r.text(r.tiny, musicTime(s.musicSeek.at(elapsed)), x0, mid+r.s(7), dim)
+	}
 	r.text(r.tiny, total, r.w-r.margin-w, mid+r.s(7), dim)
 }
 

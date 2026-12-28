@@ -119,6 +119,7 @@ func (g *gpuUIState) resetControls(dev interface{ ReleaseFXTexture(uint32) }) {
 	c.gen, c.key, c.colorZones, c.fanZones = 0, "", nil, nil
 	c.seekBaseKey = ""
 	c.climateGen, c.climateKey, c.climateZones, c.climateCard = 0, "", nil, image.Rectangle{}
+	g.resetSheets(dev)
 	if dev != nil {
 		g.releaseOwned(dev, fxTexChrome, fxOwnerControls)
 		if hadClimate {
@@ -179,6 +180,15 @@ func (d *Display) tryGPUControls(s scene, now time.Time) (time.Duration, bool) {
 	}
 	if s.showDash && s.dashMode == config.DashboardDrawn && s.dashClimate != nil {
 		return d.tryGPUClimateSheet(s)
+	}
+	if s.dashAlarm != nil {
+		return d.tryGPUAlarmSheet(s)
+	}
+	if s.showDash && s.dashMode == config.DashboardDrawn && s.dashVacuum != nil {
+		return d.tryGPUVacuumSheet(s)
+	}
+	if s.showDash && s.dashMode == config.DashboardDrawn && s.dashMedia != nil {
+		return d.tryGPUMediaSheet(s, now)
 	}
 	if gpuOverlayActive(s) {
 		d.gpuUI.resetControls(d.dev)
@@ -494,6 +504,9 @@ func (d *Display) tryGPUClimateSheet(s scene) (time.Duration, bool) {
 	r.useFont()
 
 	snapKey, ok := d.snapshotLivePageToT3(gen, "dash")
+	if !ok && s.drawn.Local != nil {
+		snapKey, ok = d.snapshotLivePageToT3(gen, "board")
+	}
 	if !ok {
 		return 0, false
 	}

@@ -220,6 +220,12 @@ func (f *Remote) serve(w http.ResponseWriter, r *http.Request) {
 		f.wakeWord(w, r, body)
 	case strings.HasPrefix(path, "deck/pages/") && (r.Method == http.MethodPut || r.Method == http.MethodDelete):
 		f.deckPage(w, r.Method, strings.TrimPrefix(path, "deck/pages/"), body)
+	case path == "dashboards" && r.Method == http.MethodGet:
+		f.boardsList(w)
+	case path == "dashboards/open" && r.Method == http.MethodPost:
+		f.boardsOpen(w, body)
+	case path == "dashboards/close" && r.Method == http.MethodPost:
+		f.boardsClose(w)
 	default:
 		http.Error(w, "no such thing here", http.StatusNotFound)
 	}

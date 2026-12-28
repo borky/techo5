@@ -121,6 +121,67 @@ void item() {
 		gl_Position = at(pos);
 		return;
 	}
+	if (kind >= 2.5 && kind < 3.5) {
+		// Soft drifting fog band (3 horizontal mist layers matching CPU weatherfx.go fog).
+		float bandIdx = a2.z;
+		float mid = boxMin.y + a0.y + sin(t * 0.15 + bandIdx * 2.0) * a1.y;
+		float halfH = a1.x;
+		float strength = 0.10 + 0.06 * sin(t * 0.25 + bandIdx * 1.7);
+		vec2 pos = vec2(mix(boxMin.x, boxMax.x, corner.x), mid + loc.y * halfH);
+		v_pos = pos;
+		v_meta = vec4(3.0, strength, bandIdx, t);
+		gl_Position = at(pos);
+		return;
+	}
+	if (kind >= 3.5 && kind < 4.5) {
+		// Wind streak blowing horizontally with subtle -0.05 slope (matching CPU weatherfx.go wind).
+		float halfL = a1.y;
+		float spanX = boxSize.x + 2.0 * halfL;
+		float px = boxMin.x + mod(a0.x + a0.z * t + halfL, spanX) - halfL;
+		float py = boxMin.y + a0.y;
+		vec2 dir = normalize(vec2(1.0, -0.05));
+		vec2 perp = vec2(0.05, 1.0);
+		vec2 pos = vec2(px, py) + dir * (loc.y * halfL) + perp * (loc.x * a1.x);
+		v_pos = pos;
+		v_meta = vec4(4.0, a2.y, 0.0, 0.0);
+		gl_Position = at(pos);
+		return;
+	}
+	if (kind >= 4.5) {
+		if (a2.w < 0.5) {
+			// Clear-night twinkling star with optional 4-point cross glint (matching weatherfx_calm.go).
+			float twinkle = 0.5 + 0.5 * sin(t * a1.z + a2.z);
+			float alpha = (0.14 + 0.38 * twinkle * twinkle) * a2.y;
+			float hasGlint = (a1.y > 0.5 && twinkle > 0.7) ? 1.0 : 0.0;
+			float ext = hasGlint > 0.5 ? a1.x * 2.4 : a1.x * 1.25;
+			vec2 pos = boxMin + a0.xy + loc * ext;
+			v_pos = pos;
+			v_meta = vec4(5.0, alpha, a0.z, hasGlint);
+			gl_Position = at(pos);
+			return;
+		}
+		// Periodic shooting star streaking across the upper sky.
+		float period = max(a1.w, 6.0);
+		float u = mod(t + a2.z, period);
+		if (u >= a1.z) {
+			v_pos = vec2(-100.0);
+			v_meta = vec4(6.0, 0.0, 0.0, 0.0);
+			gl_Position = vec4(-2.0, -2.0, 0.0, 1.0);
+			return;
+		}
+		float frac = u / max(a1.z, 0.01);
+		float fade = clamp(frac / 0.15, 0.0, 1.0) * clamp((1.0 - frac) / 0.35, 0.0, 1.0) * a2.y;
+		vec2 head = boxMin + a0.xy + a0.zw * frac;
+		vec2 dir = normalize(a0.zw);
+		vec2 perp = vec2(-dir.y, dir.x);
+		float tail = a1.y * clamp(frac / 0.25, 0.0, 1.0);
+		vec2 pos = head - dir * (corner.y * tail) + perp * (loc.x * a1.x);
+		v_uv = vec2(loc.x, corner.y);
+		v_pos = pos;
+		v_meta = vec4(6.0, fade, a2.w > 1.5 ? 2.0 : 0.0, 0.0);
+		gl_Position = at(pos);
+		return;
+	}
 	// Refracting raindrop on the glass: cycles lifetime, fades in/out, optional slow slide.
 	float period = max(a1.w, 4.0);
 	float u = mod(t + a2.z, period);
@@ -168,6 +229,52 @@ vec4 color() {
 		float a = alpha * (1.0 - smoothstep(edge, 1.0, r));
 		return vec4(p[1].rgb * a, a);
 	}
+	if (kind >= 2.5 && kind < 3.5) {
+		// Soft horizontal mist band with slow sinusoidal drift along X, matching CPU fxFogColor (0xc8, 0xc4, 0xbe).
+		float d = abs(v_uv.y);
+		if (d >= 1.0) {
+			discard;
+		}
+		float rowA = alpha * (1.0 - d * d);
+		float ripple = 0.75 + 0.25 * sin(v_pos.x * 0.012 + v_meta.w * 0.4 + v_meta.z);
+		float a = rowA * ripple;
+		return vec4(vec3(0.7843, 0.7686, 0.7451) * a, a);
+	}
+	if (kind >= 3.5 && kind < 4.5) {
+		// Faint blowing wind streak in fxFogColor.
+		float along = clamp(1.0 - abs(v_uv.y), 0.0, 1.0);
+		float across = 1.0 - smoothstep(0.15, 1.0, abs(v_uv.x));
+		float a = alpha * across * smoothstep(0.0, 0.35, along);
+		return vec4(vec3(0.7843, 0.7686, 0.7451) * a, a);
+	}
+	if (kind >= 4.5 && kind < 5.5) {
+		// Twinkling star disc with optional 4-point cross glint.
+		vec3 col = v_meta.z > 1.5 ? vec3(0.35, 0.42, 0.56) : (v_meta.z > 0.5 ? vec3(1.0, 0.92, 0.80) : vec3(0.91, 0.94, 1.0));
+		float r = length(v_uv) * (v_meta.w > 0.5 ? 2.0 : 1.0);
+		float core = 1.0 - smoothstep(0.25, 1.0, r);
+		float glint = 0.0;
+		if (v_meta.w > 0.5) {
+			float gx = (1.0 - smoothstep(0.0, 0.16, abs(v_uv.y))) * clamp(1.0 - abs(v_uv.x), 0.0, 1.0);
+			float gy = (1.0 - smoothstep(0.0, 0.16, abs(v_uv.x))) * clamp(1.0 - abs(v_uv.y), 0.0, 1.0);
+			glint = max(gx, gy) * 0.45;
+		}
+		float a = alpha * clamp(core + glint, 0.0, 1.0);
+		if (a <= 0.002) {
+			discard;
+		}
+		return vec4(col * a, a);
+	}
+	if (kind >= 5.5) {
+		// Shooting star tapered meteor tail + head (respects dark/light sky color via v_meta.z).
+		vec3 col = v_meta.z > 1.5 ? vec3(0.35, 0.42, 0.56) : vec3(0.92, 0.95, 1.0);
+		float across = 1.0 - smoothstep(0.1, 1.0, abs(v_uv.x));
+		float along = pow(clamp(1.0 - v_uv.y, 0.0, 1.0), 1.6);
+		float a = alpha * across * along * 0.78;
+		if (a <= 0.002) {
+			discard;
+		}
+		return vec4(col * a, a);
+	}
 	// Optical raindrop on glass: inverted refracted backdrop (canvas or t0), or specular-only
 	// translucent droplet when p[1].w == 0 (scrolled dashboard pictures).
 	float r = length(v_uv);
@@ -197,9 +304,9 @@ vec4 color() {
 `
 
 type forecastMetaKey struct {
-	muted, unlitMute, addonListening bool
-	linkDown, missed, slideTrouble   string
-	playingWord, btConnected         string
+	muted, unlitMute, micOffSaid, addonListening bool
+	linkDown, missed, slideTrouble               string
+	playingWord, btConnected                     string
 }
 
 type fxTexOwner uint8
@@ -210,6 +317,7 @@ const (
 	fxOwnerSlide
 	fxOwnerDrawerBG
 	fxOwnerDash
+	fxOwnerBoard
 	fxOwnerGlow
 	fxOwnerFlip
 	fxOwnerPicker
@@ -217,6 +325,7 @@ const (
 	fxOwnerVolume
 	fxOwnerMedia
 	fxOwnerControls
+	fxOwnerPages
 	fxOwnerTurnVis
 	fxOwnerCamera
 	fxOwnerYTApp
@@ -264,51 +373,58 @@ func (rl *gpuRowListState) reset(g *gpuUIState, dev interface{ ReleaseFXTexture(
 }
 
 type gpuUIState struct {
-	progGen         uint64
-	disabled        uint64 // helper gen where base program compilation failed
-	layerBaseOK     bool
-	layerOK         bool
-	layerTried      uint64
-	extraQuadsOK    bool
-	extraQuadsTried uint64
-	baseSpecOK      bool
-	baseSpecTried   uint64
-	turnSpecOK      bool
-	turnSpecTried   uint64
-	glowOnlyOK      bool
-	glowOnlyTried   uint64
-	weatherOK       bool
-	cueOK           bool
-	cueTried        uint64
-	glowOK          bool
-	glowTried       uint64
-	flipOK          bool
-	flipTried       uint64
-	volOK           bool
-	volTried        uint64
-	xfadeOK         bool
-	xfadeTried      uint64
-	dialOK          bool
-	dialTried       uint64
-	turnVisOK       bool
-	turnVisTried    uint64
-	camOK           bool
-	camTried        uint64
-	faceOK          bool
-	faceTried       uint64
-	overlayOK       bool
-	overlayTried    uint64
-	prewarmGen      uint64
-	prewarmIdx      int
-	canvasKind      gpuCanvasKind
-	canvasFreshGen  uint64
-	canvasFreshSeq  uint64
-	canvasFreshSec  int64
-	canvasSlideOK   bool
-	canvasStatic    bool      // whether the rendered canvas_tex itself came from a calm static clock
-	canvasMin       time.Time // truncated minute of the rendered canvas_tex (guards minute rollover)
-	texOwner        [gpu.FXMaxTextures]fxTexOwner
-	evictPinMask    uint32
+	progGen          uint64
+	disabled         uint64 // helper gen where base program compilation failed
+	layerBaseOK      bool
+	layerOK          bool
+	layerTried       uint64
+	extraQuadsOK     bool
+	extraQuadsTried  uint64
+	baseSpecOK       bool
+	baseSpecTried    uint64
+	turnSpecOK       bool
+	turnSpecTried    uint64
+	glowOnlyOK       bool
+	glowOnlyTried    uint64
+	weatherOK        bool
+	cueOK            bool
+	cueTried         uint64
+	glowOK           bool
+	glowTried        uint64
+	flipOK           bool
+	flipTried        uint64
+	volOK            bool
+	volTried         uint64
+	xfadeOK          bool
+	xfadeTried       uint64
+	dialOK           bool
+	dialTried        uint64
+	turnVisOK        bool
+	turnVisTried     uint64
+	camOK            bool
+	camTried         uint64
+	faceOK           bool
+	faceTried        uint64
+	overlayOK        bool
+	overlayTried     uint64
+	prewarmGen       uint64
+	prewarmIdx       int
+	canvasKind       gpuCanvasKind
+	canvasFreshGen   uint64
+	canvasFreshSeq   uint64
+	canvasFreshSec   int64
+	canvasSlideOK    bool
+	canvasStatic     bool      // whether the rendered canvas_tex itself came from a calm static clock
+	canvasHasSheet   bool      // whether the rendered canvas_tex already contains a modal sheet/popup
+	canvasMuted      bool      // mute header state baked into canvas_tex
+	canvasUnlitMute  bool      // unlit-mute state baked into canvas_tex
+	canvasMicOffSaid bool      // resolved micOffSaid() pill visibility baked into canvas_tex
+	canvasLinkDown   string    // linkDown header state baked into canvas_tex
+	canvasAddonList  bool      // addonListening header state baked into canvas_tex
+	canvasUK         string    // underKey of the page baked into canvas_tex
+	canvasMin        time.Time // truncated minute of the rendered canvas_tex (guards minute rollover)
+	texOwner         [gpu.FXMaxTextures]fxTexOwner
+	evictPinMask     uint32
 
 	drawerWasOpen bool
 	dashWasOpen   bool
@@ -326,6 +442,8 @@ type gpuUIState struct {
 	drawerPanelTop      int
 	drawerCanvasGen     uint64
 	drawerCanvasSeq     uint64
+	drawerCanvasBlurGen uint64
+	drawerCanvasBlurKey string
 	drawerCanvasUK      string
 	drawerCanvasAt      time.Time
 	drawerCanvasMin     time.Time
@@ -358,6 +476,7 @@ type gpuUIState struct {
 	// Cached GPU weather state
 	weatherGen       uint64
 	weatherFx        skyFx
+	weatherDark      bool
 	weatherW         int
 	weatherH         int
 	weatherItems     [][12]float32
@@ -374,12 +493,15 @@ type gpuUIState struct {
 
 	turn        gpuTurnState
 	dash        gpuDashState
+	board       gpuBoardState
 	clock       gpuClockState
 	picker      gpuPickerState
 	library     gpuLibraryState
 	volume      gpuVolumeState
 	media       gpuMediaState
 	controls    gpuControlsState
+	sheets      gpuSheetsState
+	pages       gpuPagesState
 	cam         gpuCameraState
 	ytapp       gpuYTAppState
 	blur        gpuBlurState
@@ -401,8 +523,45 @@ func (g *gpuUIState) markCanvasFresh(gen, seq uint64, slideOK bool) {
 	g.canvasFreshSec = time.Now().Unix()
 	g.canvasSlideOK = slideOK
 	g.canvasStatic = false
+	g.canvasHasSheet = false
+	g.canvasMuted = false
+	g.canvasUnlitMute = false
+	g.canvasMicOffSaid = false
+	g.canvasLinkDown = ""
+	g.canvasAddonList = false
+	g.canvasUK = ""
 	g.canvasMin = time.Time{}
 	g.invalidateOverlay()
+}
+
+func (g *gpuUIState) setCanvasSheetMeta(hasSheet bool) {
+	if g.canvasKind == canvasKindPage {
+		g.canvasHasSheet = hasSheet
+	}
+}
+
+func (g *gpuUIState) setCanvasHeaderMeta(s scene) {
+	if g.canvasKind == canvasKindPage {
+		g.canvasMuted = s.muted
+		g.canvasUnlitMute = s.unlitMute
+		g.canvasMicOffSaid = s.micOffSaid()
+		g.canvasLinkDown = s.linkDown
+		g.canvasAddonList = s.addonListening
+	}
+}
+
+func (g *gpuUIState) canvasHeaderMatch(s scene) bool {
+	return g.canvasMuted == s.muted &&
+		g.canvasUnlitMute == s.unlitMute &&
+		g.canvasMicOffSaid == s.micOffSaid() &&
+		g.canvasLinkDown == s.linkDown &&
+		g.canvasAddonList == s.addonListening
+}
+
+func (g *gpuUIState) setCanvasUnderKey(s scene, rect image.Rectangle) {
+	if g.canvasKind == canvasKindPage && gpuBlurBackdropOK(s) {
+		g.canvasUK = underKey(s, rect)
+	}
 }
 
 func (g *gpuUIState) setCanvasClockMeta(static bool, minute time.Time) {
@@ -433,11 +592,16 @@ func (g *gpuUIState) clearCanvasFresh() {
 	g.canvasFreshSec = 0
 	g.canvasSlideOK = false
 	g.canvasStatic = false
+	g.canvasHasSheet = false
 	g.canvasMin = time.Time{}
 }
 
 func (g *gpuUIState) isCanvasFresh(gen, seq uint64) bool {
 	return gen != 0 && seq != 0 && g.canvasKind == canvasKindPage && g.canvasFreshGen == gen && g.canvasFreshSeq == seq
+}
+
+func (g *gpuUIState) isCanvasCleanPage(gen, seq uint64) bool {
+	return g.isCanvasFresh(gen, seq) && !g.canvasHasSheet
 }
 
 func (g *gpuUIState) isCanvasSlideOK(gen, seq uint64) bool {
@@ -451,6 +615,17 @@ func gpuSlideBackdropOK(s scene) bool {
 	return !s.showDrawer && !s.showSheet && !s.showCamera && !s.showAlert && !s.showCalendar &&
 		!s.showCast && !s.showDeck && !s.showRadar && !s.showWeather && !s.headerShown() &&
 		s.addonPage == nil && s.ytapp == nil && s.custom.name == "" && s.eq == nil && !gpuBaseBlocked(s)
+}
+
+// gpuBlurBackdropOK mirrors gpuSlideBackdropOK for the muted drw0 Kawase-blur path: it allows
+// s.headerShown() (the reason Mode B prevented direct canvas sampling), while rejecting forecast,
+// radar, calendar, deck, camera, sheets, takeovers, press highlights, and transient overlays.
+func gpuBlurBackdropOK(s scene) bool {
+	return !s.showDrawer && !s.showSheet && !s.showCamera && !s.showAlert && !s.showCalendar &&
+		!s.showCast && !s.showDeck && !s.showRadar && !s.showWeather && !s.press.on &&
+		!s.dashSheetUp() && !s.appsPop && !s.volSlider.open &&
+		s.addonPage == nil && s.ytapp == nil && s.custom.name == "" && s.eq == nil &&
+		!gpuBaseBlocked(s) && !gpuTransientOverlayActive(s)
 }
 
 func (g *gpuUIState) shouldSlideDrawer(s scene, gen, seq uint64, opening bool) bool {
@@ -506,6 +681,21 @@ func (g *gpuUIState) claimSlot(slot uint32, owner fxTexOwner) {
 			case fxSlotDrawer:
 				g.dash.picOvGen = 0
 				g.dash.picOvKey = ""
+			}
+		case fxOwnerBoard:
+			switch slot {
+			case fxSlotPage:
+				g.clearLastLive("board")
+				g.board.bgGen = 0
+			case fxSlotStrip:
+				g.clearLastLive("board")
+				g.board.ring.invalidate()
+			case fxSlotModal:
+				g.clearLastLive("board")
+				g.board.dockGen = 0
+			case fxSlotAux:
+				g.clearLastLive("board")
+				g.board.blurGen = 0
 			}
 		case fxOwnerGlow:
 			if slot == fxSlotPageExtra {
@@ -572,10 +762,12 @@ func (g *gpuUIState) releaseOwned(dev interface{ ReleaseFXTexture(uint32) }, slo
 }
 
 func (g *gpuUIState) resetDrawer(dev interface{ ReleaseFXTexture(uint32) }) {
-	if g.drawerUsedFreeze {
+	if g.drawerUsedFreeze || g.drawerCanvasBlurGen != 0 {
 		g.drawerUsedFreeze = false
 		g.drawerFreezeSeq = 0
 		g.drawerFreezeUK = ""
+		g.drawerCanvasBlurGen = 0
+		g.drawerCanvasBlurKey = ""
 		g.resetBlur(dev)
 		g.resetFreeze(dev)
 	}
@@ -637,6 +829,7 @@ func (g *gpuUIState) resetForGen(dev any, gen uint64) {
 	g.sheetList.ring.invalidate()
 	g.drawerList.ring.invalidate()
 	g.drawerPanelGen, g.drawerPanelSurfGen, g.drawerBGGen, g.drawerCanvasGen, g.drawerCanvasSeq = 0, 0, 0, 0, 0
+	g.drawerCanvasBlurGen, g.drawerCanvasBlurKey = 0, ""
 	g.drawerUsedFreeze = false
 	g.drawerFreezeSeq = 0
 	g.drawerFreezeUK = ""
@@ -1027,6 +1220,8 @@ func (g *gpuUIState) prewarmStep(dev interface {
 		g.ensureSpecializedTurnV2(dev)
 	case 15:
 		g.ensureGlowOnlyV2(dev)
+	case 16:
+		g.ensureBoardSurfaceProgram(dev)
 	default:
 		return
 	}
@@ -1058,6 +1253,7 @@ func (r *renderer) clearGPUOverlaysEx(portalPill image.Rectangle, clearAlerts, y
 	r.reviewPages.Store(0)
 	r.reviewAt.Store(0)
 	r.ytappDrawn.Store(ytappActive)
+	r.appsDrawn.Store(false)
 	if clearAlerts {
 		r.clearAlertTaps()
 		r.setTimersAt(image.Rectangle{})
@@ -1086,6 +1282,11 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 	if next, ok := d.tryGPUVolume(s, now); ok {
 		d.gpuUI.drawerClose.active = false
 		d.gpuUI.prof.lastPath = "volume"
+		return next, true
+	}
+	if next, ok := d.tryGPUAppsPopup(s, now); ok {
+		d.gpuUI.drawerClose.active = false
+		d.gpuUI.prof.lastPath = "apps_pop"
 		return next, true
 	}
 	if next, ok := d.tryGPUCueFX(s, now, true); ok {
@@ -1144,6 +1345,30 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 			d.gpuUI.prof.lastPath = "dash"
 			return next, true
 		}
+		if next, ok := d.tryGPUCalendar(s, now); ok {
+			d.gpuUI.prof.lastPath = "calendar"
+			return next, true
+		}
+		if next, ok := d.tryGPUAlert(s, now); ok {
+			d.gpuUI.prof.lastPath = "alert"
+			return next, true
+		}
+		if next, ok := d.tryGPUDeck(s, now); ok {
+			d.gpuUI.prof.lastPath = "deck"
+			return next, true
+		}
+		if next, ok := d.tryGPUNowPlaying(s, now); ok {
+			d.gpuUI.prof.lastPath = "nowplaying"
+			return next, true
+		}
+		if s.showWeather && s.sky == fxCloudy && !s.press.on && !gpuBaseBlocked(s) && !s.showCamera && !s.showAlert &&
+			!s.showCalendar && s.addonPage == nil && s.custom.name == "" && !s.showCast && !s.showDeck && !s.showRadar {
+			if next, ok := d.tryGPUWeatherCloudy(s, now); ok {
+				d.gpuUI.prof.lastPath = "wx_cloudy"
+				return next, true
+			}
+		}
+		d.gpuUI.resetPages(d.dev)
 		if next, ok := d.tryGPUGlowClock(s, now); ok {
 			d.gpuUI.prof.lastPath = "glow"
 			return next, true
@@ -1165,7 +1390,7 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 			return next, true
 		}
 		d.gpuUI.resetMedia(d.dev)
-		if s.showWeather && s.sky.falls() && !s.press.on && !gpuBaseBlocked(s) && !s.showCamera && !s.showAlert &&
+		if s.showWeather && gpuWeatherSupported(s.sky) && !s.press.on && !gpuBaseBlocked(s) && !s.showCamera && !s.showAlert &&
 			!s.showCalendar && s.addonPage == nil && s.custom.name == "" && !s.showCast && !s.showDeck && !s.showRadar {
 			if next, ok := d.tryGPUWeatherForecast(s, now); ok {
 				d.gpuUI.prof.lastPath = "wx_forecast"
@@ -1180,16 +1405,21 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 		d.gpuUI.resetDrawer(d.dev)
 		d.gpuUI.resetYTApp(d.dev)
 		d.gpuUI.resetDash(d.dev)
+		d.gpuUI.resetBoard(d.dev)
 		d.gpuUI.resetLibrary(d.dev)
 		d.gpuUI.resetControls(d.dev)
+		d.gpuUI.resetPages(d.dev)
 		d.gpuUI.resetCamera(d.dev)
 		d.gpuUI.resetMedia(d.dev)
 		d.releaseGlow(d.dev)
 		d.releaseFlip(d.dev)
 	} else {
-		// Drawer uses dedicated slots t4/t5 (and optional t2 backdrop), leaving YouTube,
-		// Dashboard, and Settings hot in t0/t1 so closing the drawer resumes immediately.
+		// Drawer uses dedicated slots t4/t5 (and optional t2/t3/t8 backdrop), leaving YouTube,
+		// Dashboard, and Now Playing hot long enough for snapshotLivePageToT3 -> Kawase blur (<1 ms).
 		d.gpuUI.resetControls(d.dev)
+		if !s.nowPlaying {
+			d.gpuUI.resetPages(d.dev)
+		}
 		d.gpuUI.resetCamera(d.dev)
 		d.gpuUI.resetMedia(d.dev)
 		d.releaseGlow(d.dev)
@@ -1235,6 +1465,7 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (time.Duration, bool) {
 			d.gpuUI.prof.lastPath = "drawer"
 			return next, true
 		}
+		d.gpuUI.resetPages(d.dev)
 	}
 	return 0, false
 }
@@ -1417,7 +1648,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 	// the cached 1/4-res Kawase blur in t8.
 	var freezeSeq uint64
 	var freezeUK string
-	if liveSrc := drawerLiveSource(s); liveSrc != "" {
+	if liveSrc := d.drawerLiveSource(s); liveSrc != "" {
 		if snapKey, ok := d.snapshotLivePageToT3(gen, liveSrc); ok {
 			useFreezeBG = true
 			d.gpuUI.drawerUsedFreeze = true
@@ -1461,10 +1692,61 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 	}
 
 	if !useFreezeBG {
+		useCanvasBlur := false
 		if modeBWanted {
 			d.gpuUI.drawerCanvasSeq = 0
 			d.gpuUI.drawerSlideStart = time.Time{}
+			// When Mode B (e.g. mic_off header or timers) prevents sampling canvas_tex directly,
+			// Kawase-blur the fresh page canvas into t8 on GPU (<1 ms) instead of falling back to
+			// 529 ms CPU blurQuarterRes — only when both underKey and minute match the drawer's scene!
+			if openingDrawer && d.gpuUI.isCanvasCleanPage(gen, d.dev.CanvasSeq()) &&
+				d.gpuUI.canvasHeaderMatch(s) &&
+				d.gpuUI.canvasUK != "" && d.gpuUI.canvasUK == ukey &&
+				!d.gpuUI.canvasMin.IsZero() && d.gpuUI.canvasMin.Equal(s.now.Truncate(time.Minute)) {
+				bkey := fmt.Sprintf("drw0|%d|%d", gen, d.dev.CanvasSeq())
+				if d.gpuUI.prepareKawaseBlur(d.dev, bkey, 0.0, 0, r.w, r.h, 1.0) {
+					d.gpuUI.drawerCanvasBlurGen = gen
+					d.gpuUI.drawerCanvasBlurKey = bkey
+					d.gpuUI.drawerCanvasUK = ukey
+					d.gpuUI.drawerCanvasAt = now
+					canvasMin := d.gpuUI.canvasMin
+					if canvasMin.IsZero() {
+						canvasMin = s.now.Truncate(time.Minute)
+					}
+					d.gpuUI.drawerCanvasMin = canvasMin
+					d.gpuUI.drawerCanvasStatic = d.gpuUI.canvasStatic && !d.gpuUI.canvasMin.IsZero() &&
+						d.gpuUI.canvasMin.Equal(s.now.Truncate(time.Minute)) && drawerUnderStatic(s, r, now)
+					d.gpuUI.clearCanvasFresh()
+					useCanvasBlur = true
+					baseProg = fxProgBlurBase
+					baseReads = 1 << fxSlotBlurB
+					dim0, dim1 = float32(1-underDim), float32(1-underDim)
+				}
+			}
+			if !useCanvasBlur {
+				staticUnder := drawerUnderStatic(s, r, now)
+				canvasWindow := 5 * time.Second
+				if staticUnder && d.gpuUI.drawerCanvasStatic {
+					canvasWindow = 15 * time.Second
+				}
+				if d.gpuUI.drawerCanvasBlurGen == gen && d.gpuUI.drawerCanvasBlurKey != "" &&
+					d.gpuUI.texOwner[fxSlotBlurB] == fxOwnerBlur &&
+					d.gpuUI.blur.key == d.gpuUI.drawerCanvasBlurKey &&
+					d.gpuUI.drawerCanvasUK == ukey &&
+					!now.Before(d.gpuUI.drawerCanvasAt) && now.Sub(d.gpuUI.drawerCanvasAt) < canvasWindow &&
+					s.now.Truncate(time.Minute) == d.gpuUI.drawerCanvasMin {
+					useCanvasBlur = true
+					baseProg = fxProgBlurBase
+					baseReads = 1 << fxSlotBlurB
+					dim0, dim1 = float32(1-underDim), float32(1-underDim)
+				} else {
+					d.gpuUI.drawerCanvasBlurGen = 0
+					d.gpuUI.drawerCanvasBlurKey = ""
+				}
+			}
 		} else if openingDrawer {
+			d.gpuUI.drawerCanvasBlurGen = 0
+			d.gpuUI.drawerCanvasBlurKey = ""
 			if d.gpuUI.shouldSlideDrawer(s, gen, d.dev.CanvasSeq(), true) {
 				d.gpuUI.drawerCanvasGen = gen
 				d.gpuUI.drawerCanvasSeq = d.dev.CanvasSeq()
@@ -1490,7 +1772,7 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 				d.gpuUI.drawerSlideStart = time.Time{}
 			}
 		}
-		if !useCanvasBG {
+		if !useCanvasBG && !useCanvasBlur {
 			staticUnder := drawerUnderStatic(s, r, now)
 			canvasWindow := 5 * time.Second
 			if staticUnder && d.gpuUI.drawerCanvasStatic {
@@ -1810,11 +2092,24 @@ func (d *Display) tryGPUDrawerUnified(s scene, now time.Time, openingDrawer bool
 	return next, true
 }
 
-func drawerLiveSource(s scene) string {
-	if s.showDash && s.drawn.Version > 0 && !s.dashSheetUp() && !s.dashKbd.up && s.dashAdjust.entity == "" {
+func (d *Display) drawerLiveSource(s scene) string {
+	switch {
+	case s.showDash && s.drawn.Version > 0 && !s.dashSheetUp() && !s.dashKbd.up && s.dashAdjust.entity == "":
+		if s.drawn.Local != nil {
+			if s.drawn.Local.Editing {
+				return ""
+			}
+			return "board"
+		}
 		return "dash"
+	case s.nowPlaying && !s.musicSeek.shown && len(s.timers) == 0 && d != nil && d.r != nil:
+		if d.gpuUI.pages.kind == "nowplaying" && d.gpuUI.pages.keyNoPress == nowPlayingPageKey(s, d.r, false) {
+			return "nowplaying"
+		}
+		return ""
+	default:
+		return ""
 	}
-	return ""
 }
 
 func (d *Display) canStartDrawerClose(s scene, now time.Time) bool {
@@ -1831,7 +2126,7 @@ func (d *Display) canStartDrawerClose(s scene, now time.Time) bool {
 	}
 	ukey := underKey(s, d.r.dst.Rect)
 	if g.drawerClose.useFreeze {
-		liveSrc := drawerLiveSource(s)
+		liveSrc := d.drawerLiveSource(s)
 		if liveSrc == "" || (ukey+"|p:"+s.dashPath) != g.drawerClose.underKey ||
 			g.freeze.gen != g.progGen || g.freeze.source != liveSrc ||
 			g.freeze.liveSeq != g.drawerClose.freezeSeq || g.freeze.key != g.drawerClose.freezeKey ||
@@ -2370,8 +2665,50 @@ func gpuWeatherParams(tOff, glassMode float32, clip image.Rectangle, fromScroll,
 	}
 }
 
+// gpuClearNightMeteorActive reports whether the GPU ClearNight shooting star shader is currently
+// streaking (or about to start within 0.35 s) at now, keeping GPU frame pacing synchronized with
+// the exact shader phase (180 s period, 42 s phase offset, 0.85 s streak).
+func gpuClearNightMeteorActive(now time.Time) bool {
+	tOff := math.Mod(float64(now.UnixMilli())/1000.0, 3600.0)
+	u := math.Mod(tOff+42.0, 180.0)
+	return u < 1.2 || u > 179.65
+}
+
+// gpuClearNightNextBoundary returns the duration until the next meteor pacing transition
+// (entering 16 ms lead-in at u=179.65 or returning to 125 ms quiet twinkling at u=1.2) so all
+// three weather paths reschedule the GPU helper right before each shooting star streaks.
+func gpuClearNightNextBoundary(now time.Time) time.Duration {
+	tOff := math.Mod(float64(now.UnixMilli())/1000.0, 3600.0)
+	u := math.Mod(tOff+42.0, 180.0)
+	var remSec float64
+	switch {
+	case u < 1.2:
+		remSec = 1.2 - u
+	case u > 179.65:
+		remSec = (180.0 - u) + 1.2
+	default:
+		remSec = 179.65 - u
+	}
+	d := time.Duration(remSec * float64(time.Second))
+	if d < 16*time.Millisecond {
+		d = 16 * time.Millisecond
+	}
+	return d
+}
+
+func gpuWeatherStepMs(fx skyFx, now time.Time) uint32 {
+	if fx == fxClearNight && !gpuClearNightMeteorActive(now) {
+		return 125 // match CPU clear-night quiet twinkling (~8 fps)
+	}
+	return fxWeatherStepMs
+}
+
+func gpuWeatherSupported(fx skyFx) bool {
+	return fx.falls() || fx == fxFog || fx == fxWind || fx == fxClearNight
+}
+
 func gpuWeatherFXBlocked(s scene) bool {
-	return !s.artFx.falls() || skyCovered(s) || skyOnPage(s) || rainbowHere(s) ||
+	return !gpuWeatherSupported(s.artFx) || skyCovered(s) || skyOnPage(s) || rainbowHere(s) ||
 		s.streaming || s.listening || s.updateActive || s.longer.up()
 }
 
@@ -2403,18 +2740,19 @@ func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (tim
 		d.gpuUI.weatherTop = max(brightestRGBAFast(d.r.skyUnder), weatherParticleTop(s.artFx))
 	}
 
-	if d.gpuUI.weatherGen != gen || !d.gpuUI.weatherItemsOK || d.gpuUI.weatherFx != s.artFx || d.gpuUI.weatherW != w || d.gpuUI.weatherH != h {
+	if d.gpuUI.weatherGen != gen || !d.gpuUI.weatherItemsOK || d.gpuUI.weatherFx != s.artFx || d.gpuUI.weatherDark != dark() || d.gpuUI.weatherW != w || d.gpuUI.weatherH != h {
 		items := buildGPUWeatherItems(s.artFx, w, h, d.r.sk())
 		if len(items) == 0 {
 			return 0, false
 		}
 		d.gpuUI.weatherGen = gen
 		d.gpuUI.weatherFx = s.artFx
+		d.gpuUI.weatherDark = dark()
 		d.gpuUI.weatherW, d.gpuUI.weatherH = w, h
 		d.gpuUI.weatherItems = items
 		d.gpuUI.weatherItemsOK = true
 	}
-	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 600.0))
+	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 3600.0))
 	itemParams := gpuWeatherParams(tOff, 1, image.Rectangle{}, 0, 0, 0)
 	if err := d.dev.SetFXItems(fxProgWeatherItems, 0, d.gpuUI.weatherItems, itemParams, 0); err != nil {
 		slog.Warn("gpu ui: weather items upload failed; disabling for helper", "err", err)
@@ -2425,7 +2763,12 @@ func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (tim
 
 	remain := clockKeepDuration(s) - now.Sub(d.clockDrawnAt)
 	nextWait := weatherBoundaryWait(s, now, remain)
-	everyMs := uint32(fxWeatherStepMs)
+	if s.artFx == fxClearNight {
+		if mb := gpuClearNightNextBoundary(now); mb < nextWait {
+			nextWait = mb
+		}
+	}
+	everyMs := gpuWeatherStepMs(s.artFx, now)
 	untilMs := uint32(nextWait.Milliseconds()) + 200
 	if d.dev.LiftBusy() {
 		everyMs, untilMs = 0, 0
@@ -2438,7 +2781,9 @@ func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (tim
 	d.gpuUI.weatherBaseOK = true
 	d.gpuUI.weatherCanvasSeq = d.dev.CanvasSeq()
 	d.gpuUI.markCanvasFresh(gen, d.dev.CanvasSeq(), gpuSlideBackdropOK(s))
+	d.gpuUI.setCanvasHeaderMeta(s)
 	d.gpuUI.setCanvasClockMeta(false, s.now.Truncate(time.Minute))
+	d.gpuUI.setCanvasUnderKey(s, d.r.dst.Rect)
 	if d.dev.LiftBusy() {
 		return fxLiftPace, true
 	}
@@ -2447,7 +2792,7 @@ func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (tim
 
 func forecastMetaOf(s scene) forecastMetaKey {
 	return forecastMetaKey{
-		muted: s.muted, unlitMute: s.unlitMute, addonListening: s.addonListening,
+		muted: s.muted, unlitMute: s.unlitMute, micOffSaid: s.micOffSaid(), addonListening: s.addonListening,
 		linkDown: s.linkDown, missed: s.missed, slideTrouble: s.slideshowTrouble,
 		playingWord: playingWord(s), btConnected: s.bt.Connected,
 	}
@@ -2476,18 +2821,19 @@ func (d *Display) tryGPUWeatherForecast(s scene, now time.Time) (time.Duration, 
 	if !skipCanvas {
 		d.gpuUI.weatherTop = max(brightestRGBAFast(r.dst), weatherParticleTop(s.sky))
 	}
-	if d.gpuUI.weatherGen != gen || !d.gpuUI.weatherItemsOK || d.gpuUI.weatherFx != s.sky || d.gpuUI.weatherW != w || d.gpuUI.weatherH != h {
+	if d.gpuUI.weatherGen != gen || !d.gpuUI.weatherItemsOK || d.gpuUI.weatherFx != s.sky || d.gpuUI.weatherDark != dark() || d.gpuUI.weatherW != w || d.gpuUI.weatherH != h {
 		items := buildGPUWeatherItems(s.sky, w, h, r.sk())
 		if len(items) == 0 {
 			return 0, false
 		}
 		d.gpuUI.weatherGen = gen
 		d.gpuUI.weatherFx = s.sky
+		d.gpuUI.weatherDark = dark()
 		d.gpuUI.weatherW, d.gpuUI.weatherH = w, h
 		d.gpuUI.weatherItems = items
 		d.gpuUI.weatherItemsOK = true
 	}
-	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 600.0))
+	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 3600.0))
 	itemParams := gpuWeatherParams(tOff, 1, image.Rectangle{}, 0, 0, 0)
 	if err := d.dev.SetFXItems(fxProgWeatherItems, 0, d.gpuUI.weatherItems, itemParams, 0); err != nil {
 		slog.Warn("gpu ui: forecast weather items upload failed; disabling for helper", "err", err)
@@ -2495,9 +2841,14 @@ func (d *Display) tryGPUWeatherForecast(s scene, now time.Time) (time.Duration, 
 		d.gpuUI.forecastBaseOK = false
 		return 0, false
 	}
-	nextWait := time.Until(now.Truncate(time.Minute).Add(time.Minute))
+	nextWait := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
 	if nextWait < 50*time.Millisecond {
 		nextWait = 50 * time.Millisecond
+	}
+	if s.sky == fxClearNight {
+		if mb := gpuClearNightNextBoundary(now); mb < nextWait {
+			nextWait = mb
+		}
 	}
 	d.mu.Lock()
 	wu := d.weatherUntil
@@ -2507,7 +2858,7 @@ func (d *Display) tryGPUWeatherForecast(s scene, now time.Time) (time.Duration, 
 			nextWait = max(left, 50*time.Millisecond)
 		}
 	}
-	everyMs := uint32(fxWeatherStepMs)
+	everyMs := gpuWeatherStepMs(s.sky, now)
 	untilMs := uint32(nextWait.Milliseconds()) + 200
 	if d.dev.LiftBusy() {
 		everyMs, untilMs = 0, 0
@@ -2523,6 +2874,7 @@ func (d *Display) tryGPUWeatherForecast(s scene, now time.Time) (time.Duration, 
 	d.gpuUI.forecastBaseOK = true
 	d.gpuUI.forecastCanvasSeq = d.dev.CanvasSeq()
 	d.gpuUI.markCanvasFresh(gen, d.dev.CanvasSeq(), false)
+	d.gpuUI.setCanvasHeaderMeta(s)
 	d.clockDrawn = ""
 	if d.dev.LiftBusy() {
 		return fxLiftPace, true
@@ -2638,6 +2990,79 @@ func buildGPUWeatherItemsScaled(fx skyFx, w, h int, k, scale float64) [][12]floa
 		addGlass(scaledCount(18, 5), 0.75)
 	case fxHail:
 		addSnow(scaledCount(80, 18), true, 0.82)
+	case fxFog:
+		halfH := 40.0 * fk
+		sway := 20.0 * fk
+		for i := range 3 {
+			baseY := fh * (0.25 + 0.25*float32(i))
+			items = append(items, [12]float32{
+				0, baseY, 0, 0,
+				halfH, sway, 0, 0,
+				3, 0.16, float32(i), 0,
+			})
+		}
+	case fxWind:
+		n := scaledCount(14, 6)
+		halfL := 35.0 * fk
+		halfW := max(float32(1.0), 1.2*fk)
+		for i := range n {
+			vx := fw * (0.5 + 0.4*float32(rnd(i, 1)))
+			x0 := float32(rnd(i, 0)) * (fw + 2*halfL)
+			y0 := float32(rnd(i, 2)) * fh
+			items = append(items, [12]float32{
+				x0, y0, vx, 0,
+				halfW, halfL, 0, 0,
+				4, 0.22, 0, 0,
+			})
+		}
+	case fxClearNight:
+		n := scaledCount(starCount, 12)
+		isDark := dark()
+		sc := float32(1.0)
+		if !isDark {
+			sc = 0.72
+		}
+		for i := range n {
+			x0 := fw * (0.04 + 0.92*float32(rnd(i, 101)))
+			y0 := fh * (0.06 + 0.62*float32(rnd(i, 102)))
+			rad := max(float32(1.1), fk*(1.0+1.2*float32(rnd(i, 103))))
+			speed := 0.7 + 1.1*float32(rnd(i, 104))
+			phase := float32(rnd(i, 105) * 2 * math.Pi)
+			colKind := float32(0)
+			if !isDark {
+				colKind = 2
+			} else if i%4 == 0 {
+				colKind = 1
+			}
+			glintOn := float32(0)
+			if rad >= 2.0*fk {
+				glintOn = 1
+			}
+			items = append(items, [12]float32{
+				x0, y0, colKind, 0,
+				rad, glintOn, speed, 0,
+				5, sc, phase, 0,
+			})
+		}
+		// Single rare shooting star on a 180 s cycle (matching CPU weatherfx_calm.go cadence) with
+		// light-theme color flag in a2.w (2 = light sky dark-slate meteor, 1 = dark sky cool white).
+		meteorKind := float32(1)
+		if !isDark {
+			meteorKind = 2
+		}
+		x0 := fw * (0.15 + 0.65*float32(rnd(17, 2)))
+		y0 := fh * (0.06 + 0.22*float32(rnd(17, 3)))
+		dx := fw * (0.18 + 0.10*float32(rnd(17, 4)))
+		if rnd(17, 5) < 0.5 {
+			dx = -dx
+		}
+		dy := fh * (0.14 + 0.08*float32(rnd(17, 6)))
+		tailLen := float32(math.Hypot(float64(dx), float64(dy))) * 0.28
+		items = append(items, [12]float32{
+			x0, y0, dx, dy,
+			max(float32(1.3), 1.6*fk), tailLen, 0.85, 180.0,
+			5, sc, 42.0, meteorKind,
+		})
 	}
 	return items
 }

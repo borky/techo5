@@ -30,6 +30,10 @@ type Dashboard struct {
 	// works either way, and a tap there is the page's.
 	HideHandle bool `json:"hide_handle,omitempty"`
 
+	// MuteSounds disables tactile tap, button, and drag-and-drop click sounds on local dashboards.
+	// Kept inverted so existing configs have tactile sounds enabled by default.
+	MuteSounds bool `json:"mute_sounds,omitempty"`
+
 	// Known is the dashboards Home Assistant had when last asked, kept so the list of them is there
 	// from the start and not only once Home Assistant has been asked again.
 	Known []DashboardChoice `json:"known,omitempty"`
@@ -118,6 +122,11 @@ func (w DashboardWriter) Kiosk(v bool) error {
 // HideHandle sets whether the dashboard's edge handle is left off.
 func (w DashboardWriter) HideHandle(v bool) error {
 	return w.st.Update(func(c *Config) { c.Dashboard.HideHandle = v })
+}
+
+// MuteSounds sets whether local dashboard touch & drag sounds are muted.
+func (w DashboardWriter) MuteSounds(v bool) error {
+	return w.st.Update(func(c *Config) { c.Dashboard.MuteSounds = v })
 }
 
 func (w DashboardWriter) Idle(v bool) error {

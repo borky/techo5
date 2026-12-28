@@ -1972,9 +1972,17 @@ func (r *renderer) footer(s scene) {
 	case s.setupAsking:
 		r.text(r.tiny, tr("ui_setup_footer_asking"), r.margin, y, amber)
 	case s.missed != "":
-		r.text(r.tiny, s.missed, r.margin, y, amber)
+		face, my := r.tiny, y
+		if s.nowPlaying {
+			face, my = r.nowPlayingFooterFace()
+		}
+		r.text(face, s.missed, r.margin, my, amber)
 	case s.slideshowTrouble != "":
-		r.text(r.tiny, s.slideshowTrouble, r.margin, y, dim)
+		face, my := r.tiny, y
+		if s.nowPlaying {
+			face, my = r.nowPlayingFooterFace()
+		}
+		r.text(face, s.slideshowTrouble, r.margin, my, dim)
 	}
 	right := playingWord(s)
 	if s.nowPlaying && (s.libraryWord != "" && !s.modernMusic || s.spoken) {
@@ -1991,4 +1999,28 @@ func (r *renderer) footer(s scene) {
 	if right != "" {
 		r.text(r.tiny, right, r.w-r.margin-r.width(r.tiny, right), y, dim)
 	}
+}
+
+// nowPlayingFooterFace picks a footer face and baseline below doneButton/favButton so notices
+// clear the buttons by at least 3px and keep descenders strictly inside the screen at 100-150%.
+func (r *renderer) nowPlayingFooterFace() (font.Face, int) {
+	topLimit := r.doneButton().Max.Y + r.s(3)
+	fit := func(f font.Face) (int, bool) {
+		desc := f.Metrics().Descent.Ceil()
+		my := r.h - max(r.s(3), desc+1)
+		return my, my-capHeight(f) >= topLimit
+	}
+	if my, ok := fit(r.tiny); ok {
+		return r.tiny, my
+	}
+	if my, ok := fit(r.micro); ok {
+		return r.micro, my
+	}
+	stripH := max(r.s(14), r.h-topLimit)
+	if fc := fontFace(r.font, false, float64(max(r.s(11), stripH-r.s(5)))); fc != nil {
+		desc := fc.Metrics().Descent.Ceil()
+		return fc, r.h - max(r.s(3), desc+1)
+	}
+	desc := r.micro.Metrics().Descent.Ceil()
+	return r.micro, r.h - max(r.s(3), desc+1)
 }

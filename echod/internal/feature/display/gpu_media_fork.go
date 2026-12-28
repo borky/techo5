@@ -301,7 +301,7 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 // tryGPUScreensaverWeatherFX runs 30 fps GPU rain/snow/glass-droplets over the weather-art
 // screensaver using the existing fxProgPassthrough + fxProgWeatherItems shaders.
 func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Duration, bool) {
-	if s.slideshowScreensaver == nil || !s.artFx.falls() || s.press.on ||
+	if s.slideshowScreensaver == nil || !gpuWeatherSupported(s.artFx) || s.press.on ||
 		s.showDrawer || s.showSheet || s.showDash || s.showWeather || s.showCalendar ||
 		s.showDeck || s.showCamera || s.showAlert || s.showCast || s.showRadar || s.eq != nil ||
 		s.addonPage != nil || s.custom.name != "" || gpuBaseBlocked(s) {
@@ -351,7 +351,7 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 		d.gpuUI.weatherItemsOK = true
 	}
 
-	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 600.0))
+	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 3600.0))
 	itemParams := gpuWeatherParams(tOff, 1, image.Rectangle{}, 0, 0, 0)
 	if err := d.dev.SetFXItems(fxProgWeatherItems, 0, d.gpuUI.weatherItems, itemParams, 0); err != nil {
 		slog.Warn("gpu ui: screensaver weather items upload failed", "err", err)
@@ -367,7 +367,12 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 	if nextWait < 33*time.Millisecond {
 		nextWait = 33 * time.Millisecond
 	}
-	everyMs := uint32(fxWeatherStepMs)
+	if s.artFx == fxClearNight {
+		if mb := gpuClearNightNextBoundary(now); mb < nextWait {
+			nextWait = mb
+		}
+	}
+	everyMs := gpuWeatherStepMs(s.artFx, now)
 	untilMs := uint32(nextWait.Milliseconds()) + 200
 	if d.dev.LiftBusy() {
 		everyMs, untilMs = 0, 0
@@ -382,7 +387,9 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 	m.saverBaseOK = true
 	m.saverCanvasSeq = d.dev.CanvasSeq()
 	d.gpuUI.markCanvasFresh(gen, d.dev.CanvasSeq(), gpuSlideBackdropOK(s))
+	d.gpuUI.setCanvasHeaderMeta(s)
 	d.gpuUI.setCanvasClockMeta(false, s.now.Truncate(time.Minute))
+	d.gpuUI.setCanvasUnderKey(s, d.r.dst.Rect)
 	d.clockDrawn = ""
 	if d.dev.LiftBusy() {
 		return fxLiftPace, true

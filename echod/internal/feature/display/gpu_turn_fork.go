@@ -913,6 +913,7 @@ func (d *Display) tryGPUCueFX(s scene, now time.Time, reuseCanvas bool) (time.Du
 	d.gpuUI.turn.baseKey = key
 	d.gpuUI.turn.canvasSeq = d.dev.CanvasSeq()
 	d.gpuUI.markCanvasFresh(gen, d.dev.CanvasSeq(), false)
+	d.gpuUI.setCanvasHeaderMeta(s)
 	if d.dev.LiftBusy() {
 		return fxLiftPace, true
 	}
@@ -1241,5 +1242,6 @@ func (d *Display) tryGPURainbow(s scene, now time.Time) (time.Duration, bool) {
 	ts.rbBaseOK = true
 	ts.rbCanvasSeq = d.dev.CanvasSeq()
 	d.gpuUI.markCanvasFresh(gen, d.dev.CanvasSeq(), false)
+	d.gpuUI.setCanvasHeaderMeta(s)
 	return nextWait, true
 }

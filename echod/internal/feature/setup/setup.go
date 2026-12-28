@@ -23,6 +23,7 @@ import (
 	esphome "github.com/ygelfand/go-esphome-device"
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/boards"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/houseword"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/web"
@@ -143,6 +144,8 @@ func Get() *Feature {
 		// The press is the whole port's authorization, not only this page's: a screenshot is one
 		// thing to let the network have and driving the screen from it is another.
 		web.Guard(shared.letInRequest)
+		boards.BindWebAuth(shared.On)
+		boards.BindWebActivity(shared.used)
 		shared.wireRemote()
 		shared.wireHTTPS()
 	})

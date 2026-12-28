@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/feature/boards"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 )
 
@@ -65,6 +66,14 @@ func (d *Display) longPress(t *dashTile) {
 	if t == nil {
 		return
 	}
+	// On Local Dashboards, long-pressing any entity opens the rich capability-driven More-Info popup
+	// (lights with brightness/color/CT/presets/effects, covers with position, switches, climate, fans,
+	// media players, locks, sensors with history, weather with forecast).
+	if t.entity != "" && boards.IsLocalPath(dashboard.Get().ActivePath()) {
+		if d.openBoardPopup(t.entity, t.name) {
+			return
+		}
+	}
 	if strings.HasPrefix(t.entity, "media_player.") && d.openMedia(t.entity) {
 		return
 	}
@@ -78,7 +87,7 @@ func (d *Display) longPress(t *dashTile) {
 		return
 	}
 	if t.adjust != nil && t.adjust.Kind == "brightness" {
-		if c, ok := dashboard.Get().LightColor(t.adjust.Entity); ok {
+		if c, ok := sheets().LightColor(t.adjust.Entity); ok {
 			slog.Info("dashboard color sheet", "entity", c.Entity, "whites", c.Kelvin, "colors", c.Colors)
 			d.mu.Lock()
 			d.dashColor = &c
@@ -93,8 +102,9 @@ func (d *Display) longPress(t *dashTile) {
 // thermostat sheet, the fan sheet, the vacuum sheet, or the music library.
 func (d *Display) colorOpen() bool {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.dashColor != nil || d.dashMedia != nil || d.dashClimate != nil || d.dashFan != nil || d.dashLibrary != nil || d.dashAlarm != nil || d.dashVacuum != nil
+	open := d.dashColor != nil || d.dashMedia != nil || d.dashClimate != nil || d.dashFan != nil || d.dashLibrary != nil || d.dashAlarm != nil || d.dashVacuum != nil
+	d.mu.Unlock()
+	return open || boardPopupVisible(time.Now())
 }
 
 // onColorSheet is whether x, y is on the sheet that is up: the color, media, thermostat, fan, alarm,

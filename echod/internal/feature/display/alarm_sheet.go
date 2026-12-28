@@ -800,7 +800,7 @@ func (r *renderer) alarmSheet(v *alarmView, th dashboard.Theme) {
 		// Red over the whole glass, in white: an alarm going off is not missed.
 		red := color.RGBA{0x9B, 0x1C, 0x1C, 0xFF}
 		pal.card, pal.bg, pal.text, pal.sub, pal.accent, pal.rad = red, red, color.RGBA{0xFF, 0xFF, 0xFF, 0xFF}, color.RGBA{0xF3, 0xC9, 0xC9, 0xFF}, color.RGBA{0xFF, 0xFF, 0xFF, 0xFF}, 0
-	} else {
+	} else if !r.skipClimateScrim {
 		draw.Draw(r.dst, r.dst.Rect, image.NewUniform(color.RGBA{0, 0, 0, 150}), image.Point{}, draw.Over)
 	}
 

@@ -257,13 +257,15 @@ func categoryRows(sv sheetView) (rows []settingRow, note string) {
 				{id: "waketone", label: tr("wake_sound"), kind: ctlChoice, value: config.Get().Wake.Slot(0).Tone.Label()},
 				voiceRow(),
 				{id: "hasounds", label: tr("home_assistant_sounds"), sub: tr("for_muting_and_timers"), kind: ctlToggle, on: !config.Get().Speaker.ClassicSounds},
+				{id: "boardsounds", label: tr("board_touch_sounds"), sub: tr("board_touch_sounds_sub"), kind: ctlToggle, on: !config.Get().Dashboard.MuteSounds},
 				{id: "louder", label: tr("louder_speech"), sub: tr("replies_and_announcements"), kind: ctlToggle, on: config.Get().Speaker.LouderSpeech},
 			}...)
 			rows = append(rows, recordWordRows()...)
 		} else {
 			rows = append(rows,
 				settingRow{label: tr("sounds"), kind: ctlHeading},
-				settingRow{id: "hasounds", label: tr("home_assistant_sounds"), sub: tr("for_timers"), kind: ctlToggle, on: !config.Get().Speaker.ClassicSounds})
+				settingRow{id: "hasounds", label: tr("home_assistant_sounds"), sub: tr("for_timers"), kind: ctlToggle, on: !config.Get().Speaker.ClassicSounds},
+				settingRow{id: "boardsounds", label: tr("board_touch_sounds"), sub: tr("board_touch_sounds_sub"), kind: ctlToggle, on: !config.Get().Dashboard.MuteSounds})
 		}
 		rows = append(rows, []settingRow{
 			{label: tr("quiet"), kind: ctlHeading},
@@ -1302,6 +1304,8 @@ func (d *Display) rowTap(id string, p part, opt int) {
 		home.Get().SetCameraSound(!home.CameraSound())
 	case "lyrics":
 		safe.Go("lyrics from the screen", func() { home.Get().SetLyricsOn(!home.LyricsOn()) })
+	case "boardsounds":
+		_ = config.Set().Dashboard().MuteSounds(!config.Get().Dashboard.MuteSounds)
 	case "nightinfo":
 		d.setNightInfo(!config.Get().Screen.NightInfo)
 	case "nightalarm":

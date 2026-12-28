@@ -130,7 +130,11 @@ func (r *renderer) modernNowPlaying(s scene) {
 		r.seekBar(s.musicSeek, x, details.Max.X, middle+r.s(72), elapsed, p.Dur, surface, accent)
 		total := musicTime(p.Dur)
 		y := middle + r.s(94)
-		r.text(r.micro, musicTime(s.musicSeek.at(elapsed)), x, y, quiet)
+		if r.skipSeekLive {
+			r.npElapsedX, r.npElapsedY, r.npTextCol, r.npTextFace = x, y, quiet, r.micro
+		} else {
+			r.text(r.micro, musicTime(s.musicSeek.at(elapsed)), x, y, quiet)
+		}
 		r.text(r.micro, total, details.Max.X-r.width(r.micro, total), y, quiet)
 	}
 

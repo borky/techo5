@@ -547,9 +547,10 @@ func (f *fakeFXPrewarmDev) ReleaseFXTexture(slot uint32) {
 func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 	var st gpuUIState
 	dev := &fakeFXPrewarmDev{gen: 1}
-	// Sixteen steps are the whole ladder (case 0..15), compiling all sixteen base shader slots
-	// (0..15) plus probing v2-only extra/specialized slots when GPUCaps advertises them.
-	for range 16 {
+	// Seventeen steps are the whole ladder (case 0..16), compiling all sixteen base shader slots
+	// (0..15) plus probing v2-only extra/specialized slots (including fxProgBoardSurface) when
+	// GPUCaps advertises them.
+	for range 17 {
 		st.prewarmStep(dev)
 	}
 	for _, slot := range []uint32{
@@ -566,11 +567,11 @@ func TestGPUPrewarmAndTextureRelease(t *testing.T) {
 		!st.volOK || !st.xfadeOK || !st.dialOK || !st.turnVisOK || !st.camOK || !st.faceOK || !st.overlayOK {
 		t.Fatal("expected all shader OK flags set after prewarm")
 	}
-	// A seventeenth step is a no-op, a new GPU generation restarts the ladder from step 0, and gen 0
+	// An eighteenth step is a no-op, a new GPU generation restarts the ladder from step 0, and gen 0
 	// or the disabled generation are skipped entirely.
 	st.prewarmStep(dev)
-	if st.prewarmIdx != 16 {
-		t.Fatalf("prewarmIdx = %d after the full ladder, want 16 (no further steps)", st.prewarmIdx)
+	if st.prewarmIdx != 17 {
+		t.Fatalf("prewarmIdx = %d after the full ladder, want 17 (no further steps)", st.prewarmIdx)
 	}
 	dev.gen = 2
 	st.prewarmStep(dev)
