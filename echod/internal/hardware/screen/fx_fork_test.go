@@ -281,7 +281,7 @@ func TestDeferredFXErrorEndToEndVideoCanvasAndSync(t *testing.T) {
 	mm := gpu.MM21{
 		BufW: 32, BufH: 32,
 		Crop: image.Rect(0, 0, 32, 32),
-		Dst:  image.Rect(0, 0, 8, 4),
+		Dst:  d.canvas.Bounds(),
 	}
 	frame := make([]byte, 32*32*3/2)
 	if err := d.PresentMM21(frame, mm, image.Rectangle{}); err != nil {

@@ -244,8 +244,11 @@ func (d *Display) tileTap(t *dashTile, x int) {
 		// An alarm panel whose card sets no tap of its own (more-info): its buttons and keypad.
 		d.alarmPress(t)
 	case strings.HasPrefix(t.entity, "vacuum."):
-		// A vacuum whose card sets no tap of its own (more-info): its controls (vacuumPress).
-		d.vacuumPress(t)
+		// A vacuum whose card sets no tap of its own (more-info): its controls (vacuumPress),
+		// falling back to the Local Dashboard More-Info popup when unavailable or on Spot.
+		if !d.vacuumPress(t) {
+			d.boardMoreInfoTap(t)
+		}
 	default:
 		d.boardMoreInfoTap(t)
 	}

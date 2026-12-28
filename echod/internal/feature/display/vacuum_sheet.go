@@ -361,7 +361,7 @@ var (
 )
 
 // vacuumPress is a tap on a vacuum's tile whose card sets no tap of its own: its sheet.
-func (d *Display) vacuumPress(t *dashTile) { d.openVacuum(t.entity) }
+func (d *Display) vacuumPress(t *dashTile) bool { return d.openVacuum(t.entity) }
 
 // openVacuum puts the vacuum sheet up for entity: not for one that is unavailable, which has nothing
 // to ask.

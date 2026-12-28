@@ -8,13 +8,14 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` includes upstream through `ec5fa8ea8` (`v1.6.90`, `spot-v1.4.90`, `dot-v1.0.118`,
-`panel-v0.1.516162` — Echo Show 8 1st gen (`crown`) optional Linux 6.18 kernel/rootfs/installer,
-animated boot & DRM add-on loading mark, setup page Bass/Treble/Speaker EQ tone controls, Show 4.9
-ALSA underrun-storm auto-recovery, 2 s V4L2 camera probe cache, Echo 4th gen Bluetooth/line-in/Zigbee
-radio, Spot Rooms menu-hide switch, unified `speaker/volume_curve.go`, `cmp.Or` cleanup, Realtime
-default-model refusal fallback, Immich large-library pagination, 400 ms slideshow swipe fade,
-minimum brightness 1% clamp, AirPlay gap logging, and `echo-dot-assist` Amazon wake-word tar import).
+`develop` includes upstream through `ec5fa8ea8` (`v1.6.90` at `6da9b78e6`, `spot-v1.4.90`,
+`dot-v1.0.118`, `panel-v0.1.516162` — Echo Show 8 1st gen (`crown`) optional Linux 6.18
+kernel/rootfs/installer, animated boot & DRM add-on loading mark, setup page Bass/Treble/Speaker EQ
+tone controls, Show 4.9 ALSA underrun-storm auto-recovery, 2 s V4L2 camera probe cache, Echo 4th gen
+Bluetooth/line-in/Zigbee radio, Spot Rooms menu-hide switch, Realtime default-model refusal
+fallback, and Immich large-library pagination — plus post-`v1.6.90` commits covering unified
+`speaker/volume_curve.go`, `cmp.Or` cleanup, 400 ms slideshow swipe fade, minimum brightness 1%
+clamp, AirPlay gap logging, and `echo-dot-assist` Amazon wake-word tar import).
 Stock volume curve, Residual echo suppressor and YouTube cast remain based on `243fb822` (with
 YouTube cast also updated on `develop`). Resources, the video stop fix and the Resources reconnect
 fix all come from upstream now.
@@ -56,7 +57,7 @@ moves from "Waiting to go upstream" to "Merged upstream".
 - **CI tests, arm64 builds, ARM assembly and tool suites** (`ci/run-tests-and-arm64`, not yet
   proposed). Splits `.github/workflows/check.yml` into parallel `build`, `test` (matrix across all
   build tags), `arm-asm` (`ubuntu-24.04-arm` native arm64 + `qemu-arm` for `vec`, `memx`, `picscale`,
-  and `vendorwake/sandbox`), `tools` (35 standalone Python suites with `device-tree-compiler` and
+  and `vendorwake/sandbox`), `tools` (39 standalone Python suites with `device-tree-compiler` and
   `busybox-static` installed), and a final `check` rollup job so branch protection requiring `check`
   keeps working. Adds `arm64` build/vet for `dot,cannoli,brownie` and `dot,cannoli,churro`, ARMv7
   `go vet`, and job timeouts. Reviewed by Claude Opus; suggestions applied.

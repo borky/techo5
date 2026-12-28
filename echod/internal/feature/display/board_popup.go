@@ -131,8 +131,8 @@ func (d *Display) openBoardPopup(entity, name string) bool {
 	if strings.HasPrefix(entity, "alarm_control_panel.") {
 		return d.openAlarm(entity)
 	}
-	// Local Dashboards vacuums always use the native More-Info vacuum popup (drawPopupVacuum)
-	// because Drawn mode never renders Tessera's s.dashVacuum sheet.
+	// Long-pressing a vacuum (or tapping an unavailable one) opens the capability-driven
+	// More-Info vacuum popup (drawPopupVacuum), while tapping a live vacuum opens the native sheet.
 	boardID := ""
 	if doc, _ := boards.Get().Active(); doc != nil {
 		boardID = doc.ID()

@@ -164,6 +164,8 @@ jobs:
           python3 -B tools/test_thinksmart_release.py
           python3 -B tools/test_sparrow.py
           python3 -B tools/test_ivy.py
+          python3 -B tools/test_churro_rescue.py
+          python3 -B tools/test_windows_folder.py
 
   # Rollup job keeping the historical "check" status name intact for branch protection.
   check:

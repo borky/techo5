@@ -403,7 +403,7 @@ func (s localBoardSheets) VacuumState(entity string) (string, map[string]any, bo
 // boardMoreInfoTap handles tap_action: more-info (t.action == nil) for any entity on a local
 // dashboard by opening its rich capability-driven More-Info popup card.
 func (d *Display) boardMoreInfoTap(t *dashTile) {
-	if t == nil || t.entity == "" {
+	if t == nil || t.entity == "" || !boards.IsLocalPath(dashboard.Get().ActivePath()) {
 		return
 	}
 	d.openBoardPopup(t.entity, t.name)

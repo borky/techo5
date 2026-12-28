@@ -17,6 +17,7 @@ func (f *Feature) SlideshowPair() (prev, cur *image.RGBA, elapsed, dur time.Dura
 	}
 	f.mu.Lock()
 	p, c, at := f.slideshow.prev, f.slideshow.image, f.slideshow.at
+	fade := f.slideshowFadeNow()
 	f.mu.Unlock()
 	if p == nil || c == nil || p.Rect != c.Rect || p.Rect.Empty() {
 		return nil, nil, 0, 0, false
@@ -25,8 +26,8 @@ func (f *Feature) SlideshowPair() (prev, cur *image.RGBA, elapsed, dur time.Dura
 	if el < 0 {
 		el = 0
 	}
-	if el >= slideshowFade {
+	if el >= fade {
 		return nil, nil, 0, 0, false
 	}
-	return p, c, el, slideshowFade, true
+	return p, c, el, fade, true
 }

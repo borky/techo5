@@ -4,10 +4,12 @@ package display
 
 import (
 	"image"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/boards"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/dashdoc"
 )
 
@@ -381,5 +383,66 @@ func TestBoardPopupCapabilityAndClippingRegressions(t *testing.T) {
 	kExpired := boardOptimisticLevelKey(t0.Add(5 * time.Second))
 	if kActive == "" || kActive == kExpired || kExpired != "" {
 		t.Fatalf("Nit 1: optimistic level key did not change on expiry: active=%q expired=%q", kActive, kExpired)
+	}
+}
+
+func TestVacuumTileTapFallbackOnLocalBoardOnly(t *testing.T) {
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
+	f := dashboard.Get()
+	origVacuumState := vacuumState
+	t.Cleanup(func() {
+		vacuumState = origVacuumState
+		f.ClearOverride()
+		f.CloseDrawn()
+		resetBoardPopup()
+	})
+
+	tile := &dashTile{entity: "vacuum.roborock", name: "Roborock"}
+	d := &Display{poke: make(chan struct{}, 4)}
+
+	// 1. Live vacuum on a Local Dashboard opens the native vacuum sheet, not boardPopup.
+	if err := f.Show("local:home", "drawn"); err != nil {
+		t.Fatal(err)
+	}
+	vacuumState = func(entity string) (vacuumNow, bool) {
+		return vacuumNow{Entity: entity, Name: "Roborock", State: "docked", Features: -1}, true
+	}
+	resetBoardPopup()
+	d.tileTap(tile, 100)
+	if d.dashVacuum == nil || d.dashVacuum.entity != "vacuum.roborock" {
+		t.Fatalf("live vacuum tap: dashVacuum=%+v, want vacuum.roborock", d.dashVacuum)
+	}
+	if boardPopupVisible(time.Now()) {
+		t.Fatal("live vacuum tap unexpectedly opened boardPopup")
+	}
+
+	// 2. Unavailable vacuum on a Local Dashboard falls back to boardMoreInfoTap -> boardPopup.
+	d.dashVacuum = nil
+	vacuumState = func(entity string) (vacuumNow, bool) {
+		return vacuumNow{Entity: entity, Name: "Roborock", State: "unavailable", Features: -1}, true
+	}
+	resetBoardPopup()
+	d.tileTap(tile, 100)
+	if d.dashVacuum != nil {
+		t.Fatalf("unavailable vacuum opened native sheet: %+v", d.dashVacuum)
+	}
+	if !boardPopupVisible(time.Now()) {
+		t.Fatal("unavailable vacuum on Local Dashboard did not fall back to boardPopup")
+	}
+	boardPopup.mu.Lock()
+	gotEntity := boardPopup.entity
+	boardPopup.mu.Unlock()
+	if gotEntity != "vacuum.roborock" {
+		t.Fatalf("fallback boardPopup entity = %q, want vacuum.roborock", gotEntity)
+	}
+
+	// 3. Unavailable vacuum on a non-local (Tessera) dashboard must NOT open an invisible boardPopup.
+	resetBoardPopup()
+	if err := f.Show("home/main", "drawn"); err != nil {
+		t.Fatal(err)
+	}
+	d.tileTap(tile, 100)
+	if boardPopupVisible(time.Now()) {
+		t.Fatal("unavailable vacuum on Tessera dashboard opened invisible boardPopup")
 	}
 }
