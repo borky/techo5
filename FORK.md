@@ -8,15 +8,13 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` includes upstream through `4375acc37` (`v1.6.88`, `spot-v1.4.88`, `dot-v1.0.115`/`116`,
-`panel-v0.1.516162` — add-on `camera1` viewer, `listen1` longer listening sign, animated weather
-over dashboard `picture-elements` cards, Echo Spot next-alarm display on day/night clocks, faster
-RTSP camera start and cached snapshot aspect ratios, expanded MP3 ID3 probing, add-on `answer1` /
-`panel1` / consent updates, Show 5/8 Linux 6.18 installer updates — plus post-release commits
-covering Dot 4 Linux 6.18, smaller Dot daemons, Wi-Fi signal reporting, add-on restart fixes,
-comparison docs, Lenovo Smart Display 7 (`ivy`) hardware & SP2509 camera support, clean camera
-shutdown on exit, HA switch per add-on, in-place setup page progress, improved built-in stop-word
-detection over speech, monotonic Sendspin/Snapcast clock sync, and MT8163 FPGA/boot-image fixes).
+`develop` includes upstream through `ec5fa8ea8` (`v1.6.90`, `spot-v1.4.90`, `dot-v1.0.118`,
+`panel-v0.1.516162` — Echo Show 8 1st gen (`crown`) optional Linux 6.18 kernel/rootfs/installer,
+animated boot & DRM add-on loading mark, setup page Bass/Treble/Speaker EQ tone controls, Show 4.9
+ALSA underrun-storm auto-recovery, 2 s V4L2 camera probe cache, Echo 4th gen Bluetooth/line-in/Zigbee
+radio, Spot Rooms menu-hide switch, unified `speaker/volume_curve.go`, `cmp.Or` cleanup, Realtime
+default-model refusal fallback, Immich large-library pagination, 400 ms slideshow swipe fade,
+minimum brightness 1% clamp, AirPlay gap logging, and `echo-dot-assist` Amazon wake-word tar import).
 Stock volume curve, Residual echo suppressor and YouTube cast remain based on `243fb822` (with
 YouTube cast also updated on `develop`). Resources, the video stop fix and the Resources reconnect
 fix all come from upstream now.
