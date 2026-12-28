@@ -408,10 +408,24 @@ Linux kernel for the Echo Show 5 1st gen on 6.18, tools/linux/mt8163/kernel
   The Wi-Fi and Bluetooth firmware, the microphone FPGA program and the video decoder libraries are not
   shipped: each unit's own are used.
 
+Linux kernel for the Echo Show 8 1st gen on 6.18, tools/linux/mt8163/kernel
+  The same patches, device trees and configuration as the Show 5 2nd gen's above, built for this board
+  (BOARD=crown), under the same licenses, with the same mt76x8_wlan.ko Wi-Fi driver. A release that
+  carries it ships the kernel as techo5-boot-crown618-<version>.img and in the 6.18 root filesystem
+  (usr/share/techo5/kernel/boot-crown.img), and publishes its source and the Wi-Fi module's with it.
+  The Wi-Fi and Bluetooth firmware, the microphone FPGA program and the video decoder libraries are not
+  shipped: each unit's own are used.
+
 Bluetooth modules for the Lenovo Smart Clock, tools/linux/sparrow/bt-modules
   compat-4.4.95.h is taken word for word from the CIP 4.4 kernel, and vmacache-seqnum-64bit.patch changes
   Linux: both GPL-2.0. stock-symvers.txt lists the symbols of the clock's own kernel. No release ships the
   modules: tools/linux/sparrow/build-bt-modules.sh builds them on your computer.
+
+Bluetooth modules for the Lenovo Smart Display 7, tools/linux/ivy/build-bt-modules.sh
+  Built with the Smart Clock's compat-4.4.95.h (above) from the CIP 4.4 kernel's Bluetooth code and Lenovo's
+  published kernel source for the display: all GPL-2.0. Neither source is in this repository, and no release
+  ships the modules: the script builds them on your computer. An image with them in it goes to nobody without
+  their source.
 
 Linux kernel for the Skylight Calendar 15, tools/linux/skylight/kernel
   Releases ship Linux 6.18.56 for arm64 in techo5-boot-skylight-<version>.img and the installer
@@ -782,6 +796,48 @@ echod (dependency)
 echod (dependency)
   github.com/jcmturner/rpc/v2 — Apache License 2.0
   Kerberos support pulled in by go-smb2 (gokrb5 and its helpers).
+
+echod (time zone names)
+  Unicode CLDR's windowsZones.xml — Unicode License V3
+  Windows' names for the time zones, for calendars from Outlook (lib/ical/zones.go).
+
+  COPYRIGHT AND PERMISSION NOTICE
+
+  Copyright © 2001–2026 Unicode, Inc.
+
+  NOTICE TO USER: Carefully read the following legal agreement. BY
+  DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+  SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+  TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+  DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+  Permission is hereby granted, free of charge, to any person obtaining a
+  copy of data files and any associated documentation (the "Data Files") or
+  software and any associated documentation (the "Software") to deal in the
+  Data Files or Software without restriction, including without limitation
+  the rights to use, copy, modify, merge, publish, distribute, and/or sell
+  copies of the Data Files or Software, and to permit persons to whom the
+  Data Files or Software are furnished to do so, provided that either (a)
+  this copyright and permission notice appear with all copies of the Data
+  Files or Software, or (b) this copyright and permission notice appear in
+  associated Documentation.
+
+  THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+  KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+  THIRD PARTY RIGHTS.
+
+  IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+  BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+  OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+  WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+  ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+  FILES OR SOFTWARE.
+
+  Except as contained in this notice, the name of a copyright holder shall
+  not be used in advertising or otherwise to promote the sale, use or other
+  dealings in these Data Files or Software without prior written
+  authorization of the copyright holder.
 
 echod (spoken prompts)
   The prompts a device with no screen says while it is set up (feature/improv/say) were spoken by

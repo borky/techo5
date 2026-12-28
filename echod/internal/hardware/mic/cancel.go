@@ -203,6 +203,9 @@ func monoNS(t time.Time) int64 {
 // once measured exactly as well as seven cancellers averaged, and 5 dB better than the center microphone
 // alone. Which path it reads is cancelInput's choice.
 type canceller struct {
+	// who names a canceller that is not the main one, for the log.
+	who string
+
 	// filter is swapped by fitTaps from the capture loop while SetAdapting reaches it from elsewhere.
 	filter atomic.Pointer[filterSlot]
 
@@ -652,8 +655,11 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 		// local room noise floor on the same fixed microphone path.
 		c.updateFloor(meanSquare(mic))
 		if c.active.Swap(false) {
-			slog.Info("echo cancellation idle",
-				"best_db", float64(c.best.Load())/1000, "last_db", float64(c.erle.Load())/1000)
+			attrs := []any{"best_db", float64(c.best.Load()) / 1000, "last_db", float64(c.erle.Load()) / 1000}
+			if c.who != "" {
+				attrs = append(attrs, "for", c.who)
+			}
+			slog.Info("echo cancellation idle", attrs...)
 			c.resetStats()
 			if c.ext == nil && ((c.suppressing && !c.starting) || c.stopping) {
 				// The first block back on the plain path fades in from what the suppressor still
@@ -674,6 +680,9 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 		if c.engine == "builtin" {
 			attrs = append(attrs, "taps", c.filter.Load().Taps()) // WebRTC's canceller has its own
 		}
+		if c.who != "" {
+			attrs = append(attrs, "for", c.who)
+		}
 		slog.Info("echo cancellation running", attrs...)
 	}
 
@@ -689,7 +698,9 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 	}
 	// The call's near-voice check compares the filter's output with this same microphone and
 	// reference frame. Measure it before the fade writes into out or the suppressor delays it.
-	c.noteNear(mic, out, c.ref, erleDB)
+	if c.who == "" { // only the main one is asked for a voice near the device (NearOverEcho)
+		c.noteNear(mic, out, c.ref, erleDB)
+	}
 
 	if c.ext == nil && c.stopping {
 		c.stopping = false
@@ -1192,6 +1203,9 @@ func (s *Source) SetCanceling(on bool) {
 		c.resetStats()
 		c.restartSup() // after active: nothing is left to fade from
 	}
+	if !on && s.command != nil {
+		s.command.rest()
+	}
 }
 
 // SetSuppressing turns the residual echo suppressor after the built-in canceller on or off
@@ -1255,5 +1269,9 @@ func (s *Source) SetAdapting(on bool) {
 	if s.cancel != nil {
 		s.cancel.adapting.Store(on)
 		s.cancel.filter.Load().SetAdapting(on)
+	}
+	if s.command != nil {
+		s.command.cancel.adapting.Store(on)
+		s.command.cancel.filter.Load().SetAdapting(on)
 	}
 }

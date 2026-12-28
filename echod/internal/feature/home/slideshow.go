@@ -56,9 +56,11 @@ func slideshowInterval(h config.Slideshow) time.Duration {
 // slideshowFade is how long a new photo takes to cross-fade in over the last one; SlideshowFrame is
 // how often the display should redraw while it does: about 30 steps a second, which reads as a smooth
 // blend (at 80 ms, 12 a second, the steps showed). crossfade is cheap enough for it on every model.
+// slideshowSwipeFade is the fade after a swipe: somebody is waiting for that photo.
 const (
-	slideshowFade  = 900 * time.Millisecond
-	SlideshowFrame = 33 * time.Millisecond
+	slideshowFade      = 900 * time.Millisecond
+	slideshowSwipeFade = 400 * time.Millisecond
+	SlideshowFrame     = 33 * time.Millisecond
 )
 
 // slideshowMaxFolders and slideshowMaxPhotos bound how much of a library one walk keeps in memory
@@ -186,8 +188,10 @@ type slideshowState struct {
 	partialGen uint64
 
 	image        *image.RGBA
-	prev         *image.RGBA // what was showing before image, faded out while at is within slideshowFade
+	prev         *image.RGBA // what was showing before image, faded out while at is within fade
 	at           time.Time   // when image took over, for both slideshowEvery and the fade
+	stepping     bool        // a swipe is turning the photo (step), under slideshowStep
+	swiped       bool        // image was put up by a swipe: fade is the short one
 	shown        []string    // image's ids: one, two for a pair, or up to 6 for a collage
 	tileRects    []image.Rectangle
 	collageYears []int // non-empty when the image up is an "On this day" collage
@@ -1680,6 +1684,7 @@ func (f *Feature) refetchShown(ids []string, whole bool) {
 		return // moved on, changed back, or the screen's size changed, while this one was fetched
 	}
 	f.slideshow.prev, f.slideshow.image = f.slideshow.image, img
+	f.slideshow.swiped = false
 	f.slideshow.at = time.Now() // the time per photo starts again too: it is a new look at it
 	f.slideshow.upWhole = whole
 	f.mu.Unlock()
@@ -2408,7 +2413,13 @@ func (f *Feature) step(dir int) {
 	hasImg := f.slideshow.image != nil
 	latest := f.slideshow.pos >= len(f.slideshow.hist)-1
 	before := f.slideshow.at
+	f.slideshow.stepping = true
 	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.slideshow.stepping = false
+		f.mu.Unlock()
+	}()
 	// Art with no weather is not on screen (SlideshowArtActive): the photo is, so a swipe back goes
 	// to the photo before it rather than only clearing the turn.
 	if artShowing && !f.HasWeather(time.Now()) {
@@ -2900,6 +2911,9 @@ func gatherSlideshowFull(h config.Slideshow) ([]slideshowEntry, SlideshowScan, e
 	}
 
 	var kept []sampledPhoto
+	// today is the photos of this day in earlier years that a large Immich library was asked for by date. They
+	// are kept whatever the sampling keeps.
+	var today []slideshowEntry
 	seen := 0
 	totalFolders := 0
 	totalLeftOut := 0
@@ -2943,7 +2957,7 @@ func gatherSlideshowFull(h config.Slideshow) ([]slideshowEntry, SlideshowScan, e
 				}
 				continue
 			}
-			photos, dates, err := immichPhotosWithDates(ctx, srv, src, immichFilterOf(h), capPhotos)
+			photos, dates, days, err := immichGather(ctx, srv, src, h, capPhotos)
 			if err != nil {
 				slog.Warn("home: browsing Immich source", "source", src, "err", err)
 				if firstErr == nil {
@@ -2968,6 +2982,11 @@ func gatherSlideshowFull(h config.Slideshow) ([]slideshowEntry, SlideshowScan, e
 					Folder: src,
 					Date:   d,
 				})
+			}
+			for _, e := range days {
+				if !matchesHidden(e.Media.ID, src, h.Hidden) {
+					today = append(today, e)
+				}
 			}
 		default:
 			before := seen
@@ -3032,6 +3051,12 @@ func gatherSlideshowFull(h config.Slideshow) ([]slideshowEntry, SlideshowScan, e
 			entries = append(entries, p.entry)
 		}
 	}
+	for _, e := range today {
+		if !taken[e.Media.ID] {
+			taken[e.Media.ID] = true
+			entries = append(entries, e)
+		}
+	}
 	scan := SlideshowScan{
 		Photos:  seen,
 		Folders: totalFolders,
@@ -3040,6 +3065,37 @@ func gatherSlideshowFull(h config.Slideshow) ([]slideshowEntry, SlideshowScan, e
 		Failed:  failed,
 	}
 	return entries, scan, nil
+}
+
+// immichGather lists an Immich source's photos, up to max. A library larger than that is picked from at random
+// by Immich, where its server can, and with On this day on, days is the photos of these days in earlier years.
+func immichGather(ctx context.Context, srv config.Immich, src string, h config.Slideshow, max int) (photos []hass.Media, dates map[string]photoDate, days []slideshowEntry, err error) {
+	// One search for all of it: a person in the filter is looked up once.
+	search, err := immichQuery(ctx, srv, src, immichFilterOf(h))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	large, err := immichMoreThan(ctx, srv, search, max)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if large && h.Memories {
+		found, on, err := immichOnThisDay(ctx, srv, search, time.Now())
+		if err != nil {
+			slog.Warn("home: asking Immich for this day in earlier years", "found", len(found), "err", err)
+		}
+		for _, c := range found {
+			days = append(days, slideshowEntry{Media: c, Folder: src, Date: on[c.ID]})
+		}
+	}
+	if large && src == ImmichAll {
+		if photos, dates, err = immichRandom(ctx, srv, search, max); err == nil && len(photos) > 0 {
+			return photos, dates, days, nil
+		}
+		slog.Warn("home: Immich picks no photos at random, so the newest are listed", "err", err)
+	}
+	photos, dates, err = immichListed(ctx, srv, search, max)
+	return photos, dates, days, err
 }
 
 // SlideshowPhoto is whether a folder's entry is a photo the slideshow shows. Whether Home Assistant
@@ -3331,19 +3387,27 @@ func (f *Feature) SlideshowScreensaverPhoto() *image.RGBA {
 }
 
 // currentSlideshowPhoto is the photo either mode shows, cross-fading from the last one for
-// slideshowFade after a change; nil when nothing has been fetched yet.
+// a moment after a change (slideshowFadeNow); nil when nothing has been fetched yet.
 func (f *Feature) currentSlideshowPhoto() *image.RGBA {
 	f.mu.Lock()
-	img, prev, at := f.slideshow.image, f.slideshow.prev, f.slideshow.at
+	img, prev, at, fade := f.slideshow.image, f.slideshow.prev, f.slideshow.at, f.slideshowFadeNow()
 	f.mu.Unlock()
 	if img == nil {
 		return nil
 	}
 	elapsed := time.Since(at)
-	if prev == nil || elapsed >= slideshowFade {
+	if prev == nil || elapsed >= fade {
 		return img
 	}
-	return crossfade(prev, img, float64(elapsed)/float64(slideshowFade))
+	return crossfade(prev, img, float64(elapsed)/float64(fade))
+}
+
+// slideshowFadeNow is how long the photo up takes to fade in. Called with f.mu held.
+func (f *Feature) slideshowFadeNow() time.Duration {
+	if f.slideshow.swiped {
+		return slideshowSwipeFade
+	}
+	return slideshowFade
 }
 
 // SlideshowTransitioning is whether a fade is under way, so the display redraws faster than the
@@ -3355,7 +3419,7 @@ func (f *Feature) SlideshowTransitioning() bool {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.slideshow.prev != nil && time.Since(f.slideshow.at) < slideshowFade
+	return f.slideshow.prev != nil && time.Since(f.slideshow.at) < f.slideshowFadeNow()
 }
 
 // crossfade blends a into b, t running 0 (all a) to 1 (all b). Both are the slideshow's size and fully

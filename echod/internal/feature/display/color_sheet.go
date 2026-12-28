@@ -83,6 +83,9 @@ func (d *Display) longPress(t *dashTile) {
 	if strings.HasPrefix(t.entity, "fan.") && fanOwnTap(t) && d.openFan(t.entity) {
 		return
 	}
+	if strings.HasPrefix(t.entity, "vacuum.") && t.action == nil && d.openVacuum(t.entity) {
+		return
+	}
 	if strings.HasPrefix(t.entity, "alarm_control_panel.") && t.action == nil && d.openAlarm(t.entity) {
 		return
 	}

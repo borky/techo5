@@ -332,8 +332,8 @@ CPU_SUPPLY = Part('cpu', 'CPU supply (SYM827)', cpu_supply, {'die 1 rev 12': TES
 
 class Board:
     """What the installer needs to know of a board: one table a board, everything else is shared, so a fix reaches
-    every board. CRONOS and CHECKERS (the 1st gen Show 5, install-checkers618.py) are below; the Echo Spot's is
-    in install-spot618.py."""
+    every board. CRONOS, CHECKERS (the 1st gen Show 5, install-checkers618.py) and CROWN (the 1st gen Show 8,
+    install-crown618.py) are below; the Echo Spot's is in install-spot618.py."""
 
     def __init__(self, **kw):
         self.key = kw.pop('key')                    # the board as check-boot.py and install-fpga-fw.sh name it
@@ -362,6 +362,8 @@ class Board:
         self.pins = kw.pop('pins')
         self.panel_ok = kw.pop('panel_ok')          # whether an lcm= word is this board's panel
         self.to618 = kw.pop('to618')                # whether `techo5 tools kernel restore --to-6.18` runs on the board
+        # Whether a word of the 4.9 device tree's compatible names this board or its chip.
+        self.compat_ok = kw.pop('compat_ok', lambda w: w == 'mediatek,mt8163')
         self.product = kw.pop('product', None)      # T5_PRODUCT of the running 4.9 system, where the panel is not enough
         rescue = kw.pop('rescue', None)             # where the Show 5 2nd gen's buttons are not this board's
         if kw:
@@ -393,8 +395,9 @@ def cronos_camera(facts):
 
 CRONOS_PANEL = 'st7701s_wsvga_dsi_vdo_cronos_st_'
 CRONOS_HARDWARE = (
+    # kd_boe tested: a field user ran the released v1.6.89 on one, a pvt_4_3 (techo5 #1299, 2026-12-27).
     Part('panel', 'screen', lcm_name, {
-        CRONOS_PANEL + 'truly': TESTED, CRONOS_PANEL + 'kd_boe': BUILT, CRONOS_PANEL + 'kd_inx': BUILT,
+        CRONOS_PANEL + 'truly': TESTED, CRONOS_PANEL + 'kd_boe': TESTED, CRONOS_PANEL + 'kd_inx': BUILT,
         CRONOS_PANEL + 'kd_hsd': BUILT, 'gc9503np_wsvga_dsi_vdo_cronos_gc_kd_boe': NOT}, 'panel'),
     Part('revision', 'board revision', board_revision, CRONOS_REVISIONS, 'revision'),
     CPU_SUPPLY,
@@ -449,9 +452,10 @@ def unfit_parts(t, members, parts, holds):
 # refused without any of them.
 CHECKERS_PANEL = 'st7701s_wsvga_dsi_vdo_checkers_st_'
 CHECKERS_HARDWARE = (
-    # The tested unit is a dvt with the kd_hsd glass. A part is tested only once it has worked there on 6.18.
-    Part('panel', 'screen', lcm_name, dict({CHECKERS_PANEL + g: BUILT for g in ('inx', 'kd_ctp', 'kd_inx', 'protokd', 'truly')},
-                                           **{CHECKERS_PANEL + 'kd_hsd': TESTED}), 'panel'),
+    # The bench unit is a dvt with the kd_hsd glass. A part is tested once it has worked on a real unit on 6.18:
+    # there, or in a hardware report (the inx glass: #1270, kd_inx: #1242).
+    Part('panel', 'screen', lcm_name, dict({CHECKERS_PANEL + g: BUILT for g in ('kd_ctp', 'protokd', 'truly')},
+                                           **{CHECKERS_PANEL + g: TESTED for g in ('inx', 'kd_hsd', 'kd_inx')}), 'panel'),
     Part('revision', 'board revision', board_revision,
          {'dvt': TESTED, 'pvt': BUILT, 'evt': BUILT, 'hvt': BUILT, 'proto': BUILT}, 'revision'),
     CPU_SUPPLY,
@@ -491,6 +495,50 @@ CHECKERS = Board(
            'first, unplug the power, hold the volume-down button alone and plug the power back in, hold it until '
            '`fastboot devices` lists the Show, run `fastboot flash boot backups/<serial>/boot-p9-full.img`, then unplug the power, wait 10 seconds and plug it in with no '
            'button held (not fastboot reboot or continue). Then run --abort on 4.9.')
+
+
+def crown_mics(facts):
+    """Both converters are one device of 4.9's driver, at 0-0018. It claims the second address as a "dummy", so that is
+    how a real unit lists the second one."""
+    names = [facts['i2c'][a] for a in ('0-0018', '0-0019') if a in facts['i2c']]
+    if names == ['tlv320aic3101', 'dummy']:
+        names[1] = names[0]
+    return ' + '.join(names) or None
+
+
+# The 1st gen Show 8. Its releases, 4.9 installer, partitions, Wi-Fi chip and the parts of its root filesystem are the
+# 1st gen Show 5's. TESTED is what has worked on 6.18 on a real unit: a pvt with the ili9881c boe glass. A panel the
+# kernel cannot name would be driven as another glass, so only the names the kernel has are here.
+CROWN_HARDWARE = (
+    Part('panel', 'screen', lcm_name, dict(
+        {'jd936x_wxga_dsi_vdo_crown_st_' + g: BUILT for g in ('inx', 'boe', 'kd_inx', 'kd_hsd', 'proto_inx', 'proto_kd_inx',
+                                                              'proto_kd_hsd')},
+        ili9881c_wxga_dsi_vdo_crown_hsd=BUILT, ili9881c_wxga_dsi_vdo_crown_boe=TESTED), 'panel'),
+    Part('revision', 'board revision', board_revision,
+         {'pvt': TESTED, 'dvt': BUILT, 'evt_1_1': BUILT, 'evt': BUILT, 'proto': BUILT}, 'revision'),
+    Part('cpu', 'CPU supply (SYM827)', cpu_supply, {'die 1 rev 12': TESTED}, 'cpu'),
+    Part('amp', 'speaker codec', i2c_chips('2-001b'), {'rt5616': TESTED}, 'chip'),
+    # Four microphones on two converters: a unit that lists only one of them is not supported.
+    Part('mic', 'microphone ADCs', crown_mics, {'tlv320aic3101 + tlv320aic3101': TESTED}, 'chip'),
+    Part('light', 'light sensor (JSA1214)', i2c_chips('0-0044'), {'alsps': TESTED}, 'chip'),
+    Part('touch', 'touch (FocalTech)', i2c_chips('2-0038'), {'fts': TESTED}, 'chip'),
+    # Amazon's code has one sensor; 4.9 lists it only by its place, seen at 0-002e on a real unit.
+    Part('camera', 'camera', lambda facts: 'ov9734' if '0-002e' in facts['i2c'] else None, {'ov9734': TESTED}, 'chip'),
+)
+
+CROWN = Board(
+    key='crown', name='Echo Show 8 1st gen', script='tools/install-crown618.py', installer='install-show.py',
+    repo='HuskerMinion/techo5', boot_asset='techo5-boot-crown618-%s.img', rootfs_key='arm-crown618',
+    rescue_link='docs/install.md#crown-618-rescue', data_part='mmcblk0p16', fpga_name='i2s_to_spi_6ch_v183.bin',
+    daemon_mark=(OWN_49.encode(), b'arm-crown618'), modules=CHECKERS.modules,
+    wifi_count=CRONOS.wifi_count, wifi_need=1, wifi_what=CRONOS.wifi_what, pins=None, to618=False,
+    hardware=CROWN_HARDWARE,
+    # The 4.9 device tree names only the board and its revision, not the chip: seen on a real pvt.
+    compat_ok=lambda w: w == 'mediatek,mt8163' or w.startswith('amzn,crown-'),
+    panel_ok=lambda w: '_crown_' in w and 'checkers' not in w and 'cronos' not in w,
+    conf_lines=('T5_BOARD=crown618', 'RTC_GUARD=1', 'VENDOR_VDEC_STORE=1'),
+    parts=CHECKERS.parts, holds=CHECKERS.holds,
+    rescue=CHECKERS.rescue.replace('checkers-618-rescue', 'crown-618-rescue'))
 
 
 def clear_state_cmd():
@@ -1062,7 +1110,7 @@ class Install:
             fail("the unit's kernel is '%s'; this needs the working TECHO5 4.9 kernel" % kver)
         note('kernel: %s' % kver)
         compat = self.text("cat /proc/device-tree/compatible /sys/firmware/devicetree/base/compatible 2>/dev/null | tr '\\000' ' '")
-        if ' mediatek,mt8163 ' not in ' %s ' % compat:
+        if not any(self.board.compat_ok(w) for w in compat.split()):
             fail("the device tree says '%s', not mediatek,mt8163: this is not an %s" % (compat, self.board.name))
         cmdline = self.run('cat /proc/cmdline', 'reading the kernel command line')
         words = cmdline.split()

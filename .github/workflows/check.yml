@@ -162,6 +162,7 @@ jobs:
           python3 -B tools/test_thinksmart_firmware.py
           python3 -B tools/test_thinksmart_release.py
           python3 -B tools/test_sparrow.py
+          python3 -B tools/test_ivy.py
 
   # Rollup job keeping the historical "check" status name intact for branch protection.
   check:

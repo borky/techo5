@@ -233,7 +233,8 @@ func (w SpeakerWriter) ASP(v bool) error {
 	return w.st.Update(func(c *Config) { c.Speaker.ASP, c.Speaker.ASPChosen = v, true })
 }
 
-// OutputMode selects automatic routing, the speaker, headphones when plugged in, or both at once.
+// OutputMode selects automatic routing, the speaker, headphones when plugged in, both at once, or the
+// speaker with the jack an input.
 type OutputMode string
 
 const (
@@ -241,6 +242,7 @@ const (
 	OutputModeSpeaker   OutputMode = "speaker"
 	OutputModeHeadphone OutputMode = "headphone"
 	OutputModeBoth      OutputMode = "both"
+	OutputModeLineIn    OutputMode = "line_in"
 )
 
 // Resampling is how the 16 kHz voice a pipeline sends is stretched to the 48 kHz the codec takes.

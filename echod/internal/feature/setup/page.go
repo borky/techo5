@@ -807,6 +807,7 @@ func (f *Feature) drawTab(ctx context.Context, w http.ResponseWriter, token, tab
 		ownCASection(w, token)
 		httpsSection(ctx, w, token)
 		wallClockSection(w, token)
+		zigbeeSection(w, token)
 	case "privacy":
 		lockSection(w, token)
 		screenPageSection(w, token)

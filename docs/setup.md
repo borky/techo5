@@ -377,6 +377,10 @@ new list is ready. Otherwise the device reads the list again every hour. Larger 
 20,000 photos) are sampled uniformly across all configured sources so every part of the library
 shows up.
 
+For **The whole library** on an Immich server with more than 20,000 photos, Immich picks the photos at
+random, a new pick every hour. An album that large shows its newest 20,000. **On this day** asks Immich
+for these days in every earlier year, so it finds them all in both.
+
 ## 3. Weather
 
 With access set up (step 1), the clock shows Home Assistant's own forecast for your home with no
@@ -650,7 +654,8 @@ HTTP.
 ## 5. Music
 
 - **Music Assistant.** Each device is a Sendspin player, on from the first boot. Music Assistant
-  finds it on the network with nothing to set up. Several devices can play in sync as a group.
+  finds it on the network with nothing to set up. To play music by voice through Home
+  Assistant, follow [the Music Assistant guide](music-assistant.md). Several devices can play in sync as a group.
   Read [what this trusts](getting-started.md#after-installing-every-device) first if your Wi-Fi has
   guests on it. **Music Assistant player** under Settings → Sound turns it off.
   **Playback delay** (Settings → Sound, Home Assistant's **Sendspin delay**, and the setup page's
@@ -827,6 +832,11 @@ HTTP.
   `duration` stays the stream's own length (here the 44 minutes left of a 1:37:00 film), as do the
   positions the renderer reports; `start` is `H:MM:SS`, and a seek the screen asks for is in the
   whole film's time (`seek:3300:8` for 0:55:00).
+- **Pair a phone with an Echo Pop.** Hold **Mute + Volume Up** together for three seconds.
+  Release when the light pulses blue and select the Pop in your phone’s Bluetooth settings.
+  This works without Wi-Fi or Home Assistant. Nearby phones can pair for two minutes.
+  Repeat the hold to close pairing early. With Wi-Fi, you can also use **Sound → Bluetooth →
+  Pair a phone** on the setup page. Holding Mute alone for five seconds still starts Improv Wi-Fi setup.
 - **A phone over Bluetooth.** On the Show, the Spot and the Dot, the **Bluetooth phone**
   switch, in Home Assistant, lets a phone play to the device as to any Bluetooth speaker. For two
   minutes the device can be found and paired with, with no scan for speakers, and a phone connects
@@ -842,7 +852,7 @@ HTTP.
   the Dot is connected to a Bluetooth speaker. Tried on a Dot, a Show and a Spot.
   **Turn the Bluetooth proxy off** on a device a phone plays to: the proxy keeps scanning on the same
   radio, and the phone's sound stutters or drops while it does (#105).
-- **Bluetooth proxy connections.** On the Show, the Spot and the Echo Dot 5th gen, the **Bluetooth proxy connections**
+- **Bluetooth proxy connections.** On the Show, the Spot, the Echo Dot 5th gen and the Echo 2nd gen, the **Bluetooth proxy connections**
   switch in Home Assistant, off by default, lets Home Assistant connect to BLE devices through the
   device, up to three at a time, the way an ESP32 proxy does: an integration that controls a device (a
   humidifier, a lock, a light) can reach it, not only read what it advertises. It works only while the
@@ -859,7 +869,7 @@ HTTP.
   a Spot with a Boneco H400 through the Boneco integration; the Show has not made an LE connection yet.
   Tried on an Echo Dot 5th gen with a Xiaomi Flower Care plant sensor, whose battery Home Assistant
   reads over a connection; the scan goes on during and after it, and Wi-Fi was unaffected. The older
-  Dots scan only, with no switch. Pairing through the Dot 5th gen was tried with a Philips Hue
+  Dots scan only, with no switch. The Echo 2nd gen makes connections but does not offer pairing. Pairing through the Dot 5th gen was tried with a Philips Hue
   Bluetooth bulb through the Philips Hue BLE integration.
 - **Bluetooth, the rest of it.** A phone playing to the device has one volume, the device's: its
   volume slider moves the device's volume, and the device's buttons and Home Assistant move the
@@ -1723,6 +1733,7 @@ timers keep their own **Ring volume**. The Spotify app's volume slider moves dow
 night volume turns it down, and during quiet hours it cannot turn the device up past the night volume.
 The Music Assistant volume slider cannot turn the device up past the night volume during quiet hours
 either, but it does not move when night volume turns the device down.
+A DLNA app cannot turn the device up past the night volume during quiet hours either.
 
 ### Voice volume and call volume
 
@@ -1860,6 +1871,10 @@ To retry manually, change **Microphone ASP selected** to Built-in, then back to 
 
 See [External microphone ASP](external-asp.md) for the helper interface, requirements and limitations.
 
+On a device whose audio DSP does this work, the helper takes over the microphones instead, and there is a
+gap of a few seconds when it starts or stops. See
+[Capture providers](external-asp.md#capture-providers).
+
 ### The Echo Dot 5th gen's microphones
 
 The Echo Dot 5th gen has three microphones in an L, 22.5 mm a side, under the top. Their places were
@@ -1876,11 +1891,24 @@ own music at 0 to 65% volume, it caught 79, against 60 for Center mic. A meter a
 about the same, with or without music. It costs about a fifth of one core more than Center mic. If
 the wake word is harder to catch with it in your room, choose **Center mic**.
 
+On the Echo Dot 5th gen the beam is for the wake word. What you say after it comes from the center
+microphone, which makes a request over music easier to understand. In 24 requests on one Dot, with music
+playing, 15% of the words came out wrong, against 28% from the beam. It uses a little more of the
+processor while something plays. To use one microphone for both, choose **Center mic**. The Echo Dot 4th
+gen uses the beam for both.
+
 **Toward Talker** is a ring effect: a blue ring with a cyan arc pointing at whoever is talking, which
 eases round as they move. Choose it as a **Wake word effect** (or Thinking or Replying effect) in Home
 Assistant, as with any other effect. It points over music too, since the direction is found with the
 device's own speaker taken out. Where the device cannot tell, it glows evenly. On a ring set to another
 color, the ring and the arc follow that color.
+
+**Reactor** plays a whole request as one light. A spark runs from the front round both sides and closes
+at the back, the ring breathes while it listens and brightens as you talk, two arcs turn against each
+other while it thinks, the words of the reply roll round from the front as they are heard, and at the end
+the ring goes out one light after another. Choose it as the **Wake word effect** and leave Thinking and
+Replying on **Default**; chosen as one of those, it plays that part. It follows the reply itself, not the
+volume, and takes the ring's color. On a Bluetooth speaker it can run a little ahead of the sound.
 
 **Send wake word direction** (a switch under the device's microphone settings in Home Assistant, off
 by default) fills **Wake word direction**: where the wake word that opened the last request came from,
@@ -1903,7 +1931,9 @@ for a local assistant and the other for a cloud one, or one for each person in t
 
 On the device's page in Home Assistant, the Assist satellite has an **Assistant** and a **Wake word**
 for each of the two. Pick the first pair, then the second. A wake word left empty is off. The screen
-and the setup page choose the first wake word; the second is chosen in Home Assistant.
+and the setup page choose the first wake word; the second is chosen in Home Assistant. If you choose
+the second one's word on the screen or the setup page, the two words change places; the settings
+below stay with the place. If the second is set to call a contact, the first word is dropped instead.
 
 Each wake word's own settings are on a sub-device of its own in Home Assistant, **<name> assistant
 1** and **<name> assistant 2**:
@@ -2034,7 +2064,9 @@ happens. The minutes a day count all the time a session is open, not only speech
 used up the wake word chimes and sounds its failure tone until the next day. The setup page shows the
 minutes used today. The provider's model and voice are its own unless you name them; the device names
 gpt-realtime and marin for OpenAI, grok-voice and Ara for xAI, and Gemini's native audio model and
-Puck.
+Puck. If the provider refuses the model you named, because it has been retired or its quota is used up, its
+own model answers instead, which may cost more; the log says which one was refused and which one answered.
+The next turn tries yours again.
 
 To do things in the house, add Home Assistant's **Model Context Protocol Server** integration, make a
 Home Assistant user of its own for it with no administrator rights, and give a long-lived token of that
@@ -2275,6 +2307,10 @@ wake word in Home Assistant.
 Have words on one Echo that another doesn't? Use **Save these wake words to this computer** on the first
 one. That saves a small word file (no engine in it). Then choose that file on the other Echo, once it has
 Amazon's engine, to add the words there.
+
+Used echo-dot-assist before? The `.tar` its **Save all** button made works here too. Once this Echo has
+Amazon's engine, choose the file as it is and tick the words you want. Only the Amazon wake words are
+read. Not every set has been tried on every Echo: if a word never wakes, pick Alexa again and tell us.
 
 #### When the file is refused
 
@@ -3317,8 +3353,15 @@ and dashes until the clock has been set from the network. The upper dot at the r
 while a timer is running, and the lower one while an alarm is set (the next alarm, a snoozed one
 included; reminders are left out). While a timer runs, the clock shows the soonest one's time left
 instead of the time: minutes and seconds under an hour (*04:59*), hours and minutes from an hour up
-(*1:30*, with no leading zero). While a timer rings, it shows *00:00*, blinking once a second. Four
-settings in Home Assistant, under the device's configuration:
+(*1:30*, with no leading zero). While a timer rings, it shows *00:00*, blinking once a second.
+
+After a question about the weather ("what's the temperature", "will it rain"), the clock shows the
+temperature outside for 15 seconds in place of the time: whole degrees and a degree sign, with no colon
+(*9°*, *-3°*). It is the temperature of the device's **Weather source**, in that entity's unit, and the
+words are the ones a Show opens its forecast on, so a question about a room's temperature leaves the
+time up. A running timer's countdown stays over it, and the time stays when no temperature is known.
+
+Four settings in Home Assistant, under the device's configuration:
 
 - **Clock display** (a switch, on at first): off leaves the whole readout dark, dots and all.
 - **Clock display brightness** (1 to 100%, 40% at first): how bright the clock is, from very dim to the

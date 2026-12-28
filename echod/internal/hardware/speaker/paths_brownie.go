@@ -3,9 +3,6 @@
 package speaker
 
 import (
-	"math"
-	"os"
-	"strings"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
@@ -123,10 +120,6 @@ func speakerGainControls(int) []kctl { return nil }
 // jackPoll is how often the headphone jack switch is sampled.
 const jackPoll = 500 * time.Millisecond
 
-// jackState is the 4.9 kernel's jack switch, 1 while something is plugged in: an attribute of Amazon's
-// accdet driver (accdet_amzn.c), since that kernel has no /sys/class/switch/h2w.
-var jackState = "/sys/bus/platform/drivers/Accdet_Driver/accdet_plugged"
-
 // detectJackSwitch is whether something is in the jack: SW_HEADPHONE_INSERT of mainline's gpio-keys, or
 // jackState on 4.9. Tests replace it.
 var detectJackSwitch = byKernel(jackSwitch618, jackSwitch49)
@@ -138,11 +131,6 @@ func jackSwitch618() (bool, error) {
 	}
 	defer dev.Close()
 	return dev.Switch(swHeadphoneInsert)
-}
-
-func jackSwitch49() (bool, error) {
-	b, err := os.ReadFile(jackState)
-	return err == nil && strings.TrimSpace(string(b)) == "1", err
 }
 
 // DetectOutput picks the output to use. A switch that cannot be read means no jack detection, so assume
@@ -186,23 +174,6 @@ var brownieJackCurve = [VolumeSteps + 1]float64{
 	-28, -26, -23.5, -22, -21, -19.5, -17, -15, -12.5, -11,
 	-10, -9, -8, -7, -6, -5, -4, -3, -2, -1,
 	0,
-}
-
-// mute is the attenuation the curves use for step 0.
-const mute = -90
-
-// gainForStep converts a volume step to a linear gain using the output's curve.
-func gainForStep(out Output, step int) float32 {
-	curve, ok := volumeCurves[out]
-	if !ok {
-		curve = volumeCurves[OutputSpeaker]
-	}
-	step = max(0, min(step, VolumeSteps))
-	db := curve[step]
-	if db <= mute {
-		return 0
-	}
-	return float32(math.Pow(10, db/20))
 }
 
 // The playback ring: six periods of 1024 frames at 96 kHz, 64 ms, inside HardwareTail. The MT8519's

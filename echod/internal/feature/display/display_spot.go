@@ -396,6 +396,9 @@ type Display struct {
 	// screenshots that are going to be published.
 	demoUntil time.Time
 
+	// start is the mark moving before the first clock; the frame loop's own (boot_still_spot.go).
+	start startSplash
+
 	poke chan struct{}
 
 	// shots are screenshot requests, answered with a copy of the next frame once it is drawn whole.
@@ -647,7 +650,7 @@ func (d *Display) Restore(c config.Config) {
 
 func (d *Display) command(s esphome.LightState) {
 	pct := int(math.Round(float64(s.Brightness) * 100))
-	if s.On && s.Brightness == 0 {
+	if s.Brightness == 0 {
 		pct = int(math.Round(float64(d.light.Get().Brightness) * 100))
 		if pct == 0 {
 			pct = config.DefaultScreenBrightness
@@ -660,8 +663,8 @@ func (d *Display) command(s esphome.LightState) {
 func (d *Display) wakeLight(now time.Time) float64 { return sunriseProgress(now) }
 
 func (d *Display) apply(on bool, pct int, save bool) {
-	presence.Hush() // the screen's own light is about to change; the camera is not to take it for somebody
-	pct = min(max(pct, 0), 100)
+	presence.Hush()             // the screen's own light is about to change; the camera is not to take it for somebody
+	pct = min(max(pct, 1), 100) // not 0, which reads as no brightness set (ceilingOrDefault)
 	d.mu.Lock()
 	d.on, d.ceiling = on, pct
 	// Somebody chose this, so the night no longer owns the face: a face put to sleep in the night stays
@@ -1813,6 +1816,7 @@ func (d *Display) frame() (next time.Duration) {
 		d.vp.drop() // the panel went back to the add-on: what it showed is not the video's any more
 	}
 	now := time.Now()
+	d.start.begin(now)
 	if d.dev != nil {
 		applySkin(d.dev, side, side)
 	} else {
@@ -2362,6 +2366,14 @@ func (d *Display) frame() (next time.Duration) {
 	}
 	if !s.showVideo && !s.video.Active() {
 		d.vp.drop() // kept while the video is only covered (the Show's frame loop says why)
+	}
+	d.mu.Lock()
+	demo := now.Before(d.demoUntil)
+	d.mu.Unlock()
+	// Not at night, when it would light a dark room, nor in place of a mark that says who may be
+	// listening or watching.
+	if d.start.up(now, cycleEligible && !demo && !nightNow(now) && !s.cameraLive && !s.listening && !s.addonListening) {
+		return d.startFrame(now, began)
 	}
 	if next, ok := d.tryGPUSpot(s, now); ok {
 		return next

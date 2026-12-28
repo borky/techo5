@@ -20,11 +20,22 @@ left() {
 # A reboot through init is one on purpose, for the next boot's reason (boot.sh), unless whoever asked
 # for it left a more exact one.
 [ -s /data/techo5-linux/restart-reason ] || echo restart > /data/techo5-linux/restart-reason
-pid=$(pidof techo5)
+# Not the boot mark's program (boot.sh), the same file: stuck in the display driver, it would be waited for in vain.
+daemon_pids() {
+	for p in $(pidof techo5); do
+		[ "$(cat "/proc/$p/comm" 2>/dev/null)" = boot-mark ] || echo "$p"
+	done
+}
+pid=$(daemon_pids)
 if [ -n "$pid" ]; then
 	kill -TERM $pid
-	n=0; while [ $n -lt 10 ] && pidof techo5 >/dev/null; do sleep 1; n=$((n+1)); done
+	n=0; while [ $n -lt 10 ] && [ -n "$(daemon_pids)" ]; do sleep 1; n=$((n+1)); done
 fi
+# Bluetooth's marker (t5_bt_guard, techo5-lib.sh) is for a start that went down on its own. One that got as
+# far as a running daemon and is stopped on purpose takes its own along, so the next one has Bluetooth; an
+# earlier start's stays.
+m=/data/techo5-linux/bluetooth-loading
+if [ -n "$pid" ] && [ -s "$m" ] && [ "$(cat "$m")" = "$(cat /proc/sys/kernel/random/boot_id)" ]; then rm -f "$m"; fi
 killall dropbear ntpd udhcpc wpa_supplicant fbprobe 2>/dev/null
 cp /run/boot.log /data/techo5-linux/boot.log 2>/dev/null
 sync

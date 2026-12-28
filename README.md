@@ -80,8 +80,10 @@ On nearly all of them:
   they share a house word.
 - [Add-ons](docs/setup.md#add-ons) from a signed catalog, or your own.
 
-The exceptions: the Skylight has no microphone, and the Echo 4th gen has no Bluetooth yet. TECHO5 Panel
-has no AirPlay, Spotify Connect, Bluetooth audio or add-ons.
+The Echo 4th gen can also be Home Assistant's [Zigbee or Thread radio](docs/zigbee-thread.md).
+
+The exceptions: the Skylight has no microphone, and TECHO5 Panel has no AirPlay, Spotify Connect,
+Bluetooth audio or add-ons.
 
 It also looks after itself:
 
@@ -101,7 +103,7 @@ Assistant. [Setting it up](docs/setup.md) covers all of it.
 |---|---|---|---|
 | <img src="docs/images/badges/cronos.png" alt="" width="36" align="absmiddle"> **Echo Show 5, 2nd gen** (2021, `cronos`) | C76N8S | [Quick start](docs/show-quick-start.md) | In daily use; optional Linux 6.18 ([guide](docs/install.md#the-2nd-gen-show-5-on-linux-618)) |
 | <img src="docs/images/badges/checkers.png" alt="" width="36" align="absmiddle"> **Echo Show 5, 1st gen** (2019, `checkers`) | H23K37 | [Quick start](docs/show-quick-start.md) | In daily use; optional Linux 6.18 ([guide](docs/install.md#the-1st-gen-show-5-on-linux-618)) |
-| <img src="docs/images/badges/crown.png" alt="" width="36" align="absmiddle"> **Echo Show 8, 1st gen** (2019, `crown`) | C7H6N3 | [Quick start](docs/show-quick-start.md) | In daily use |
+| <img src="docs/images/badges/crown.png" alt="" width="36" align="absmiddle"> **Echo Show 8, 1st gen** (2019, `crown`) | C7H6N3 | [Quick start](docs/show-quick-start.md) | In daily use; optional Linux 6.18 ([guide](docs/install.md#the-1st-gen-show-8-on-linux-618)) |
 | <img src="docs/images/badges/athena.png" alt="" width="36" align="absmiddle"> **Echo Show 8, 2nd gen** (2021, `athena`) | A8H3N2 | [install-athena.md](docs/install-athena.md) | In daily use |
 | <img src="docs/images/badges/rook.png" alt="" width="36" align="absmiddle"> **Echo Spot, 1st gen** (2017, `rook`) | VN94DQ | [install-rook.md](https://github.com/HuskerMinion/techo5-spot/blob/main/docs/install-rook.md) | In daily use; optional Linux 6.18 ([guide](docs/spot-618.md)) |
 | <img src="docs/images/badges/biscuit.png" alt="" width="36" align="absmiddle"> **Echo Dot, 2nd gen** (2016, `biscuit`) | RS03QR | [install-biscuit.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-biscuit.md) | In daily use |
@@ -110,12 +112,12 @@ Assistant. [Setting it up](docs/setup.md) covers all of it.
 | <img src="docs/images/badges/crumpet.png" alt="" width="36" align="absmiddle"> **Echo Dot, 3rd gen, 2019 model** (`crumpet`) | C78MP8 | [install-crumpet.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-crumpet.md) | Working on ten units (ported by [@Jer0](https://github.com/Jer0)) |
 | <img src="docs/images/badges/cupcake.png" alt="" width="36" align="absmiddle"> **Echo Input** (2018, `cupcake`) | C1125P | [install-cupcake.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-cupcake.md) | Working on several units |
 | <img src="docs/images/badges/brownie.png" alt="" width="36" align="absmiddle"> **Echo Dot, 4th gen** (2020, `brownie`) | B7W64E | [install-brownie.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-brownie.md) | Working on several units; optional Linux 6.18 ([guide](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-brownie.md#dot-4-on-linux-618)) |
-| <img src="docs/images/badges/ganache.png" alt="" width="36" align="absmiddle"> **Echo Dot, 4th gen with clock** (2020, `ganache`) | B7W644 | [install-ganache.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-ganache.md) | Working on several units |
-| <img src="docs/images/badges/laser.png" alt="" width="36" align="absmiddle"> **Echo, 4th gen** (2020, `laser`) | L4S3RE | [install-laser.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-laser.md) | Working on one unit; no Bluetooth or 3.5 mm jack yet |
+| <img src="docs/images/badges/ganache.png" alt="" width="36" align="absmiddle"> **Echo Dot, 4th gen with clock** (2020, `ganache`) | B7W644 | [install-ganache.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-ganache.md) | Working on several units; optional Linux 6.18 ([guide](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-ganache.md#linux-618)) |
+| <img src="docs/images/badges/laser.png" alt="" width="36" align="absmiddle"> **Echo, 4th gen** (2020, `laser`) | L4S3RE | [install-laser.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-laser.md) | Working on three units; new [Zigbee and Thread radio](docs/zigbee-thread.md) for Home Assistant |
 | <img src="docs/images/badges/cannoli.png" alt="" width="36" align="absmiddle"> **Echo Dot, 5th gen** (2022, `cannoli`) | C2N6L4 | [install-cannoli.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-cannoli.md) | In daily use on several units |
-| <img src="docs/images/badges/churro.png" alt="" width="36" align="absmiddle"> **Echo Pop, 1st gen** (2023, `churro`) | C2H4R9 | [install-churro.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-churro.md) | Working, but only on 2023 units Amazon hasn't updated ([check yours](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-churro.md#which-units-can-be-installed)) |
+| <img src="docs/images/badges/churro.png" alt="" width="36" align="absmiddle"> **Echo Pop, 1st gen** (2023, `churro`) | C2H4R9 | [install-churro.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-churro.md) | Working on a few units. One that Fire OS has updated needs an extra option, and some can't be installed yet ([check yours](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-churro.md#which-units-can-be-installed)) |
 | **Lenovo ThinkSmart View**, no unlock | CD-18781Y | [install-thinksmart.md](docs/install-thinksmart.md) | Working on several units (ported by [@tfitts](https://github.com/tfitts)) |
-| **Lenovo Smart Clock, 1st gen** (`sparrow`) | CD-24501F | [install-sparrow.md](docs/install-sparrow.md) | Working on two units; the installer builds the image on your computer (ported by [@jegoforth](https://github.com/jegoforth)) |
+| **Lenovo Smart Clock, 1st gen** (`sparrow`) | CD-24501F | [install-sparrow.md](docs/install-sparrow.md) | Working on two units; the installer builds the image on your computer (ported by [@SwayneManor](https://github.com/SwayneManor)) |
 | **Skylight Calendar 15**, no unlock | 150-CAL | [install-skylight.md](docs/install-skylight.md) | Working on one unit; screen and speaker, no microphone |
 | **Meta Portal**, no unlock | Portal (2nd gen) | [TECHO5 Panel](https://github.com/HuskerMinion/techo5-panel) | Tested on one |
 | **Android tablets**, no unlock | Android 7.1 or later, ARM | [TECHO5 Panel](https://github.com/HuskerMinion/techo5-panel) | Tested on a Fire HD 8, a Galaxy Tab S6 Lite and a wall panel |
@@ -150,18 +152,19 @@ the night settings.
 Want to talk to Claude, ChatGPT, Gemini or a model of your own? See
 [Talking to an AI on your Echo](docs/ai-quick-start.md).
 
+To ask for music by voice, see [Playing music by voice with Music Assistant](docs/music-assistant.md).
+
 ## What's new
 
-**v1.6.88** (with spot-v1.4.88 and dot-v1.0.115):
+**v1.6.90** (with spot-v1.4.90 and dot-v1.0.118):
 
-- The 1st gen Echo Show 5 can move to TECHO5's own Linux 6.18. It's a choice, and your 4.9 system stays on
-  the Show. ([guide](docs/install.md#the-1st-gen-show-5-on-linux-618))
-- Add-ons you allow can open a camera on your screen, give the assistant commands of their own, and keep
-  listening after an answer.
-- A device can update from a folder on your own network, without internet.
-- Updates need less room on the Echo Dot 4th and 5th gen.
-- A timer that comes back after a power cut rings again.
-- The Echo Spot's clock shows your next alarm.
+- A new start logo on the Echo Shows and the Spot. It's small and sharp, and its waves move until the clock is up.
+- The 1st gen Echo Show 8 can move to TECHO5's own Linux 6.18, and you can go back.
+  ([guide](docs/install.md#the-1st-gen-show-8-on-linux-618))
+- Bass, Treble and Speaker EQ are on the setup page's Sound tab.
+- The first requests after an unmute are loud enough again.
+- A tap soon after an answer starts listening again.
+- The Echo 2nd gen can lend Home Assistant its Bluetooth connections. It's off until you turn it on.
 
 Older changes are in [docs/whats-new.md](docs/whats-new.md). Every
 [release](https://github.com/HuskerMinion/techo5/releases) has the full list.
@@ -230,7 +233,7 @@ Want a wake word that isn't in the list? [Train one](docs/training-wake-word.md)
 | Layer | What |
 |---|---|
 | Boot | The device's own bootloader, a kernel, and a rescue system |
-| Kernel | TECHO5's own mainline Linux on the Show 8 2nd gen, Echo Pop, ThinkSmart View and Skylight, and as a choice on the Show 5 2nd gen, Spot and Dot 4. The others run the 3.18 to 5.4 kernel made for the device, rebuilt or as it came |
+| Kernel | TECHO5's own mainline Linux on the Show 8 2nd gen, Echo Pop, ThinkSmart View and Skylight, and as a choice on the Show 5 1st and 2nd gen, the Spot, and the Dot 4 with or without a clock. The others run the 3.18 to 5.4 kernel made for the device, rebuilt or as it came |
 | System | Alpine Linux, read-only. Most devices have two slots, and a new version has to start properly before it stays |
 | Daemon | `echod`, one Go program: audio, wake word, screen, touch, camera, Bluetooth, updates |
 | Home Assistant | The native ESPHome API: voice satellite, media player, camera, update, settings |
