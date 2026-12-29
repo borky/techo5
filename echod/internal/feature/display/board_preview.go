@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/boards"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/dashdoc"
@@ -71,16 +72,48 @@ func init() {
 	})
 }
 
-// boardSystemDark computes whether the device's configured theme is dark in a goroutine-safe
-// way without reading the display goroutine's mutable global palette variables (which onPhoto
-// temporarily inverts while drawing clock/weather art).
-func boardSystemDark() bool {
-	t := current()
-	if st := skinLookOf(skin()).theme; st != nil {
-		t = *st
+// boardDeviceTheme returns the active TECHO5 device theme palette in a goroutine-safe way without
+// reading the display goroutine's mutable global palette variables (which onPhoto temporarily
+// inverts while drawing clock/weather art). When darkOverride is nil, it follows the exact active
+// device theme (or active add-on skin palette). When darkOverride is non-nil (from board theme.mode
+// or Studio's dark/light toggle), it selects the device's configured theme for that polarity.
+func boardDeviceTheme(darkOverride *bool) theme {
+	if darkOverride == nil {
+		t := current()
+		if st := skinLookOf(skin()).theme; st != nil {
+			t = *st
+		}
+		return t
 	}
-	g := t.colors[roleGround]
-	return int(g.R)+int(g.G)+int(g.B) < 384
+	wantDark := *darkOverride
+	if st := skinLookOf(skin()).theme; st != nil && themeIsDark(*st) == wantDark {
+		return *st
+	}
+	wantLight := !wantDark
+	name := config.Get().Screen.ThemeFor(wantLight)
+	var t theme
+	if name == customName {
+		if ct, ok := savedCustom(wantLight); ok {
+			t = ct
+		} else {
+			t = themes[0]
+		}
+	} else {
+		t = themes[themeIndex(name)]
+	}
+	if themeIsDark(t) != wantDark {
+		if wantDark {
+			t = themes[themeIndex("Walnut")]
+		} else {
+			t = themes[themeIndex("Paper")]
+		}
+	}
+	return t
+}
+
+// boardSystemDark computes whether the device's configured theme is dark in a goroutine-safe way.
+func boardSystemDark() bool {
+	return themeIsDark(boardDeviceTheme(nil))
 }
 
 func newPreviewHost() *PreviewHost {

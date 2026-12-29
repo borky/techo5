@@ -340,20 +340,33 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 		return 0, false
 	}
 
+	bs := &d.gpuUI.board
+	bgKey := th.backdropKey(r.w, r.h)
+	popupRefresh := false
 	// GPU More-Info Popup path: renders Kawase-blurred frozen board (t8) + GPU Glass modal surface
 	// (Set 0 fxProgBoardSurface) + cached panel-sized transparent popup foreground + glyph atlas (t4)
 	// + 60 fps zero-repaint GPU sliders (Set 2 fxProgQuadSDF).
 	if !lb.Editing && boardPopupVisible(now) {
-		if next, ok := d.tryGPUBoardPopup(s, gen, lb, area, th, bg, blurred, useGPUBlur, states, now); ok {
-			return next, true
-		}
-		// Only fall back to CPU if the popup is still genuinely active (e.g. cold t3 snapshot).
-		// When the close animation finishes at p<=0.01, proceed straight to the live GPU board.
-		if boardPopupVisible(now) {
-			return 0, false
+		if bs.bgGen == gen && bs.bgKey == bgKey &&
+			d.gpuUI.lastLive.valid && d.gpuUI.lastLive.gen == gen && d.gpuUI.lastLive.source == "board" &&
+			d.gpuUI.texOwner[fxSlotPage] == fxOwnerBoard && d.gpuUI.texOwner[fxSlotStrip] == fxOwnerBoard {
+			if next, ok := d.tryGPUBoardPopup(s, gen, lb, area, th, bg, blurred, useGPUBlur, states, now); ok {
+				return next, true
+			}
+			// Only fall back to CPU if the popup is still genuinely active (e.g. cold t3 snapshot).
+			// When the close animation finishes at p<=0.01, proceed straight to the live GPU board.
+			if boardPopupVisible(now) {
+				return 0, false
+			}
+		} else {
+			// Theme/backdrop changed (or board textures were displaced) while the popup is open:
+			// rebuild t0/t9/t1/t6 + lastLive offscreen first, then composite the popup in one frame.
+			popupRefresh = true
 		}
 	}
-	d.gpuUI.resetBoardPopupCache(d.dev)
+	if !popupRefresh {
+		d.gpuUI.resetBoardPopupCache(d.dev)
+	}
 
 	var sel dashdoc.Selection
 	if lb.Editing && lb.Session != nil {
@@ -364,7 +377,6 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 		return 0, false
 	}
 
-	bs := &d.gpuUI.board
 	// Detect same-board view switch (not opening a different board or editing) and trigger a 60 fps directional slide + t3 fade.
 	curViewIdx := 0
 	for i, v := range lb.Doc.Views() {
@@ -374,7 +386,7 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 		}
 	}
 	curViewKey := lb.Doc.ID() + "/" + plan.ViewPath
-	if !lb.Editing && !openingDash && bs.docID == lb.Doc.ID() && bs.viewKey != "" && bs.viewKey != curViewKey {
+	if !lb.Editing && !openingDash && !popupRefresh && bs.docID == lb.Doc.ID() && bs.viewKey != "" && bs.viewKey != curViewKey {
 		if key, ok := d.snapshotLivePageToT3(gen, "board"); ok {
 			dir := float32(1)
 			if curViewIdx < bs.viewIdx {
@@ -386,7 +398,7 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 			bs.transDir = dir
 			bs.transLive = true
 		}
-	} else if lb.Editing || openingDash || bs.docID != lb.Doc.ID() {
+	} else if lb.Editing || openingDash || popupRefresh || bs.docID != lb.Doc.ID() {
 		bs.transLive = false
 		bs.transDir = 0
 	}
@@ -396,7 +408,6 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 	boardSyncViewTracker(lb.Doc.ID(), plan.ViewPath, curViewIdx)
 
 	// 1. Upload full-res wallpaper to t0 (fxSlotPage) once per backdrop key.
-	bgKey := th.backdropKey(r.w, r.h)
 	if bs.bgGen != gen || bs.bgKey != bgKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerBoard {
 		var btop int
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerBoard, r.w, r.h, area, false, true, func(dst *image.RGBA) (int, int, bool) {
@@ -912,8 +923,7 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 		boardUIScale:     th.UIScale,
 		boardTextScale:   th.TextScale,
 	}
-	start := time.Now()
-	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+	layerFrame := gpuLayerFrame{
 		baseMode:       fxBaseModeT0,
 		baseReads:      1 << fxSlotPage,
 		dim0:           1,
@@ -950,7 +960,40 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 		extraModeB:     extraModeB,
 		snapshotSource: snapSrc,
 		animTarget:     animTargetDash,
-	})
+	}
+	if popupRefresh {
+		snap := layerFrame
+		snap.fromScroll = float64(layerFrame.toScroll)
+		snap.scrollDur = 0
+		snap.slideDistX = 0
+		snap.slideDur = 0
+		snap.slideElapsed = 0
+		snap.dim0 = 1
+		snap.dim1 = 1
+		snap.dimDur = 0
+		snap.set0Params = append([][4]float32(nil), layerFrame.set0Params...)
+		snap.set0Quads = append([][12]float32(nil), layerFrame.set0Quads...)
+		snap.set1Quads = append([][12]float32(nil), layerFrame.set1Quads...)
+		snap.set2Params = append([][4]float32(nil), layerFrame.set2Params...)
+		snap.set2Quads = append([][12]float32(nil), layerFrame.set2Quads...)
+		d.gpuUI.lastLiveSeq++
+		d.gpuUI.lastLive = gpuLastLiveFrame{
+			valid:  true,
+			seq:    d.gpuUI.lastLiveSeq,
+			gen:    gen,
+			source: "board",
+			frame:  snap,
+		}
+		if next, ok := d.tryGPUBoardPopup(s, gen, lb, area, th, bg, blurred, useGPUBlur, states, now); ok {
+			return next, true
+		}
+		if boardPopupVisible(now) {
+			return 0, false
+		}
+		d.gpuUI.resetBoardPopupCache(d.dev)
+	}
+	start := time.Now()
+	nextCap, ok := d.presentGPULayerFrame(s, gen, layerFrame)
 	if !ok {
 		return 0, false
 	}
@@ -1296,6 +1339,7 @@ func boardPopupFGKey(info boardPopupLayoutInfo, th boardTheme, fontName string, 
 	h.str(info.optTempKey)
 	h.str(th.SkinID)
 	h.bool(th.Dark)
+	h.str(th.paletteSig())
 	h.u64(math.Float64bits(th.UIScale))
 	h.u64(math.Float64bits(th.TextScale))
 	h.str(fontName)
@@ -1684,9 +1728,10 @@ func appendBoardSliderSet0Quads(dst [][12]float32, trackR image.Rectangle, frac 
 	}
 	rad := float32(trackR.Dy()) / 2
 	// Empty capsule track (flat SDF: a2.w = -1 skips bevel rim & drop shadow).
+	trackCol, trackA := boardSliderTrackStyle(th)
 	dst = append(dst, [12]float32{
 		float32(trackR.Min.X), float32(trackR.Min.Y), float32(trackR.Max.X), float32(trackR.Max.Y),
-		float32(th.Sub.R) / 255, float32(th.Sub.G) / 255, float32(th.Sub.B) / 255, 0.22,
+		float32(trackCol.R) / 255, float32(trackCol.G) / 255, float32(trackCol.B) / 255, float32(trackA),
 		rad, float32(flags), 0, -1.0,
 	})
 	fw := int(math.Round(float64(trackR.Dx()) * clamp01(frac)))
@@ -1731,7 +1776,7 @@ func (r *paint) paintBoardDragPill(src *dashdoc.CardRect, originY int, opts boar
 	shExp := m.sc(4)
 	r.roundBlend(ghost.Add(image.Pt(0, shOff)).Inset(-shExp), rad+float64(shExp), color.RGBA{0, 0, 0, 255}, 0.34)
 	r.roundBlend(ghost, rad, th.Accent, 0.94)
-	fg := color.RGBA{255, 255, 255, 255}
+	fg := boardOnColor(th.Accent)
 	if face != nil {
 		txt := r.fit(face, lbl, pillW-icPx-m.sc(20))
 		tot := icPx + m.sc(6) + r.width(face, txt)
@@ -1745,7 +1790,7 @@ func (r *paint) paintBoardDragPill(src *dashdoc.CardRect, originY int, opts boar
 }
 
 func boardGeomKey(id, rev, view string, w, h, contentH int, th boardTheme, editing bool) [32]byte {
-	s := fmt.Sprintf("board|%s|%s|%s|%dx%d|%d|%s|%t|%.2f|%.2f|%t", id, rev, view, w, h, contentH, th.SkinID, th.Dark, th.UIScale, th.TextScale, editing)
+	s := fmt.Sprintf("board|%s|%s|%s|%dx%d|%d|%s|%t|%s|%.2f|%.2f|%t", id, rev, view, w, h, contentH, th.SkinID, th.Dark, th.paletteSig(), th.UIScale, th.TextScale, editing)
 	return sha256.Sum256([]byte(s))
 }
 

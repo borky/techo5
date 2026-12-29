@@ -3,12 +3,17 @@
 package display
 
 import (
+	"fmt"
 	"image"
+	"image/color"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/boards"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/dashdoc"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/palette"
 )
 
 func TestBoardRenderAllResolutionsAndSkins(t *testing.T) {
@@ -234,5 +239,338 @@ func TestBoardPortraitHighScaleEditBarAndCompactDocks(t *testing.T) {
 	cl := computeCoverLayout(dkCv, m8)
 	if !cl.dockRow || cl.nameRect.Overlaps(cl.btnArea) || !cl.btnArea.In(dkCv) {
 		t.Errorf("compact dock cover layout invalid: card=%v cl=%+v", dkCv, cl)
+	}
+}
+
+func TestTecho5BoardThemesContrastAndFollow(t *testing.T) {
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
+	if err := config.Set().Screen().ThemeMode(""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Every single TECHO5 preset (all 13) + extreme Custom palettes MUST meet WCAG contrast
+	// floors in both "techo5" (solid) and "techo5-glass" (frosted glass) skins.
+	allThemes := make([]theme, 0, len(palette.Presets)+2)
+	for _, p := range palette.Presets {
+		allThemes = append(allThemes, preset(p.Name, p.Ground, p.Accent, p.Text, p.Dim, p.Rules))
+	}
+	customMidGrayDark := preset("CustomMidGrayDark", 0x303030, 0xffbb55, 0xffffff, 0xcccccc, 0x606060)
+	allThemes = append(allThemes,
+		preset("CustomDarkLowDim", 0x101820, 0x33ddff, 0xe8f0f8, 0x303840, 0x1c2836),
+		preset("CustomLightLowDim", 0xf4eee6, 0x0066cc, 0x202020, 0xc8c0b8, 0xd8cfc2),
+		preset("CustomDarkPaleRules", 0x101820, 0x38bdf8, 0xe8f0f8, 0x8ea0b2, 0xd8dfe6),
+		customMidGrayDark,
+		preset("CustomMaxDark", 0x7f7f7f, 0xffbb55, 0xffffff, 0xdddddd, 0x7f7f7f),
+		preset("CustomMinLight", 0x818181, 0x1e40af, 0x111111, 0x444444, 0x202020),
+	)
+	for _, skin := range []string{"techo5", "techo5-glass"} {
+		for _, dev := range allThemes {
+			th := resolveTecho5BoardTheme(skin, dev)
+			enforceBoardThemeContrast(&th)
+			if th.SkinID != skin {
+				t.Fatalf("%s/%s: SkinID=%q", skin, dev.name, th.SkinID)
+			}
+			eff := th.CardFill
+			effDock := th.DockFill
+			activeSwitch := lerp(th.CardFill, color.RGBA{34, 197, 94, 255}, boardActiveTint(th))
+			if th.Glass {
+				bgMix := th.BgMid
+				if th.BgGlowA.A > 0 {
+					bgMix = lerp(bgMix, color.RGBA{th.BgGlowA.R, th.BgGlowA.G, th.BgGlowA.B, 255}, float64(th.BgGlowA.A)/255.0*0.65)
+				}
+				eff = lerp(bgMix, th.CardFill, th.CardAlpha)
+				effDock = lerp(bgMix, th.DockFill, th.CardAlpha)
+				activeSwitch = lerp(bgMix, activeSwitch, th.CardAlpha)
+			}
+			activeNav := lerp(effDock, th.Accent, 0.28)
+			if cr := boardContrastRatio(th.Text, th.CardFill); cr < 7.0 {
+				t.Errorf("%s/%s: Text vs CardFill contrast=%.2f, want >=7.0", skin, dev.name, cr)
+			}
+			if cr := boardContrastRatio(th.Text, eff); cr < 7.0 {
+				t.Errorf("%s/%s: Text vs effGlass contrast=%.2f, want >=7.0", skin, dev.name, cr)
+			}
+			if cr := boardContrastRatio(th.Text, activeNav); cr < 4.5 {
+				t.Errorf("%s/%s: Text vs activeNav contrast=%.2f, want >=4.5", skin, dev.name, cr)
+			}
+			if cr := boardContrastRatio(th.Sub, th.CardFill); cr < 4.5 {
+				t.Errorf("%s/%s: Sub vs CardFill contrast=%.2f, want >=4.5", skin, dev.name, cr)
+			}
+			if cr := boardContrastRatio(th.Sub, eff); cr < 4.5 {
+				t.Errorf("%s/%s: Sub vs effGlass contrast=%.2f, want >=4.5", skin, dev.name, cr)
+			}
+			if cr := boardContrastRatio(th.Sub, activeSwitch); cr < 4.5 {
+				t.Errorf("%s/%s: Sub vs activeSwitch contrast=%.2f, want >=4.5", skin, dev.name, cr)
+			}
+			if cr := boardContrastRatio(th.Accent, th.CardFill); cr < 3.2 {
+				t.Errorf("%s/%s: Accent vs CardFill contrast=%.2f, want >=3.2", skin, dev.name, cr)
+			}
+			onAcc := boardOnColor(th.Accent)
+			if cr := boardContrastRatio(onAcc, th.Accent); cr < 4.5 {
+				t.Errorf("%s/%s: boardOnColor(Accent) contrast=%.2f, want >=4.5 (accent=%v fg=%v)", skin, dev.name, cr, th.Accent, onAcc)
+			}
+			bgMix := th.BgMid
+			if th.BgGlowA.A > 0 {
+				bgMix = lerp(bgMix, color.RGBA{th.BgGlowA.R, th.BgGlowA.G, th.BgGlowA.B, 255}, float64(th.BgGlowA.A)/255.0*0.65)
+			}
+			if cr := boardSliderBarContrast(th, bgMix); cr < 3.0 {
+				t.Errorf("%s/%s: slider bar contrast=%.2f, want >=3.0", skin, dev.name, cr)
+			}
+		}
+	}
+
+	// All 13 built-in Glass presets must keep their exact original frosted translucency (0.64 dark /
+	// 0.76 light) and default slider track style.
+	for _, dev := range themes {
+		th := resolveTecho5BoardTheme("techo5-glass", dev)
+		enforceBoardThemeContrast(&th)
+		wantA := 0.64
+		if !th.Dark {
+			wantA = 0.76
+		}
+		if th.CardAlpha != wantA {
+			t.Errorf("built-in %s Glass CardAlpha=%.2f, want %.2f", dev.name, th.CardAlpha, wantA)
+		}
+		if th.SliderTrack.A != 0 {
+			t.Errorf("built-in %s Glass unexpectedly engaged SliderTrack override %v", dev.name, th.SliderTrack)
+		}
+	}
+
+	// Custom mid-gray dark palette (#303030/#606060) across standard and custom wallpapers.
+	for _, skin := range []string{"techo5", "techo5-glass"} {
+		for _, hex := range []string{"", "#9e9e9e", "#777777", "#ffffff", "#000000"} {
+			th := resolveTecho5BoardTheme(skin, customMidGrayDark)
+			if hex != "" {
+				c, _ := parseBoardHexColor(hex)
+				th.BgKind = "color"
+				th.BgColor = c
+				th.BgTop, th.BgMid, th.BgBottom = c, c, c
+				th.BgGlowA, th.BgGlowB = color.RGBA{}, color.RGBA{}
+			}
+			enforceBoardThemeContrast(&th)
+			bgMix := th.BgMid
+			if th.BgGlowA.A > 0 {
+				bgMix = lerp(bgMix, color.RGBA{th.BgGlowA.R, th.BgGlowA.G, th.BgGlowA.B, 255}, float64(th.BgGlowA.A)/255.0*0.65)
+			}
+			if cr := boardSliderBarContrast(th, bgMix); cr < 3.0 {
+				t.Errorf("%s CustomMidGrayDark bg=%q slider contrast=%.2f, want >=3.0", skin, hex, cr)
+			}
+		}
+	}
+
+	// Paper Glass heading subtitle over BgTop+BgGlowA AND brightness fill vs track contrast must pass.
+	paperGlass := resolveTecho5BoardTheme("techo5-glass", themes[themeIndex("Paper")])
+	enforceBoardThemeContrast(&paperGlass)
+	paperTopGlow := lerp(paperGlass.BgTop, color.RGBA{paperGlass.BgGlowA.R, paperGlass.BgGlowA.G, paperGlass.BgGlowA.B, 255}, float64(paperGlass.BgGlowA.A)/255.0*0.85)
+	if cr := boardContrastRatio(paperGlass.BgSub, paperTopGlow); cr < 4.5 {
+		t.Errorf("Paper Glass heading subtitle vs BgTop+GlowA contrast=%.2f, want >=4.5", cr)
+	}
+	checkSliderBar := func(label string, th boardTheme) {
+		bgMix := th.BgMid
+		if th.BgGlowA.A > 0 {
+			bgMix = lerp(bgMix, color.RGBA{th.BgGlowA.R, th.BgGlowA.G, th.BgGlowA.B, 255}, float64(th.BgGlowA.A)/255.0*0.65)
+		}
+		if cr := boardSliderBarContrast(th, bgMix); cr < 3.0 {
+			t.Errorf("%s slider fill vs track contrast=%.2f, want >=3.0", label, cr)
+		}
+	}
+	checkSliderBar("Paper Glass", paperGlass)
+	if paperGlass.CardAlpha != 0.76 {
+		t.Errorf("standard Paper Glass CardAlpha=%.2f, want 0.76 (frosted translucency preserved)", paperGlass.CardAlpha)
+	}
+
+	// Custom solid wallpapers across the entire luminance spectrum — including opposing polarity
+	// (#000000/#ffffff), mid-grays (#767676, #777777, #808080, #9e9e9e), every gray step, and
+	// saturated colors — must keep borderless headings (>=4.5:1), subtitles (>=4.5:1), cards,
+	// brightness sliders (>=3.0:1), and More-Info popups legible.
+	if err := config.Set().Screen().Themes("Walnut", "Paper", ""); err != nil {
+		t.Fatal(err)
+	}
+	stdWalnutGlass := resolveBoardTheme(dashdoc.ThemeConfig{ID: "techo5-glass"}, nil, true)
+	if stdWalnutGlass.CardAlpha != 0.64 {
+		t.Errorf("standard Walnut Glass CardAlpha=%.2f, want 0.64 (frosted translucency preserved)", stdWalnutGlass.CardAlpha)
+	}
+	for _, skin := range []string{"techo5", "techo5-glass"} {
+		walnutOnWhite := resolveBoardTheme(dashdoc.ThemeConfig{ID: skin, Background: "color", Color: "#ffffff"}, nil, true)
+		if cr := boardContrastRatio(walnutOnWhite.BgText, walnutOnWhite.BgMid); cr < 7.0 {
+			t.Errorf("%s Walnut on #ffffff heading contrast=%.2f, want >=7.0", skin, cr)
+		}
+		effW := walnutOnWhite.CardFill
+		if walnutOnWhite.Glass {
+			effW = lerp(walnutOnWhite.BgMid, walnutOnWhite.CardFill, walnutOnWhite.CardAlpha)
+		}
+		if cr := boardContrastRatio(walnutOnWhite.Sub, effW); cr < 4.5 {
+			t.Errorf("%s Walnut on #ffffff card Sub contrast=%.2f, want >=4.5", skin, cr)
+		}
+		checkSliderBar(skin+" Walnut on #ffffff", walnutOnWhite)
+		popCard := lerp(walnutOnWhite.CardFill, color.RGBA{0, 0, 0, 255}, 0.14)
+		popEff := popCard
+		if walnutOnWhite.Glass {
+			popEff = lerp(walnutOnWhite.BgMid, popCard, max(0.94, walnutOnWhite.CardAlpha))
+		}
+		if cr := boardContrastRatio(walnutOnWhite.Sub, popEff); cr < 4.5 {
+			t.Errorf("%s Walnut on #ffffff popup Sub contrast=%.2f, want >=4.5", skin, cr)
+		}
+
+		paperOnBlack := resolveBoardTheme(dashdoc.ThemeConfig{ID: skin, Mode: "light", Background: "color", Color: "#000000"}, nil, false)
+		if cr := boardContrastRatio(paperOnBlack.BgText, paperOnBlack.BgMid); cr < 7.0 {
+			t.Errorf("%s Paper on #000000 heading contrast=%.2f, want >=7.0", skin, cr)
+		}
+		checkSliderBar(skin+" Paper on #000000", paperOnBlack)
+	}
+
+	// Exhaustive grayscale (0..255) + saturated color custom wallpaper sweep for Walnut & Paper Glass.
+	sweepColors := make([]string, 0, 262)
+	for g := 0; g <= 255; g++ {
+		sweepColors = append(sweepColors, fmt.Sprintf("#%02x%02x%02x", g, g, g))
+	}
+	sweepColors = append(sweepColors, "#ff0000", "#00ff00", "#0000ff", "#ffff00", "#ff00ff", "#00ffff")
+	for _, hex := range sweepColors {
+		for _, tc := range []struct {
+			name string
+			cfg  dashdoc.ThemeConfig
+			dark bool
+		}{
+			{"Walnut Glass " + hex, dashdoc.ThemeConfig{ID: "techo5-glass", Background: "color", Color: hex}, true},
+			{"Paper Glass " + hex, dashdoc.ThemeConfig{ID: "techo5-glass", Mode: "light", Background: "color", Color: hex}, false},
+		} {
+			th := resolveBoardTheme(tc.cfg, nil, tc.dark)
+			if cr := boardContrastRatio(th.BgText, th.BgMid); cr < 4.5 {
+				t.Fatalf("%s BgText contrast=%.3f, want >=4.5", tc.name, cr)
+			}
+			if cr := boardContrastRatio(th.BgSub, th.BgMid); cr < 4.5 {
+				t.Fatalf("%s BgSub contrast=%.3f, want >=4.5", tc.name, cr)
+			}
+			eff := lerp(th.BgMid, th.CardFill, th.CardAlpha)
+			if cr := boardContrastRatio(th.Text, eff); cr < 7.0 {
+				t.Fatalf("%s Text vs effCard contrast=%.3f (CardAlpha=%.2f), want >=7.0", tc.name, cr, th.CardAlpha)
+			}
+			if cr := boardContrastRatio(th.Sub, eff); cr < 4.5 {
+				t.Fatalf("%s Sub vs effCard contrast=%.3f (CardAlpha=%.2f), want >=4.5", tc.name, cr, th.CardAlpha)
+			}
+			if cr := boardSliderBarContrast(th, th.BgMid); cr < 3.0 {
+				t.Fatalf("%s slider contrast=%.3f (CardAlpha=%.2f), want >=3.0", tc.name, cr, th.CardAlpha)
+			}
+		}
+	}
+
+	// Rendered-pixel regression test for borderless heading & subtitle contrast across real
+	// wallpaper gradients (Show 5 960x480 and Show 8 1280x800) on extreme custom palettes
+	// (#7f7f7f CustomMaxDark, #818181 CustomMinLight) and Paper Glass.
+	headingCard := boardCardItem{
+		Type: "heading",
+		Raw: map[string]any{
+			"type":     "heading",
+			"heading":  "Living Room",
+			"subtitle": "2 lights on",
+			"icon":     "mdi:sofa",
+		},
+	}
+	for _, tc := range []struct {
+		name string
+		dev  theme
+	}{
+		{"CustomMaxDark", preset("CustomMaxDark", 0x7f7f7f, 0xffbb55, 0xffffff, 0xdddddd, 0x7f7f7f)},
+		{"CustomMinLight", preset("CustomMinLight", 0x818181, 0x1e40af, 0x111111, 0x444444, 0x202020)},
+		{"Paper", themes[themeIndex("Paper")]},
+	} {
+		th := resolveTecho5BoardTheme("techo5-glass", tc.dev)
+		th.UIScale, th.TextScale = 1, 1
+		enforceBoardThemeContrast(&th)
+		for _, sz := range [][2]int{{960, 480}, {1280, 800}} {
+			w, h := sz[0], sz[1]
+			bg, _ := getBoardBackdrop(w, h, th)
+			// Verify every sampled pixel across the full wallpaper gradient (including radial glow
+			// peaks at 20%,18% and 82%,78%) achieves >=4.5:1 against both BgText and BgSub.
+			minTitleCR, minSubCR := 99.0, 99.0
+			for y := 0; y < h; y += 8 {
+				for x := 0; x < w; x += 16 {
+					px := bg.RGBAAt(x, y)
+					if cr := boardContrastRatio(th.BgText, px); cr < minTitleCR {
+						minTitleCR = cr
+					}
+					if cr := boardContrastRatio(th.BgSub, px); cr < minSubCR {
+						minSubCR = cr
+					}
+				}
+			}
+			if minTitleCR < 4.5 || minSubCR < 4.5 {
+				t.Errorf("techo5-glass/%s %dx%d rendered wallpaper min heading CR=(title %.2f, sub %.2f), want >=4.5", tc.name, w, h, minTitleCR, minSubCR)
+			}
+			// Render the actual heading card onto the wallpaper and verify ink pixels were drawn
+			// with >=4.5:1 contrast against the underlying wallpaper pixels.
+			area := image.Rect(0, 0, w, h)
+			dst := image.NewRGBA(area)
+			copy(dst.Pix, bg.Pix)
+			r := newRenderer(dst)
+			m := newBoardMetrics(area, th)
+			opts := boardRenderOpts{Now: time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)}
+			hb := image.Rect(m.sc(24), m.sc(24), w-m.sc(24), m.sc(92))
+			r.drawBoardHeading(hb, headingCard, m, th, opts)
+			peakTitleCR, peakSubCR := 0.0, 0.0
+			splitY := hb.Min.Y + m.sc(36)
+			for y := hb.Min.Y; y < hb.Max.Y; y++ {
+				for x := hb.Min.X; x < hb.Max.X; x++ {
+					fgPx := dst.RGBAAt(x, y)
+					bgPx := bg.RGBAAt(x, y)
+					if fgPx == bgPx {
+						continue
+					}
+					cr := boardContrastRatio(fgPx, bgPx)
+					if y < splitY {
+						if cr > peakTitleCR {
+							peakTitleCR = cr
+						}
+					} else if cr > peakSubCR {
+						peakSubCR = cr
+					}
+				}
+			}
+			if peakTitleCR < 4.5 || peakSubCR < 4.5 {
+				t.Errorf("techo5-glass/%s %dx%d rendered heading glyph peak CR=(title %.2f, sub %.2f), want >=4.5", tc.name, w, h, peakTitleCR, peakSubCR)
+			}
+		}
+	}
+
+	// Graphite has a white accent (#ffffff); boardOnColor MUST choose dark ink.
+	gTh := resolveTecho5BoardTheme("techo5", themes[themeIndex("Graphite")])
+	if fg := boardOnColor(gTh.Accent); fg.R > 40 {
+		t.Fatalf("Graphite accent foreground = %v, want dark ink", fg)
+	}
+
+	// 2. Switching device theme between two dark presets (Walnut -> Ocean) MUST change paletteSig,
+	// backdropKey, and rendered pixels (no stale cache reuse!).
+	if err := config.Set().Screen().Theme("Walnut"); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Set().Screen().ThemeFor(true, "Paper"); err != nil {
+		t.Fatal(err)
+	}
+	thWalnut := resolveBoardTheme(dashdoc.ThemeConfig{ID: "techo5-glass"}, nil, boardSystemDark())
+	if err := config.Set().Screen().Theme("Ocean"); err != nil {
+		t.Fatal(err)
+	}
+	thOcean := resolveBoardTheme(dashdoc.ThemeConfig{ID: "techo5-glass"}, nil, boardSystemDark())
+	if thWalnut.paletteSig() == thOcean.paletteSig() {
+		t.Fatal("Walnut and Ocean produced identical paletteSig")
+	}
+	if thWalnut.backdropKey(1280, 800) == thOcean.backdropKey(1280, 800) {
+		t.Fatal("Walnut and Ocean produced identical backdropKey")
+	}
+
+	// 3. Explicit Light override (Studio toggle or theme.mode="light") resolves the configured Light
+	// TECHO5 theme (Paper) even while device is currently in dark Ocean mode.
+	wantLight := false
+	thPaper := resolveBoardTheme(dashdoc.ThemeConfig{ID: "techo5-glass"}, &wantLight, boardSystemDark())
+	if thPaper.Dark {
+		t.Fatal("expected light override to produce light boardTheme")
+	}
+	paperP := palette.Named("Paper")
+	wantPaperMid := rgb(paperP.Ground)
+	if thPaper.BgMid != wantPaperMid {
+		t.Fatalf("light override BgMid = %v, want Paper ground %v", thPaper.BgMid, wantPaperMid)
+	}
+	thModeLight := resolveBoardTheme(dashdoc.ThemeConfig{ID: "techo5", Mode: "light"}, nil, true)
+	if thModeLight.Dark || thModeLight.BgTop != wantPaperMid {
+		t.Fatalf("theme.mode=light resolved dark=%v bg=%v, want light Paper %v", thModeLight.Dark, thModeLight.BgTop, wantPaperMid)
 	}
 }

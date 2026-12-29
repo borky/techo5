@@ -151,6 +151,8 @@ func SettingsFor(doc *Doc, target Selection) (*SettingsPanel, error) {
 				{Key: "theme.id", Label: "Skin", Kind: "select", Value: th.ID, Options: []SettingOption{
 					{Value: "default", Label: "Default"},
 					{Value: "glass", Label: "Glass"},
+					{Value: "techo5", Label: "TECHO5 Theme"},
+					{Value: "techo5-glass", Label: "TECHO5 Glass"},
 				}},
 				{Key: "theme.mode", Label: "Color mode", Kind: "select", Value: th.Mode, Options: []SettingOption{
 					{Value: "", Label: "Auto"},

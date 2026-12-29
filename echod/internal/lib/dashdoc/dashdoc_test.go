@@ -377,3 +377,48 @@ func TestLargeInt64NilSliceRevAndSlugValidation(t *testing.T) {
 		t.Fatalf("first climate sensor entity = %q, want sensor.office_temperature (not dew point)", firstTemp)
 	}
 }
+
+func TestDashboardSettingsIncludesTecho5Skins(t *testing.T) {
+	doc, err := FromMap(map[string]any{
+		"schema": 1,
+		"id":     "skin-test",
+		"path":   "skin-test",
+		"title":  "Skin Test",
+		"views":  []any{map[string]any{"path": "main", "title": "Main", "sections": []any{}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	panel, err := SettingsFor(doc, Selection{Kind: "dashboard"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var skinRow *SettingRow
+	for i := range panel.Rows {
+		if panel.Rows[i].Key == "theme.id" {
+			skinRow = &panel.Rows[i]
+			break
+		}
+	}
+	if skinRow == nil {
+		t.Fatal("theme.id row missing from dashboard settings")
+	}
+	got := map[string]bool{}
+	for _, opt := range skinRow.Options {
+		got[opt.Value] = true
+	}
+	for _, want := range []string{"default", "glass", "techo5", "techo5-glass"} {
+		if !got[want] {
+			t.Errorf("theme.id missing skin option %q (options=%+v)", want, skinRow.Options)
+		}
+	}
+	for _, id := range []string{"techo5", "techo5-glass"} {
+		updated, err := ApplySetting(doc, Selection{Kind: "dashboard"}, "theme.id", id)
+		if err != nil {
+			t.Fatalf("ApplySetting theme.id=%q: %v", id, err)
+		}
+		if updated.Theme().ID != id {
+			t.Fatalf("Theme().ID = %q, want %q", updated.Theme().ID, id)
+		}
+	}
+}

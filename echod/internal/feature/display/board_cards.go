@@ -263,7 +263,7 @@ func (r *paint) renderBoard(doc *dashdoc.Doc, viewPath string, area image.Rectan
 	popupLive := opts.Faces == nil && !opts.FGOnly && !opts.OnlyDocks && !opts.ZonesOnly && !opts.EditMode && boardPopupVisible(opts.Now)
 	popupBgKey := ""
 	if popupLive && doc != nil {
-		popupBgKey = fmt.Sprintf("%s|%s|%s|%d|%dx%d|%t|%s", doc.ID(), doc.Rev(), plan.ViewPath, opts.Scroll, area.Dx(), area.Dy(), th.Dark, opts.Now.Format("1504"))
+		popupBgKey = fmt.Sprintf("%s|%s|%s|%d|%dx%d|%t|%s|%s", doc.ID(), doc.Rev(), plan.ViewPath, opts.Scroll, area.Dx(), area.Dy(), th.Dark, th.paletteSig(), opts.Now.Format("1504"))
 		if boardPopupUseCachedBackdrop(popupBgKey, r.dst) {
 			r.drawBoardPopup(plan.Area, blurred, th, m, opts)
 			return plan, nil
@@ -623,24 +623,36 @@ func (r *paint) drawBoardHeading(b image.Rectangle, item boardCardItem, m boardM
 	if sub != "" {
 		titleBand = image.Rect(b.Min.X, b.Min.Y+m.sc(2), b.Max.X, min(b.Max.Y, b.Min.Y+m.sc(36)))
 	}
+	headText := th.BgText
+	if headText.A == 0 {
+		headText = th.Text
+	}
+	headSub := th.BgSub
+	if headSub.A == 0 {
+		headSub = th.Sub
+	}
+	headAccent := th.Accent
+	for _, bg := range []color.RGBA{th.BgTop, th.BgMid, th.BgBottom} {
+		headAccent = boardEnsureContrast(headAccent, bg, 3.2, headText)
+	}
 	if icon != "" {
 		icBox := image.Rect(x, titleBand.Min.Y, x+m.sc(28), titleBand.Max.Y)
-		r.boardIconInPx(opts, trimMDI(icon), icBox, m.sc(26), th.Accent)
+		r.boardIconInPx(opts, trimMDI(icon), icBox, m.sc(26), headAccent)
 		x += m.sc(34)
 	}
 	headFace := r.boardTextFace(opts, true, m.fontPx(26))
 	subFace := r.boardTextFace(opts, false, m.fontPx(16))
 	if sub == "" {
 		if headFace != nil {
-			r.text(headFace, r.fit(headFace, title, b.Max.X-x-pad), x, textBaselineCenter(headFace, titleBand.Min.Y, titleBand.Max.Y), th.Text)
+			r.text(headFace, r.fit(headFace, title, b.Max.X-x-pad), x, textBaselineCenter(headFace, titleBand.Min.Y, titleBand.Max.Y), headText)
 		}
 		return
 	}
 	if headFace != nil {
-		r.text(headFace, r.fit(headFace, title, b.Max.X-x-pad), x, textBaselineCenter(headFace, titleBand.Min.Y, titleBand.Max.Y), th.Text)
+		r.text(headFace, r.fit(headFace, title, b.Max.X-x-pad), x, textBaselineCenter(headFace, titleBand.Min.Y, titleBand.Max.Y), headText)
 	}
 	if subFace != nil {
-		r.text(subFace, r.fit(subFace, sub, b.Max.X-x-pad), x, textBaselineCenter(subFace, titleBand.Max.Y+m.sc(2), b.Max.Y-m.sc(2)), th.Sub)
+		r.text(subFace, r.fit(subFace, sub, b.Max.X-x-pad), x, textBaselineCenter(subFace, titleBand.Max.Y+m.sc(2), b.Max.Y-m.sc(2)), headSub)
 	}
 }
 
@@ -1594,7 +1606,7 @@ func (r *paint) drawBoardMiniMedia(b image.Rectangle, item boardCardItem, m boar
 			if unavail {
 				bg, a, fg = th.Sub, 0.14, th.Sub
 			} else {
-				bg, a, fg = th.Accent, 0.88, color.RGBA{255, 255, 255, 255}
+				bg, a, fg = th.Accent, 0.88, boardOnColor(th.Accent)
 			}
 		} else if unavail {
 			bg, a, fg = th.Sub, 0.10, th.Sub
@@ -2014,7 +2026,8 @@ func (r *paint) drawBoardUnknown(b image.Rectangle, item boardCardItem, m boardM
 
 func (r *paint) drawCapsuleBar(bar image.Rectangle, frac float64, accent color.RGBA, th boardTheme) {
 	rad := float64(bar.Dy()) / 2
-	r.roundBlend(bar, rad, th.Sub, 0.22)
+	trackCol, trackAlpha := boardSliderTrackStyle(th)
+	r.roundBlend(bar, rad, trackCol, trackAlpha)
 	fw := int(math.Round(float64(bar.Dx()) * clamp01(frac)))
 	if fw >= bar.Dy() {
 		fill := image.Rect(bar.Min.X, bar.Min.Y, bar.Min.X+fw, bar.Max.Y)
@@ -2475,8 +2488,16 @@ func (r *paint) drawSelectedToolbarCapsule(tb floatingToolbarSpec, opts boardRen
 		fg = color.RGBA{20, 27, 42, 255}
 		destr = color.RGBA{198, 40, 40, 255}
 	}
+	strokeCol := color.RGBA{255, 255, 255, 255}
+	if th.SkinID == "techo5" || th.SkinID == "techo5-glass" {
+		bg = th.CardFill
+		fg = th.Text
+		if !th.Dark {
+			strokeCol = th.RimDark
+		}
+	}
 	r.roundBlend(tb.capsule, rad, bg, 0.97)
-	r.roundStroke(tb.capsule, rad, 1, color.RGBA{255, 255, 255, 255})
+	r.roundStroke(tb.capsule, rad, 1, strokeCol)
 
 	face := r.boardTextFace(opts, true, m.fontPx(13))
 	icPx := m.sc(20)
@@ -2538,7 +2559,7 @@ func (r *paint) drawBoardDragOverlay(plan *boardPlan, src *dashdoc.CardRect, pt 
 		shExp := int(math.Round(float64(m.sc(4)) * lift))
 		r.roundBlend(ghost.Add(image.Pt(0, shOff)).Inset(-shExp), rad+float64(shExp), color.RGBA{0, 0, 0, 255}, 0.34*lift)
 		r.roundBlend(ghost, rad, th.Accent, 0.94)
-		fg := color.RGBA{255, 255, 255, 255}
+		fg := boardOnColor(th.Accent)
 		if face != nil {
 			txt := r.fit(face, lbl, ghost.Dx()-icPx-m.sc(20))
 			tot := icPx + m.sc(6) + r.width(face, txt)
@@ -2622,6 +2643,10 @@ func (r *paint) drawBoardEditBar(plan *boardPlan, opts boardRenderOpts, th board
 		fg = color.RGBA{20, 27, 42, 255}
 		dangerCol = color.RGBA{198, 40, 40, 255}
 	}
+	if th.SkinID == "techo5" || th.SkinID == "techo5-glass" {
+		panelBg = th.DockFill
+		fg = th.Text
+	}
 	r.roundBlend(dock, dockRad, panelBg, 0.96)
 	r.drawSoftOutline(dock, th.Sub, 0.25)
 
@@ -2632,7 +2657,7 @@ func (r *paint) drawBoardEditBar(plan *boardPlan, opts boardRenderOpts, th board
 		bgCol, bgA, col := th.Sub, 0.14, fg
 		switch {
 		case bt.primary:
-			bgCol, bgA, col = th.Accent, 0.95, color.RGBA{255, 255, 255, 255}
+			bgCol, bgA, col = th.Accent, 0.95, boardOnColor(th.Accent)
 		case bt.danger:
 			bgCol, bgA, col = dangerCol, 0.16, dangerCol
 		case bt.disabled:

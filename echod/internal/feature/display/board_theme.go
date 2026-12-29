@@ -24,43 +24,54 @@ import (
 
 // boardTheme is an immutable resolved visual theme for local dashboards (never touches global skinPack).
 type boardTheme struct {
-	SkinID      string
-	Dark        bool
-	Glass       bool
-	BgTop       color.RGBA
-	BgMid       color.RGBA
-	BgBottom    color.RGBA
-	BgGlowA     color.RGBA
-	BgGlowB     color.RGBA
-	BgKind      string // "" | "color" | "image" | "url"
-	BgColor     color.RGBA
-	BgImage     string
-	CardFill    color.RGBA
-	CardFillBot color.RGBA
-	CardAlpha   float64
-	DockFill    color.RGBA
-	Text        color.RGBA
-	Sub         color.RGBA
-	Accent      color.RGBA
-	Active      color.RGBA
-	RimLight    color.RGBA
-	RimDark     color.RGBA
-	ShadowAlpha float64
-	CornerRad   float64
-	UIScale     float64
-	TextScale   float64
+	SkinID           string
+	Dark             bool
+	Glass            bool
+	BgTop            color.RGBA
+	BgMid            color.RGBA
+	BgBottom         color.RGBA
+	BgGlowA          color.RGBA
+	BgGlowB          color.RGBA
+	BgKind           string // "" | "color" | "image" | "url"
+	BgColor          color.RGBA
+	BgImage          string
+	CardFill         color.RGBA
+	CardFillBot      color.RGBA
+	CardAlpha        float64
+	DockFill         color.RGBA
+	Text             color.RGBA
+	Sub              color.RGBA
+	BgText           color.RGBA // foreground for surface-less headings directly on wallpaper
+	BgSub            color.RGBA // secondary text for surface-less headings directly on wallpaper
+	SliderTrack      color.RGBA // optional override for capsule slider empty tracks (A==0 uses Sub)
+	SliderTrackAlpha float64    // optional override for capsule slider track alpha (0 uses 0.16/0.14)
+	Accent           color.RGBA
+	Active           color.RGBA
+	RimLight         color.RGBA
+	RimDark          color.RGBA
+	ShadowAlpha      float64
+	CornerRad        float64
+	UIScale          float64
+	TextScale        float64
 }
 
 func resolveBoardTheme(tc dashdoc.ThemeConfig, darkOverride *bool, systemDark bool) boardTheme {
 	isDark := systemDark
+	var explicitDark *bool
 	switch tc.Mode {
 	case "dark":
 		isDark = true
+		v := true
+		explicitDark = &v
 	case "light":
 		isDark = false
+		v := false
+		explicitDark = &v
 	}
 	if darkOverride != nil {
 		isDark = *darkOverride
+		v := *darkOverride
+		explicitDark = &v
 	}
 	skin := tc.ID
 	if skin == "" {
@@ -79,6 +90,8 @@ func resolveBoardTheme(tc dashdoc.ThemeConfig, darkOverride *bool, systemDark bo
 
 	var th boardTheme
 	switch {
+	case skin == "techo5" || skin == "techo5-glass":
+		th = resolveTecho5BoardTheme(skin, boardDeviceTheme(explicitDark))
 	case skin == "glass" && isDark:
 		th = boardTheme{
 			SkinID:      "glass",
@@ -171,21 +184,526 @@ func resolveBoardTheme(tc dashdoc.ThemeConfig, darkOverride *bool, systemDark bo
 
 	th.BgKind = tc.Background
 	th.BgImage = tc.Image
+	customSolidBg := false
 	if tc.Background == "color" {
 		if c, ok := parseBoardHexColor(tc.Color); ok {
 			th.BgColor = c
 			th.BgTop, th.BgMid, th.BgBottom = c, c, c
 			th.BgGlowA, th.BgGlowB = color.RGBA{}, color.RGBA{}
+			customSolidBg = true
 		}
+	}
+	th.BgText = th.Text
+	th.BgSub = th.Sub
+	if customSolidBg {
+		// Protect surface-less headings/labels drawn directly over a custom solid wallpaper.
+		bgFallback := boardOnColor(th.BgMid)
+		th.BgText = boardEnsureContrast(th.Text, th.BgMid, 7.0, bgFallback)
+		th.BgSub = boardEnsureContrast(th.Sub, th.BgMid, 4.6, th.BgText)
+	}
+	if th.SkinID == "techo5" || th.SkinID == "techo5-glass" || (customSolidBg && th.Glass) {
+		enforceBoardThemeContrast(&th)
 	}
 	th.UIScale = uiScale
 	th.TextScale = textScale
 	return th
 }
 
+func themeIsDark(t theme) bool {
+	g := t.colors[roleGround]
+	return int(g.R)*299+int(g.G)*587+int(g.B)*114 <= 128*1000
+}
+
+func resolveTecho5BoardTheme(skin string, dev theme) boardTheme {
+	ground := dev.colors[roleGround]
+	accent := dev.colors[roleAccent]
+	text := dev.colors[roleText]
+	dim := dev.colors[roleDim]
+	rules := dev.colors[roleRules]
+	isDark := themeIsDark(dev)
+	glass := skin == "techo5-glass"
+	white := color.RGBA{255, 255, 255, 255}
+	black := color.RGBA{0, 0, 0, 255}
+
+	// Clamp custom Rules luminance when building card/dock surfaces so an unusual custom palette
+	// (e.g. a dark Ground paired with a pale Rules color) never flips dark cards light.
+	surfRules := rules
+	if isDark && boardRelLum(surfRules) > 0.16 {
+		surfRules = lerp(ground, white, 0.14)
+	} else if !isDark && boardRelLum(surfRules) < 0.45 {
+		surfRules = lerp(ground, black, 0.12)
+	}
+	// Guard card/dock surface luminance on extreme custom palettes (e.g. Ground #303030 + Rules
+	// #606060, or Ground #7f7f7f) so dark cards stay dark enough for 7:1 text and 3:1 sliders
+	// while leaving all 13 built-in presets (dark <= 0.025, light >= 0.85) untouched.
+	clampSurfLum := func(c color.RGBA) color.RGBA {
+		if isDark && boardRelLum(c) > 0.06 {
+			for step := 1; step <= 20; step++ {
+				cand := lerp(c, black, float64(step)*0.05)
+				if boardRelLum(cand) <= 0.06 {
+					return cand
+				}
+			}
+			return black
+		}
+		if !isDark && boardRelLum(c) < 0.60 {
+			for step := 1; step <= 20; step++ {
+				cand := lerp(c, white, float64(step)*0.05)
+				if boardRelLum(cand) >= 0.60 {
+					return cand
+				}
+			}
+			return white
+		}
+		return c
+	}
+
+	var th boardTheme
+	if glass {
+		if isDark {
+			bgTop := lerp(ground, black, 0.22)
+			bgMid := lerp(ground, surfRules, 0.58)
+			bgBot := lerp(ground, black, 0.14)
+			glowA := lerp(accent, surfRules, 0.30)
+			glowA.A = 68
+			glowB := lerp(surfRules, accent, 0.42)
+			glowB.A = 56
+			cardFill := lerp(ground, surfRules, 0.72)
+			cardBot := lerp(ground, surfRules, 0.46)
+			dockFill := lerp(ground, surfRules, 0.56)
+			rimLight := lerp(text, white, 0.45)
+			rimLight.A = 88
+			rimDark := text
+			rimDark.A = 22
+			th = boardTheme{
+				SkinID:      "techo5-glass",
+				Dark:        true,
+				Glass:       true,
+				BgTop:       bgTop,
+				BgMid:       bgMid,
+				BgBottom:    bgBot,
+				BgGlowA:     glowA,
+				BgGlowB:     glowB,
+				CardFill:    cardFill,
+				CardFillBot: cardBot,
+				CardAlpha:   0.64,
+				DockFill:    dockFill,
+				Text:        text,
+				Sub:         dim,
+				Accent:      accent,
+				Active:      accent,
+				RimLight:    rimLight,
+				RimDark:     rimDark,
+				ShadowAlpha: 0.26,
+				CornerRad:   20,
+			}
+		} else {
+			bgTop := lerp(ground, surfRules, 0.40)
+			bgMid := ground
+			bgBot := lerp(ground, surfRules, 0.24)
+			glowA := lerp(accent, white, 0.46)
+			glowA.A = 66
+			glowB := lerp(surfRules, accent, 0.26)
+			glowB.A = 60
+			cardFill := lerp(ground, white, 0.86)
+			cardBot := lerp(ground, white, 0.66)
+			dockFill := lerp(ground, white, 0.88)
+			rimDark := surfRules
+			rimDark.A = 148
+			th = boardTheme{
+				SkinID:      "techo5-glass",
+				Dark:        false,
+				Glass:       true,
+				BgTop:       bgTop,
+				BgMid:       bgMid,
+				BgBottom:    bgBot,
+				BgGlowA:     glowA,
+				BgGlowB:     glowB,
+				CardFill:    cardFill,
+				CardFillBot: cardBot,
+				CardAlpha:   0.76,
+				DockFill:    dockFill,
+				Text:        text,
+				Sub:         dim,
+				Accent:      accent,
+				Active:      accent,
+				RimLight:    color.RGBA{255, 255, 255, 195},
+				RimDark:     rimDark,
+				ShadowAlpha: 0.10,
+				CornerRad:   20,
+			}
+		}
+	} else {
+		if isDark {
+			cardFill := lerp(ground, surfRules, 0.58)
+			cardBot := lerp(ground, surfRules, 0.44)
+			dockFill := lerp(ground, surfRules, 0.38)
+			rimLight := lerp(surfRules, text, 0.28)
+			rimLight.A = 96
+			rimDark := lerp(ground, surfRules, 0.55)
+			rimDark.A = 140
+			th = boardTheme{
+				SkinID:      "techo5",
+				Dark:        true,
+				Glass:       false,
+				BgTop:       ground,
+				BgMid:       ground,
+				BgBottom:    ground,
+				CardFill:    cardFill,
+				CardFillBot: cardBot,
+				CardAlpha:   1.0,
+				DockFill:    dockFill,
+				Text:        text,
+				Sub:         dim,
+				Accent:      accent,
+				Active:      accent,
+				RimLight:    rimLight,
+				RimDark:     rimDark,
+				ShadowAlpha: 0.20,
+				CornerRad:   16,
+			}
+		} else {
+			cardFill := lerp(ground, white, 0.66)
+			cardBot := lerp(ground, white, 0.48)
+			dockFill := lerp(ground, white, 0.74)
+			th = boardTheme{
+				SkinID:      "techo5",
+				Dark:        false,
+				Glass:       false,
+				BgTop:       ground,
+				BgMid:       ground,
+				BgBottom:    ground,
+				CardFill:    cardFill,
+				CardFillBot: cardBot,
+				CardAlpha:   1.0,
+				DockFill:    dockFill,
+				Text:        text,
+				Sub:         dim,
+				Accent:      accent,
+				Active:      accent,
+				RimLight:    lerp(surfRules, white, 0.35),
+				RimDark:     surfRules,
+				ShadowAlpha: 0.08,
+				CornerRad:   16,
+			}
+		}
+	}
+	th.CardFill = clampSurfLum(th.CardFill)
+	th.CardFillBot = clampSurfLum(th.CardFillBot)
+	th.DockFill = clampSurfLum(th.DockFill)
+	return th
+}
+
+// boardSliderTrackStyle returns the capsule slider empty-track color and alpha shared by CPU
+// drawCapsuleBar, GPU appendBoardSliderSet0Quads, and contrast verification.
+func boardSliderTrackStyle(th boardTheme) (color.RGBA, float64) {
+	col := th.Sub
+	if th.SliderTrack.A > 0 {
+		col = th.SliderTrack
+	}
+	alpha := 0.16
+	if !th.Dark {
+		alpha = 0.14
+	}
+	if th.SliderTrackAlpha > 0 {
+		alpha = th.SliderTrackAlpha
+	}
+	return col, alpha
+}
+
+// boardSliderBarContrast computes the minimum rendered brightness-bar fill-vs-track contrast
+// across the vertical gradient (top and bottom shaded fill) of an active light card, matching
+// drawBoardSurface and appendBoardSliderSet0Quads.
+func boardSliderBarContrast(th boardTheme, bgMix color.RGBA) float64 {
+	lightCol := boardDomainColor("light.x", "", th)
+	topFill := lerp(th.CardFill, lightCol, boardActiveTint(th))
+	shade := float64(boardBotShadeScale(th))
+	botFill := color.RGBA{
+		R: uint8(math.Round(float64(topFill.R) * shade)),
+		G: uint8(math.Round(float64(topFill.G) * shade)),
+		B: uint8(math.Round(float64(topFill.B) * shade)),
+		A: 255,
+	}
+	trackCol, trackAlpha := boardSliderTrackStyle(th)
+	minCR := 99.0
+	for _, fillBase := range []color.RGBA{topFill, botFill} {
+		surf := fillBase
+		if th.Glass {
+			surf = lerp(bgMix, fillBase, th.CardAlpha)
+		}
+		track := lerp(surf, trackCol, trackAlpha)
+		fill := lerp(track, lightCol, 0.88)
+		if cr := boardContrastRatio(fill, track); cr < minCR {
+			minCR = cr
+		}
+	}
+	return minCR
+}
+
+// enforceBoardThemeContrast verifies Text, Sub, Accent, CardAlpha, and active/composited surfaces
+// after any custom background override so titles (>=7:1), subtitles (>=4.5:1 even on active-tinted
+// switches/lights and frosted glass), brightness sliders (>=3.0:1), and active navigation pills
+// remain legible on rendered pixels across all presets and custom wallpapers.
+func enforceBoardThemeContrast(th *boardTheme) {
+	white := color.RGBA{255, 255, 255, 255}
+	black := color.RGBA{0, 0, 0, 255}
+	darkInk := color.RGBA{18, 22, 30, 255}
+	bgSamples := func() []color.RGBA {
+		topGlow := th.BgTop
+		midGlow := th.BgMid
+		botGlow := th.BgBottom
+		if th.BgGlowA.A > 0 {
+			ga := color.RGBA{th.BgGlowA.R, th.BgGlowA.G, th.BgGlowA.B, 255}
+			a := float64(th.BgGlowA.A) / 255.0
+			topGlow = lerp(topGlow, ga, a)
+			midGlow = lerp(midGlow, ga, a)
+		}
+		if th.BgGlowB.A > 0 {
+			gb := color.RGBA{th.BgGlowB.R, th.BgGlowB.G, th.BgGlowB.B, 255}
+			b := float64(th.BgGlowB.A) / 255.0
+			botGlow = lerp(botGlow, gb, b)
+		}
+		return []color.RGBA{th.BgTop, th.BgMid, th.BgBottom, topGlow, midGlow, botGlow}
+	}
+	minCR := func(fg color.RGBA, bgs []color.RGBA) float64 {
+		m := 99.0
+		for _, bg := range bgs {
+			if cr := boardContrastRatio(fg, bg); cr < m {
+				m = cr
+			}
+		}
+		return m
+	}
+
+	if th.BgKind != "color" {
+		// If an extreme custom palette's gradient/glow spans across the WCAG midpoint (e.g.
+		// CustomMaxDark #7f7f7f where BgTop is dark and BgMid is light), no single ink color can
+		// reach 4.5:1 everywhere. Gently deepen dark wallpapers or brighten light wallpapers until
+		// at least one natural ink reaches >= 4.8:1 across every stop and radial glow peak. All 13
+		// built-in presets exceed 10:1 and exit on step 0 without changing a single pixel.
+		for step := 0; step < 24; step++ {
+			bgs := bgSamples()
+			if max(minCR(white, bgs), minCR(black, bgs)) >= 4.8 {
+				break
+			}
+			target := black
+			if !th.Dark {
+				target = white
+			}
+			th.BgTop = lerp(th.BgTop, target, 0.08)
+			th.BgMid = lerp(th.BgMid, target, 0.08)
+			th.BgBottom = lerp(th.BgBottom, target, 0.08)
+			if th.BgGlowA.A > 0 {
+				g := lerp(color.RGBA{th.BgGlowA.R, th.BgGlowA.G, th.BgGlowA.B, 255}, target, 0.12)
+				th.BgGlowA = color.RGBA{g.R, g.G, g.B, th.BgGlowA.A}
+			}
+			if th.BgGlowB.A > 0 {
+				g := lerp(color.RGBA{th.BgGlowB.R, th.BgGlowB.G, th.BgGlowB.B, 255}, target, 0.12)
+				th.BgGlowB = color.RGBA{g.R, g.G, g.B, th.BgGlowB.A}
+			}
+		}
+	}
+
+	bgMix := th.BgMid
+	if th.BgGlowA.A > 0 {
+		bgMix = lerp(bgMix, color.RGBA{th.BgGlowA.R, th.BgGlowA.G, th.BgGlowA.B, 255}, float64(th.BgGlowA.A)/255.0*0.65)
+	}
+	baseText, baseSub, baseAccent, baseActive := th.Text, th.Sub, th.Accent, th.Active
+	for {
+		th.Text, th.Sub, th.Accent, th.Active = baseText, baseSub, baseAccent, baseActive
+		th.SliderTrack, th.SliderTrackAlpha = color.RGBA{}, 0
+		effCard := th.CardFill
+		effDock := th.DockFill
+		if th.Glass {
+			effCard = lerp(bgMix, th.CardFill, th.CardAlpha)
+			effDock = lerp(bgMix, th.DockFill, th.CardAlpha)
+		}
+		// Derive fallback ink from actual composited card luminance so fallback itself always passes.
+		fallbackText := boardOnColor(effCard)
+		if boardContrastRatio(fallbackText, th.CardFill) < 7.0 {
+			if boardContrastRatio(color.RGBA{255, 255, 255, 255}, effCard) >= boardContrastRatio(color.RGBA{0, 0, 0, 255}, effCard) {
+				fallbackText = color.RGBA{255, 255, 255, 255}
+			} else {
+				fallbackText = color.RGBA{0, 0, 0, 255}
+			}
+		}
+		th.Text = boardEnsureContrast(th.Text, th.CardFill, 7.0, fallbackText)
+		th.Text = boardEnsureContrast(th.Text, effCard, 7.0, fallbackText)
+
+		th.Accent = boardEnsureContrast(th.Accent, th.CardFill, 3.2, th.Text)
+		if th.SkinID == "techo5" || th.SkinID == "techo5-glass" {
+			th.Active = th.Accent
+		}
+
+		tint := boardActiveTint(*th)
+		activeSurf := func(c color.RGBA) color.RGBA {
+			tinted := lerp(th.CardFill, c, tint)
+			if th.Glass {
+				return lerp(bgMix, tinted, th.CardAlpha)
+			}
+			return tinted
+		}
+		activeSwitch := activeSurf(color.RGBA{34, 197, 94, 255})
+		activeLight := activeSurf(boardDomainColor("light.x", "", *th))
+		activeTheme := activeSurf(th.Active)
+		activeNavDock := lerp(effDock, th.Accent, 0.28)
+		activeNavCard := lerp(effCard, th.Accent, 0.28)
+
+		th.Text = boardEnsureContrast(th.Text, activeNavDock, 4.8, fallbackText)
+		th.Text = boardEnsureContrast(th.Text, activeNavCard, 4.8, fallbackText)
+
+		th.Sub = boardEnsureContrast(th.Sub, th.CardFill, 4.6, th.Text)
+		th.Sub = boardEnsureContrast(th.Sub, effCard, 4.6, th.Text)
+		th.Sub = boardEnsureContrast(th.Sub, activeSwitch, 4.6, th.Text)
+		th.Sub = boardEnsureContrast(th.Sub, lerp(effCard, color.RGBA{34, 197, 94, 255}, tint), 4.6, th.Text)
+		th.Sub = boardEnsureContrast(th.Sub, activeLight, 4.6, th.Text)
+		th.Sub = boardEnsureContrast(th.Sub, activeTheme, 4.6, th.Text)
+
+		if !th.Glass || th.CardAlpha >= 0.98 {
+			break
+		}
+		// Step up glass card opacity only as far as needed so any custom wallpaper (including
+		// mid-grays like #9e9e9e and opposing-polarity #000000/#ffffff) preserves card text,
+		// active-tile subtitles, and brightness slider contrast without dulling standard presets.
+		if boardContrastRatio(th.Text, effCard) >= 7.0 &&
+			boardContrastRatio(th.Sub, effCard) >= 4.6 &&
+			boardContrastRatio(th.Sub, activeSwitch) >= 4.6 &&
+			boardContrastRatio(th.Sub, activeLight) >= 4.6 &&
+			boardSliderBarContrast(*th, bgMix) >= 3.2 {
+			break
+		}
+		th.CardAlpha = math.Min(0.98, math.Round((th.CardAlpha+0.02)*100)/100)
+	}
+
+	// Fallback for flat skins or extreme custom palettes where CardAlpha alone cannot lift
+	// brightness-bar fill-vs-track contrast above WCAG 3.0:1 (even over a radial glow peak):
+	// darken (dark skins) or brighten (light skins) the empty slider track.
+	bgPeak := bgMix
+	if th.BgGlowA.A > 0 {
+		bgPeak = lerp(th.BgMid, color.RGBA{th.BgGlowA.R, th.BgGlowA.G, th.BgGlowA.B, 255}, float64(th.BgGlowA.A)/255.0*0.90)
+	}
+	sliderMin := func() float64 {
+		return min(boardSliderBarContrast(*th, bgMix), boardSliderBarContrast(*th, bgPeak))
+	}
+	if sliderMin() < 3.15 {
+		if th.Dark {
+			th.SliderTrack = color.RGBA{0, 0, 0, 255}
+		} else {
+			th.SliderTrack = color.RGBA{255, 255, 255, 255}
+		}
+		for a := 0.24; a <= 0.85; a += 0.06 {
+			th.SliderTrackAlpha = math.Round(a*100) / 100
+			if sliderMin() >= 3.25 {
+				break
+			}
+		}
+	}
+
+	if th.BgKind != "color" {
+		// Check borderless headings/subtitles against all wallpaper gradient stops and radial glow
+		// peaks, choosing fallback ink by worst-case contrast across the entire gradient.
+		bgs := bgSamples()
+		crDark := minCR(darkInk, bgs)
+		crWhite := minCR(white, bgs)
+		crBlack := minCR(black, bgs)
+		bgFallback := white
+		switch {
+		case crDark >= crWhite && crDark >= 4.6:
+			bgFallback = darkInk
+		case crWhite >= crDark && crWhite >= 4.6:
+			bgFallback = white
+		case crBlack >= crWhite:
+			bgFallback = black
+		default:
+			bgFallback = white
+		}
+		th.BgText = th.Text
+		th.BgSub = th.Sub
+		for _, bg := range bgs {
+			th.BgText = boardEnsureContrast(th.BgText, bg, 7.0, bgFallback)
+		}
+		for _, bg := range bgs {
+			th.BgSub = boardEnsureContrast(th.BgSub, bg, 4.6, th.BgText)
+		}
+	}
+}
+
+func boardRelLum(c color.RGBA) float64 {
+	lin := func(u uint8) float64 {
+		v := float64(u) / 255.0
+		if v <= 0.03928 {
+			return v / 12.92
+		}
+		return math.Pow((v+0.055)/1.055, 2.4)
+	}
+	return 0.2126*lin(c.R) + 0.7152*lin(c.G) + 0.0722*lin(c.B)
+}
+
+func boardContrastRatio(a, b color.RGBA) float64 {
+	l1, l2 := boardRelLum(a), boardRelLum(b)
+	if l1 < l2 {
+		l1, l2 = l2, l1
+	}
+	return (l1 + 0.05) / (l2 + 0.05)
+}
+
+func boardEnsureContrast(fg, bg color.RGBA, minRatio float64, fallback color.RGBA) color.RGBA {
+	if boardContrastRatio(fg, bg) >= minRatio {
+		return fg
+	}
+	for step := 1; step <= 10; step++ {
+		cand := lerp(fg, fallback, float64(step)*0.1)
+		if boardContrastRatio(cand, bg) >= minRatio {
+			return cand
+		}
+	}
+	return fallback
+}
+
+// boardOnColor picks crisp dark ink or pure white for text/icons placed directly on a filled
+// accent button, pill, or custom wallpaper (essential for bright TECHO5 accents like Graphite
+// #ffffff or Mint). In the narrow mid-gray band around #777777 where neither dark ink nor white
+// reaches WCAG AA (4.5:1), it falls back to pure black or white — whichever maximizes contrast
+// (mathematically guaranteed >= sqrt(21) ≈ 4.58:1 for every 24-bit RGB color).
+func boardOnColor(bg color.RGBA) color.RGBA {
+	darkInk := color.RGBA{18, 22, 30, 255}
+	white := color.RGBA{255, 255, 255, 255}
+	black := color.RGBA{0, 0, 0, 255}
+	crDark := boardContrastRatio(darkInk, bg)
+	crWhite := boardContrastRatio(white, bg)
+	if crDark >= crWhite && crDark >= 4.6 {
+		return darkInk
+	}
+	if crWhite > crDark && crWhite >= 4.6 {
+		return white
+	}
+	if boardContrastRatio(black, bg) >= crWhite {
+		return black
+	}
+	return white
+}
+
+func (th boardTheme) paletteSig() string {
+	return fmt.Sprintf("%02x%02x%02x-%02x%02x%02x-%02x%02x%02x-%02x%02x%02x%02x-%02x%02x%02x%02x-%02x%02x%02x-%02x%02x%02x-%02x%02x%02x-%02x%02x%02x-%02x%02x%02x-%02x%02x%02x-%02x%02x%02x%02x-%d-%d",
+		th.BgTop.R, th.BgTop.G, th.BgTop.B,
+		th.BgMid.R, th.BgMid.G, th.BgMid.B,
+		th.BgBottom.R, th.BgBottom.G, th.BgBottom.B,
+		th.BgGlowA.R, th.BgGlowA.G, th.BgGlowA.B, th.BgGlowA.A,
+		th.BgGlowB.R, th.BgGlowB.G, th.BgGlowB.B, th.BgGlowB.A,
+		th.CardFill.R, th.CardFill.G, th.CardFill.B,
+		th.Text.R, th.Text.G, th.Text.B,
+		th.Sub.R, th.Sub.G, th.Sub.B,
+		th.BgText.R, th.BgText.G, th.BgText.B,
+		th.BgSub.R, th.BgSub.G, th.BgSub.B,
+		th.Accent.R, th.Accent.G, th.Accent.B,
+		th.SliderTrack.R, th.SliderTrack.G, th.SliderTrack.B, th.SliderTrack.A,
+		int(math.Round(th.SliderTrackAlpha*100)),
+		int(math.Round(th.CardAlpha*100)))
+}
+
 func (th boardTheme) backdropKey(w, h int) string {
-	return fmt.Sprintf("%s|%t|%s|%s|%02x%02x%02x|%dx%d",
-		th.SkinID, th.Dark, th.BgKind, th.BgImage, th.BgColor.R, th.BgColor.G, th.BgColor.B, w, h)
+	return fmt.Sprintf("%s|%t|%s|%s|%s|%02x%02x%02x|%dx%d",
+		th.SkinID, th.Dark, th.paletteSig(), th.BgKind, th.BgImage, th.BgColor.R, th.BgColor.G, th.BgColor.B, w, h)
 }
 
 // boardBackdropCache holds a byte-bounded LRU of generated full-res wallpapers and their 1/4-res
@@ -877,8 +1395,8 @@ func boardDomainColor(entityID string, explicit string, th boardTheme) color.RGB
 	switch dom {
 	case "light":
 		if !th.Dark {
-			// High-contrast rich amber on light surfaces (~4.7:1 vs white).
-			return color.RGBA{180, 115, 0, 255}
+			// High-contrast rich caramel-amber on light surfaces (>=3.2:1 vs light capsule tracks).
+			return color.RGBA{138, 78, 0, 255}
 		}
 		return color.RGBA{255, 193, 7, 255}
 	case "climate":

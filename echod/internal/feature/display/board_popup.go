@@ -837,10 +837,21 @@ func (r *paint) computeBoardPopupLayout(area image.Rectangle, th boardTheme, m b
 	info.panel = image.Rect(px, py, px+pw, py+ph)
 
 	popTh := th
-	if th.Dark {
+	switch {
+	case th.SkinID == "techo5" || th.SkinID == "techo5-glass":
+		// Derive popup modal fill strictly from CardFill/CardFillBot (never BgTop/BgBottom) so an
+		// opposing-polarity custom wallpaper color cannot wash out popup readability.
+		if th.Dark {
+			popTh.CardFill = lerp(th.CardFill, color.RGBA{0, 0, 0, 255}, 0.14)
+			popTh.CardFillBot = lerp(th.CardFillBot, color.RGBA{0, 0, 0, 255}, 0.24)
+		} else {
+			popTh.CardFill = lerp(th.CardFill, color.RGBA{255, 255, 255, 255}, 0.40)
+			popTh.CardFillBot = lerp(th.CardFillBot, color.RGBA{255, 255, 255, 255}, 0.20)
+		}
+	case th.Dark:
 		popTh.CardFill = color.RGBA{22, 27, 40, 255}
 		popTh.CardFillBot = color.RGBA{16, 20, 32, 255}
-	} else {
+	default:
 		popTh.CardFill = color.RGBA{248, 250, 255, 255}
 		popTh.CardFillBot = color.RGBA{238, 242, 252, 255}
 	}
@@ -1718,7 +1729,7 @@ func (r *paint) drawPopupMedia(clip image.Rectangle, y int, entity string, rec b
 				br := image.Rect(sx+i*(btnSz+gap), y, sx+i*(btnSz+gap)+btnSz, y+btnSz)
 				if trn.primary {
 					r.roundBlend(br, float64(btnSz/2), th.Accent, 0.90)
-					r.boardIconInPx(opts, trn.ic, br, m.sc(24), color.RGBA{255, 255, 255, 255})
+					r.boardIconInPx(opts, trn.ic, br, m.sc(24), boardOnColor(th.Accent))
 				} else {
 					r.roundBlend(br, float64(btnSz/2), th.Text, 0.12)
 					r.boardIconInPx(opts, trn.ic, br, m.sc(22), th.Text)

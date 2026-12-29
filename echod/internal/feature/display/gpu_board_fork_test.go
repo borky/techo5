@@ -738,5 +738,125 @@ func TestGPUBoardSurfaceShaderCompileAndPresent(t *testing.T) {
 		if d.dash {
 			t.Fatal("tap on dashboard handle after leaving add-on page did not close Local Dashboard")
 		}
+
+		// 9. TECHO5 Theme & TECHO5 Glass GPU live theme switching (Walnut -> Ocean -> Paper):
+		// verify GPU t0/t9/t1/t6 caches invalidate cleanly on dark->dark and dark->light switches
+		// and match CPU pixels closely.
+		if err := config.Set().Screen().Themes("Walnut", "Paper", ""); err != nil {
+			t.Fatal(err)
+		}
+		tDoc, err := dashdoc.ApplySetting(doc, dashdoc.Selection{Kind: "dashboard"}, "theme.id", "techo5-glass")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tSc := scene{
+			now:      idleNow,
+			phase:    "idle",
+			showDash: true,
+			dashMode: config.DashboardDrawn,
+			drawn:    dashboard.Drawn{Local: &dashboard.LocalBoard{Doc: tDoc, ViewPath: "overview"}, Version: 1},
+		}
+		if _, ok := d.tryGPUDashboard(tSc, idleNow, true); !ok {
+			t.Fatal("techo5-glass Walnut GPU render failed")
+		}
+		imgWalnut := readCanvasFB()
+		if err := config.Set().Screen().Theme("Ocean"); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := d.tryGPUDashboard(tSc, idleNow, false); !ok {
+			t.Fatal("techo5-glass Ocean GPU render failed")
+		}
+		imgOcean := readCanvasFB()
+		themeDiff := 0
+		for i := 0; i < len(imgWalnut.Pix); i += 4 {
+			if absInt(int(imgWalnut.Pix[i])-int(imgOcean.Pix[i])) > 12 || absInt(int(imgWalnut.Pix[i+2])-int(imgOcean.Pix[i+2])) > 12 {
+				themeDiff++
+			}
+		}
+		if themeDiff < dw*dh/2 {
+			t.Fatalf("GPU techo5-glass did not repaint on Walnut->Ocean switch: diff=%d px", themeDiff)
+		}
+		// Verify GPU vs CPU parity on Paper (light) techo5-glass!
+		if err := config.Set().Screen().ThemeMode(config.ThemeModeLight); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := d.tryGPUDashboard(tSc, idleNow, false); !ok {
+			t.Fatal("techo5-glass Paper GPU render failed")
+		}
+		imgPaperGPU := readCanvasFB()
+		cpuPaper := image.NewRGBA(image.Rect(0, 0, dw, dh))
+		rPaper := newRenderer(cpuPaper)
+		rPaper.useFont()
+		rPaper.renderBoard(tDoc, "overview", cpuPaper.Rect, boardRenderOpts{
+			Now:    idleNow,
+			States: boards.Get().EntitiesStore().Snapshot(),
+		})
+		rPaper.dashHandle(tSc)
+		badPaper := 0
+		for i := 0; i < len(cpuPaper.Pix); i += 4 {
+			dr := absInt(int(cpuPaper.Pix[i]) - int(imgPaperGPU.Pix[i]))
+			dg := absInt(int(cpuPaper.Pix[i+1]) - int(imgPaperGPU.Pix[i+1]))
+			db := absInt(int(cpuPaper.Pix[i+2]) - int(imgPaperGPU.Pix[i+2]))
+			if max(dr, max(dg, db)) > 26 {
+				badPaper++
+			}
+		}
+		if pct := float64(badPaper) * 100 / float64(dw*dh); pct > 4.0 {
+			t.Fatalf("techo5-glass Paper GPU vs CPU parity diff=%.2f%% (want <=4%%)", pct)
+		}
+
+		// 10. Regression (Astra Must-Fix #1): switching Walnut -> Ocean -> Paper while More-Info
+		// popup is OPEN on GPU MUST refresh the frozen blurred board backdrop to Paper (not retain
+		// Walnut's dark frozen snapshot!).
+		if err := config.Set().Screen().Themes("Walnut", "Paper", ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := d.tryGPUDashboard(tSc, idleNow, true); !ok {
+			t.Fatal("pre-popup Walnut GPU render failed")
+		}
+		d.openBoardPopup("light.kitchen", "Kitchen")
+		popSettled := time.Now().Add(boardPopupOpenDur + 50*time.Millisecond)
+		tSc.now = popSettled
+		if _, ok := d.tryGPUDashboard(tSc, popSettled, false); !ok {
+			t.Fatal("Walnut GPU popup render failed")
+		}
+		if err := config.Set().Screen().Theme("Ocean"); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := d.tryGPUDashboard(tSc, popSettled, false); !ok {
+			t.Fatal("Ocean GPU popup render (live theme switch) failed")
+		}
+		if err := config.Set().Screen().ThemeMode(config.ThemeModeLight); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := d.tryGPUDashboard(tSc, popSettled, false); !ok {
+			t.Fatal("Paper GPU popup render (live theme switch) failed")
+		}
+		imgSwitchedPop := readCanvasFB()
+		// Compare against a freshly opened Paper GPU popup!
+		resetBoardPopup()
+		if _, ok := d.tryGPUDashboard(tSc, popSettled, true); !ok {
+			t.Fatal("fresh Paper GPU board render failed")
+		}
+		d.openBoardPopup("light.kitchen", "Kitchen")
+		popFreshSettled := time.Now().Add(boardPopupOpenDur + 50*time.Millisecond)
+		tSc.now = popFreshSettled
+		if _, ok := d.tryGPUDashboard(tSc, popFreshSettled, false); !ok {
+			t.Fatal("fresh Paper GPU popup render failed")
+		}
+		imgFreshPop := readCanvasFB()
+		resetBoardPopup()
+		popBad := 0
+		for i := 0; i < len(imgSwitchedPop.Pix); i += 4 {
+			dr := absInt(int(imgSwitchedPop.Pix[i]) - int(imgFreshPop.Pix[i]))
+			dg := absInt(int(imgSwitchedPop.Pix[i+1]) - int(imgFreshPop.Pix[i+1]))
+			db := absInt(int(imgSwitchedPop.Pix[i+2]) - int(imgFreshPop.Pix[i+2]))
+			if max(dr, max(dg, db)) > 16 {
+				popBad++
+			}
+		}
+		if pct := float64(popBad) * 100 / float64(dw*dh); pct > 1.0 {
+			t.Fatalf("GPU popup backdrop stale after Walnut->Ocean->Paper switch: diff=%.2f%% (want <=1%%)", pct)
+		}
 	})
 }
