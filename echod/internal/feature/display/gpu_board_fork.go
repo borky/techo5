@@ -48,7 +48,7 @@ const (
 // slider fills in one branch-light OP_FX_ITEMS pass sampling t9 (1/4-res blurred wallpaper).
 //
 //	p[0] = (fromScroll, toScroll, scrollDur, maxScroll)
-//	p[1] = (clipY0, clipY1, glassOn, qualityTier)  -- qualityTier: 2=full, 1=no-refract, 0=fast
+//	p[1] = (clipY0, clipY1, glassOn, 0)
 //	p[2] = (rimLightR, rimLightG, rimLightB, rimLightA)
 //	p[3] = (rimDarkR,  rimDarkG,  rimDarkB,  rimDarkA)
 //	p[4] = (sheenStrength, shadowAlpha, rimWidthPx, refractPx)
@@ -121,9 +121,9 @@ vec4 color() {
 	float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 	float cov = clamp(0.5 - d, 0.0, 1.0);
 
-	// Soft outer drop shadow (qualityTier >= 1, skipped for flat SDF shapes where v_meta.w > 0.5).
+	// Soft outer drop shadow (skipped for flat SDF shapes where v_meta.w > 0.5).
 	float shAlpha = 0.0;
-	if (v_meta.w < 0.5 && p[1].w >= 0.5 && p[4].y > 0.001 && d > -0.5) {
+	if (v_meta.w < 0.5 && p[4].y > 0.001 && d > -0.5) {
 		vec2 sq = abs((v_pos - vec2(0.0, 3.0)) - center) - (hs - vec2(r));
 		float sd = length(max(sq, 0.0)) + min(max(sq.x, sq.y), 0.0) - r;
 		float sh = clamp(1.0 - max(sd, 0.0) / 8.0, 0.0, 1.0);
@@ -137,8 +137,8 @@ vec4 color() {
 
 	if (v_meta.y > 0.5 && p[1].z > 0.5) {
 		vec2 scrUV = v_pos / csize;
-		// Subtle edge refraction near the glass rim (qualityTier >= 2).
-		if (p[1].w >= 1.5 && d > -8.0 && p[4].w > 0.01) {
+		// Subtle edge refraction near the glass rim.
+		if (d > -8.0 && p[4].w > 0.01) {
 			float ef = clamp((d + 8.0) / 8.0, 0.0, 1.0);
 			vec2 nrm = (v_pos - center) / hs;
 			scrUV -= (nrm * ef * p[4].w) / csize;
@@ -151,8 +151,8 @@ vec4 color() {
 		outA = cov;
 	}
 
-	// Directional upper-left specular bevel rim (qualityTier >= 1, skipped for flat SDF shapes).
-	if (v_meta.w < 0.5 && p[1].w >= 0.5 && cov > 0.001 && d > -p[4].z) {
+	// Directional upper-left specular bevel rim (skipped for flat SDF shapes).
+	if (v_meta.w < 0.5 && cov > 0.001 && d > -p[4].z) {
 		float rimCov = clamp((d + p[4].z) / max(p[4].z, 0.5), 0.0, 1.0);
 		float dir = clamp(1.0 - (uv01.x * 0.55 + uv01.y * 0.65), 0.0, 1.0);
 		vec4 rim = mix(p[3], p[2], dir);
@@ -210,10 +210,8 @@ type gpuBoardState struct {
 	transDir  float32
 	transLive bool
 
-	qualityTier float32 // 2=full glass+refract+specular+shadow, 1=no-refract, 0=fast
-	fastStreak  int
-	ring        gpuScrollRing
-	anim        gpuScrollAnim
+	ring gpuScrollRing
+	anim gpuScrollAnim
 }
 
 func (g *gpuUIState) ensureBoardSurfaceProgram(dev interface {
@@ -245,9 +243,6 @@ func (g *gpuUIState) ensureBoardSurfaceProgram(dev interface {
 		return 0
 	}
 	g.board.progOK = true
-	if g.board.qualityTier == 0 {
-		g.board.qualityTier = 2
-	}
 	return gen
 }
 
@@ -671,7 +666,7 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 	slideParam := [4]float32{slideDistX, slideDur, slideElapsed, 0}
 	set0Params := [][4]float32{
 		{float32(fromScroll), float32(scroll), scrollDur, float32(maxScroll)},
-		{float32(plan.ContentRect.Min.Y), float32(plan.ContentRect.Max.Y), glassOn, bs.qualityTier},
+		{float32(plan.ContentRect.Min.Y), float32(plan.ContentRect.Max.Y), glassOn, 0},
 		{float32(th.RimLight.R) / 255, float32(th.RimLight.G) / 255, float32(th.RimLight.B) / 255, float32(th.RimLight.A) / 255},
 		{float32(th.RimDark.R) / 255, float32(th.RimDark.G) / 255, float32(th.RimDark.B) / 255, float32(th.RimDark.A) / 255},
 		{sheen, float32(th.ShadowAlpha), float32(max(1.2, bScale*1.5)), 4.5},
@@ -992,26 +987,9 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 		}
 		d.gpuUI.resetBoardPopupCache(d.dev)
 	}
-	start := time.Now()
 	nextCap, ok := d.presentGPULayerFrame(s, gen, layerFrame)
 	if !ok {
 		return 0, false
-	}
-	elapsed := time.Since(start)
-	// Skip quality-tier adjustment during short tactile pulse, edit drag, slider drag, or view-transition frames.
-	if pulseRem == 0 && !bs.transLive && !dragActive && !liveAdj {
-		if elapsed > 24*time.Millisecond && bs.qualityTier > 0 {
-			bs.qualityTier--
-			bs.fastStreak = 0
-		} else if elapsed < 10*time.Millisecond && bs.qualityTier < 2 {
-			bs.fastStreak++
-			if bs.fastStreak >= 60 {
-				bs.qualityTier++
-				bs.fastStreak = 0
-			}
-		} else {
-			bs.fastStreak = 0
-		}
 	}
 
 	r.setDash(tiles, plan.ContentH+(r.h-plan.ContentRect.Dy()))
@@ -1196,7 +1174,7 @@ func (d *Display) tryGPUBoardPopup(s scene, gen uint64, lb *dashboard.LocalBoard
 	}}
 	set0Params := [][4]float32{
 		{0, 0, 0, 0},
-		{0, float32(r.h), glassOn, bs.qualityTier},
+		{0, float32(r.h), glassOn, 0},
 		{float32(popTh.RimLight.R) / 255, float32(popTh.RimLight.G) / 255, float32(popTh.RimLight.B) / 255, float32(popTh.RimLight.A) / 255},
 		{float32(popTh.RimDark.R) / 255, float32(popTh.RimDark.G) / 255, float32(popTh.RimDark.B) / 255, float32(popTh.RimDark.A) / 255},
 		{sheen, float32(popTh.ShadowAlpha), float32(max(1.2, bScale*1.5)), 4.5},

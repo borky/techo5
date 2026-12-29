@@ -858,5 +858,34 @@ func TestGPUBoardSurfaceShaderCompileAndPresent(t *testing.T) {
 		if pct := float64(popBad) * 100 / float64(dw*dh); pct > 1.0 {
 			t.Fatalf("GPU popup backdrop stale after Walnut->Ocean->Paper switch: diff=%.2f%% (want <=1%%)", pct)
 		}
+
+		// 11. Regression: Glass card shadows & specular bevel rims MUST remain stable across
+		// repeated frames (no dynamic qualityTier downshift/upshift toggling shadows on/off).
+		if err := config.Set().Screen().Themes("Ocean", "Paper", ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := config.Set().Screen().ThemeMode(""); err != nil {
+			t.Fatal(err)
+		}
+		tSc.now = idleNow
+		if _, ok := d.tryGPUDashboard(tSc, idleNow, true); !ok {
+			t.Fatal("glass stability frame 0 failed")
+		}
+		refGlass := readCanvasFB()
+		for frame := 1; frame <= 8; frame++ {
+			if _, ok := d.tryGPUDashboard(tSc, idleNow, false); !ok {
+				t.Fatalf("glass stability frame %d failed", frame)
+			}
+			curGlass := readCanvasFB()
+			diffPx := 0
+			for i := 0; i < len(refGlass.Pix); i += 4 {
+				if refGlass.Pix[i] != curGlass.Pix[i] || refGlass.Pix[i+1] != curGlass.Pix[i+1] || refGlass.Pix[i+2] != curGlass.Pix[i+2] {
+					diffPx++
+				}
+			}
+			if diffPx != 0 {
+				t.Fatalf("glass frame %d drifted from frame 0 by %d pixels (shadows/bevels must not toggle)", frame, diffPx)
+			}
+		}
 	})
 }
