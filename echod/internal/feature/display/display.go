@@ -4093,6 +4093,9 @@ func (d *Display) frame() (next time.Duration) {
 	}
 	if s.showVideo && s.videoLive && s.videoWaiting {
 		// The waiting view: the kept picture with the controls over it (streamWaitLocked).
+		// Video stays in color under monochrome skins like E-ink, matching CPU video & shots.
+		unskinned(d.dev, true)
+		d.shotPlain = true
 		d.r.draw(s)
 		d.vp.forStream(s.video.ID, true) // the waiting view keeps the picture on the panel
 		d.vp.still(d.dev, d.r.videoOver)
@@ -4102,6 +4105,9 @@ func (d *Display) frame() (next time.Duration) {
 	}
 	if s.showVideo && s.videoLive {
 		// The picture's own frames go to the panel (paintVideo); the canvas holds only the controls.
+		// Video stays in color under monochrome skins like E-ink, matching CPU video & shots.
+		unskinned(d.dev, true)
+		d.shotPlain = true
 		d.r.draw(s)
 		d.videoPainting, d.videoOver = true, d.r.videoOver
 		d.vp.forStream(s.video.ID, s.videoKeep)

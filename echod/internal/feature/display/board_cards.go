@@ -205,6 +205,8 @@ type boardRenderOpts struct {
 	PopupSliders    *[]popupSliderSpec // optional collector for live GPU popup slider geometry
 	GPUAdjustLive   bool               // GPU live card slider drag: skip dragged card's capsule bar & % text (GPU draws at 60 fps)
 	GPUDragGhost    bool               // GPU edit drag: skip drag overlay in t6 (GPU moves pre-painted pill + drop glow at 60 fps)
+	PrePlan         *boardPlan         // optional precomputed boardPlan (avoids redundant layoutBoard across GPU zones/tiles/docks)
+	PreTheme        *boardTheme        // optional precomputed boardTheme (paired with PrePlan)
 }
 
 // boardPage is the entry point called from drawn_cards.go when v.Local != nil.
@@ -247,9 +249,24 @@ func (r *paint) renderBoard(doc *dashdoc.Doc, viewPath string, area image.Rectan
 	if opts.States == nil {
 		opts.States = map[string]boards.EntityRecord{}
 	}
-	th := resolveBoardTheme(doc.Theme(), opts.DarkOverride, boardSystemDark())
-	bg, blurred := getBoardBackdrop(area.Dx(), area.Dy(), th)
-	plan := layoutBoard(doc, viewPath, area, th, blurred, opts.States, opts.EditMode, opts.OnDeviceEditBar, opts.Now)
+	var th boardTheme
+	if opts.PreTheme != nil {
+		th = *opts.PreTheme
+	} else {
+		th = resolveBoardTheme(doc.Theme(), opts.DarkOverride, boardSystemDark())
+	}
+	var bg, blurred *image.RGBA
+	needFullBackdrop := !opts.FGOnly && !opts.OnlyDocks && !opts.ZonesOnly
+	if needFullBackdrop {
+		bg, blurred = getBoardBackdrop(area.Dx(), area.Dy(), th)
+	}
+	plan := opts.PrePlan
+	if plan == nil {
+		if blurred == nil && th.Glass {
+			_, blurred = getBoardBackdrop(area.Dx(), area.Dy(), th)
+		}
+		plan = layoutBoard(doc, viewPath, area, th, blurred, opts.States, opts.EditMode, opts.OnDeviceEditBar, opts.Now)
+	}
 	if plan == nil {
 		return nil, nil
 	}

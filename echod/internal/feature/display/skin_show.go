@@ -23,9 +23,7 @@ var skinBackdrops = map[string]func(r *renderer, s scene){
 // applySkin puts the skin in force on the palette and the panel.
 func applySkin(p skinPanel, w, h int) {
 	applyTheme(current()) // the skin's palette, if it has one (applyTheme)
-	if p != nil {
-		p.SetFilter(skinFilterOn(w, h))
-	}
+	applySkinFilter(p, w, h)
 }
 
 // skinBackdrop draws the skin's backdrop behind the home clock: a named backdrop first, else a

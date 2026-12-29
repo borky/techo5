@@ -2309,7 +2309,8 @@ func (d *Display) frame() (next time.Duration) {
 		return videoHeldRecheck
 	}
 	if s.showVideo && s.videoLive && s.videoWaiting {
-		// As on the Show: the kept picture with the controls over it.
+		// As on the Show: the kept picture with the controls over it, in full color under E-ink.
+		unskinned(d.dev, true)
 		d.r.draw(s)
 		d.pressUnshown(s.press, d.r.press.shown)
 		d.vp.forStream(s.video.ID, true) // the waiting view keeps the picture on the panel
@@ -2325,7 +2326,8 @@ func (d *Display) frame() (next time.Duration) {
 		return videoWaitRecheck
 	}
 	if s.showVideo && s.videoLive {
-		// The picture's own frames go to the panel; the canvas holds only the controls.
+		// The picture's own frames go to the panel; the canvas holds only the controls, in full color.
+		unskinned(d.dev, true)
 		d.r.draw(s)
 		d.pressUnshown(s.press, d.r.press.shown)
 		d.videoPainting, d.videoOver = true, d.r.videoOver

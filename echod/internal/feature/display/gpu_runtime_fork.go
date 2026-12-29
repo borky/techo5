@@ -586,11 +586,15 @@ func (sr *gpuScrollRing) sync(
 		}
 	}
 	lookLo, lookHi := visLo, visHi
-	if lookHi < totalTiles && lookHi-lookLo < numTiles {
-		lookHi++
-	}
-	if lookLo > 0 && lookHi-lookLo < numTiles {
-		lookLo--
+	// Only rasterize off-screen lookahead tiles while actively scrolling so cold page opens at rest
+	// (Local Dashboard, Drawer, Settings, Library, YouTube) paint strictly the visible viewport.
+	if fromScroll != destScroll {
+		if destScroll >= fromScroll && lookHi < totalTiles && lookHi-lookLo < numTiles {
+			lookHi++
+		}
+		if destScroll <= fromScroll && lookLo > 0 && lookHi-lookLo < numTiles {
+			lookLo--
+		}
 	}
 
 	canSub := sr.gen == gen && sr.surfGen != 0 && d.gpuUI.texOwner[slot] == owner &&

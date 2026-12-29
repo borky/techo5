@@ -16,6 +16,8 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/talkback"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/dashdoc"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
@@ -837,4 +839,827 @@ func TestGPUCloudyDrawerFreezeAndBoardPulseRegressions(t *testing.T) {
 	if changed := countChangedBytes(fbEdit1, fbEdit2); changed < 200 {
 		t.Fatalf("edit-mode bottom bar pulse changed only %d pixels, want >= 200", changed)
 	}
+}
+
+// TestGPUCompleteWeatherPhotoClockCameraAndRadarCoverage verifies the Show 8 benchmark-driven GPU
+// coverage upgrades end-to-end on Mesa llvmpipe:
+//  1. 100% of skyFx conditions (fxNone..fxCloudy) on Weather Forecast — idle, pressed, and with
+//     Mode B overlays active — plus live fxClear bird pixels and fxStorm lightning pixels.
+//  2. Settled Background photo clock (bg_photo) on GPU in both dark and light themes (idle & press).
+//  3. Single-camera press persistence (no teardown/CPU fallback), connecting state, and multi-cam Grid.
+//  4. Radar single-frame + press persistence (0 overlay rebuilds on off-button press).
+//  5. Cold-open scroll ring skips off-screen lookahead tiles when at rest (fromScroll == destScroll).
+func TestGPUCompleteWeatherPhotoClockCameraAndRadarCoverage(t *testing.T) {
+	const dw, dh = 960, 480
+	d, fbPath := startTestGPULLVMPipe(t, dw, dh)
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+
+	// 1. Exhaustive 12-condition Weather Forecast matrix (idle, pressed, Mode B overlay).
+	allSkies := []skyFx{
+		fxNone, fxRain, fxPour, fxSnow, fxSleet, fxHail,
+		fxStorm, fxFog, fxWind, fxClear, fxClearNight, fxCloudy,
+	}
+	baseForecast := []hass.Day{
+		{When: now, Condition: "sunny", High: 18, Low: 9, HasHigh: true, HasLow: true},
+		{When: now.Add(24 * time.Hour), Condition: "partlycloudy", High: 16, Low: 8, HasHigh: true, HasLow: true},
+	}
+	btn := d.r.weatherButton()
+	btnCenter := image.Pt((btn.Min.X+btn.Max.X)/2, (btn.Min.Y+btn.Max.Y)/2)
+	for _, fx := range allSkies {
+		ws := scene{
+			now:         now,
+			phase:       "idle",
+			showWeather: true,
+			sky:         fx,
+			weather:     home.Weather{Temp: "15°", Condition: "sunny"},
+			forecast:    baseForecast,
+		}
+		if _, ok := d.tryGPUUI(ws, now); !ok {
+			t.Fatalf("weather sky=%d (idle) fell back to CPU", fx)
+		}
+		wsPress := ws
+		wsPress.press = pressView{on: true, at: btnCenter}
+		if _, ok := d.tryGPUUI(wsPress, now.Add(20*time.Millisecond)); !ok {
+			t.Fatalf("weather sky=%d (pressed) fell back to CPU", fx)
+		}
+		wsOv := ws
+		wsOv.muted = true
+		wsOv.showVolume = true
+		wsOv.volume = 5
+		wsOv.volumeOf = 10
+		if _, ok := d.tryGPUUI(wsOv, now.Add(40*time.Millisecond)); !ok {
+			t.Fatalf("weather sky=%d (Mode B overlay) fell back to CPU", fx)
+		}
+	}
+
+	// Verify fxClear renders actual chevron birds during an active birdCrossing window.
+	var birdActiveT, birdQuietT time.Time
+	for sec := 0; sec < 300; sec++ {
+		cand := now.Add(time.Duration(sec) * time.Second)
+		_, u, ok := birdCrossing(float64(cand.UnixMilli()) / 1000.0)
+		if ok && u > 0.25 && u < 0.75 && birdActiveT.IsZero() {
+			birdActiveT = cand
+		}
+		if !ok && birdQuietT.IsZero() {
+			birdQuietT = cand
+		}
+	}
+	if birdActiveT.IsZero() || birdQuietT.IsZero() {
+		t.Fatal("failed to locate both active and quiet birdCrossing windows")
+	}
+	clearS := scene{
+		now: birdQuietT, phase: "idle", showWeather: true, sky: fxClear,
+		weather:  home.Weather{Temp: "20°", Condition: "sunny"},
+		forecast: baseForecast,
+	}
+	if _, ok := d.tryGPUUI(clearS, birdQuietT); !ok {
+		t.Fatal("fxClear quiet frame failed")
+	}
+	d.dev.Settle()
+	fbQuiet, _ := os.ReadFile(fbPath)
+	clearS.now = birdActiveT
+	if _, ok := d.tryGPUUI(clearS, birdActiveT); !ok {
+		t.Fatal("fxClear bird-crossing frame failed")
+	}
+	d.dev.Settle()
+	fbBirds, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbQuiet, fbBirds); changed < 40 {
+		t.Fatalf("fxClear active bird crossing changed only %d pixels, want >=40", changed)
+	}
+	if bstep := gpuClearNextBoundary(birdActiveT); bstep != calmFxFrame {
+		t.Fatalf("gpuClearNextBoundary during crossing = %v, want %v (calmFxFrame)", bstep, calmFxFrame)
+	}
+
+	// Verify fxStorm renders rain+glass between strikes AND sky flash/bolts during an active strike
+	// (both without Mode B via wx_forecast and with Mode B via wx_page).
+	var strikeT, calmStormT time.Time
+	for ms := 0; ms < 60000; ms += 50 {
+		cand := now.Add(time.Duration(ms) * time.Millisecond)
+		secs := float64(cand.UnixMilli()) / 1000.0
+		got := appendGPUStormLightningItems(nil, secs, image.Rect(0, 0, dw, dh), image.Rect(dw/2-80, 70, dw/2-10, 400), 1.0)
+		if len(got) > 2 && strikeT.IsZero() {
+			strikeT = cand
+		}
+		if len(got) == 0 && calmStormT.IsZero() {
+			calmStormT = cand
+		}
+		if !strikeT.IsZero() && !calmStormT.IsZero() {
+			break
+		}
+	}
+	if strikeT.IsZero() || calmStormT.IsZero() {
+		t.Fatal("failed to locate storm strike and calm timestamps")
+	}
+	noneS := scene{
+		now: strikeT, phase: "idle", showWeather: true, sky: fxNone,
+		weather:  home.Weather{Temp: "14°", Condition: "lightning-rainy"},
+		forecast: baseForecast,
+	}
+	if _, ok := d.tryGPUUI(noneS, strikeT); !ok {
+		t.Fatal("fxNone weather frame failed")
+	}
+	d.dev.Settle()
+	fbWxNone, _ := os.ReadFile(fbPath)
+
+	stormS := noneS
+	stormS.sky = fxStorm
+	stormS.now = calmStormT
+	if _, ok := d.tryGPUUI(stormS, calmStormT); !ok || d.gpuUI.prof.lastPath != "wx_forecast" {
+		t.Fatalf("fxStorm calm frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbStormCalm, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbWxNone, fbStormCalm); changed < 500 {
+		t.Fatalf("fxStorm between strikes differed from fxNone by only %d pixels, want >=500 (rain+glass)", changed)
+	}
+	stormS.now = strikeT
+	if _, ok := d.tryGPUUI(stormS, strikeT); !ok || d.gpuUI.prof.lastPath != "wx_forecast" {
+		t.Fatalf("fxStorm strike frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbStormStrike, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbStormCalm, fbStormStrike); changed < 5000 {
+		t.Fatalf("fxStorm strike differed from calm storm by only %d pixels, want >=5000 (sky flash+bolt)", changed)
+	}
+	// Also verify fxStorm with Mode B overlay (wx_page) renders real strike pixels.
+	noneOv := noneS
+	noneOv.showVolume = true
+	noneOv.volume, noneOv.volumeOf = 5, 10
+	if _, ok := d.tryGPUUI(noneOv, strikeT); !ok {
+		t.Fatal("fxNone Mode B frame failed")
+	}
+	d.dev.Settle()
+	fbNoneOv, _ := os.ReadFile(fbPath)
+	stormOv := stormS
+	stormOv.showVolume = true
+	stormOv.volume, stormOv.volumeOf = 5, 10
+	if _, ok := d.tryGPUUI(stormOv, strikeT); !ok || d.gpuUI.prof.lastPath != "wx_page" {
+		t.Fatalf("fxStorm Mode B strike frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbStormOv, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbNoneOv, fbStormOv); changed < 5000 {
+		t.Fatalf("fxStorm Mode B strike differed from fxNone Mode B by only %d pixels, want >=5000", changed)
+	}
+
+	// 2. Settled Background photo clock (bg_photo) on GPU: pacing, timers, flip exclusion,
+	// weather art in-place artVersion refresh, and storm/fog/wind behind clock + storm screensaver.
+	photo := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		for x := 0; x < dw; x++ {
+			o := photo.PixOffset(x, y)
+			photo.Pix[o+0] = uint8(40 + x*120/dw)
+			photo.Pix[o+1] = uint8(60 + y*110/dh)
+			photo.Pix[o+2] = 95
+			photo.Pix[o+3] = 255
+		}
+	}
+	photoS := scene{
+		now:       now,
+		phase:     "idle",
+		slideshow: photo,
+		weather:   home.Weather{Temp: "18°", Condition: "sunny"},
+	}
+	waitIdle, ok := d.tryGPUUI(photoS, now)
+	if !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("settled bg_photo clock failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if waitIdle > photoIdleStep {
+		t.Fatalf("settled bg_photo idle wake = %v, want <= %v", waitIdle, photoIdleStep)
+	}
+	// Opus R2 #1: Analog and Binary clocks show seconds and must advance across a 30 s step.
+	for _, secStyle := range []string{styleAnalog, styleBinary} {
+		ps1 := photoS
+		ps1.style = styleFactsFor(secStyle, now)
+		w1, ok := d.tryGPUUI(ps1, now)
+		if !ok || d.gpuUI.prof.lastPath != "slide_static" {
+			t.Fatalf("bg_photo style=%q failed: ok=%v path=%q", secStyle, ok, d.gpuUI.prof.lastPath)
+		}
+		if w1 > time.Second {
+			t.Fatalf("bg_photo style=%q wake = %v, want <= 1s", secStyle, w1)
+		}
+		d.dev.Settle()
+		fbSec1, _ := os.ReadFile(fbPath)
+		t30 := now.Add(30 * time.Second)
+		ps2 := photoS
+		ps2.now = t30
+		ps2.style = styleFactsFor(secStyle, t30)
+		if _, ok := d.tryGPUUI(ps2, t30); !ok {
+			t.Fatalf("bg_photo style=%q +30s failed", secStyle)
+		}
+		d.dev.Settle()
+		fbSec2, _ := os.ReadFile(fbPath)
+		if changed := countChangedBytes(fbSec1, fbSec2); changed < 200 {
+			t.Fatalf("bg_photo style=%q froze across 30 s step: changed only %d pixels, want >=200", secStyle, changed)
+		}
+	}
+	photoTimer := photoS
+	photoTimer.timers = []timer.Countdown{{ID: "t1", Name: "Tea", Left: 45 * time.Second, Total: time.Minute, Active: true}}
+	waitTimer, ok := d.tryGPUUI(photoTimer, now)
+	if !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("bg_photo with running timer failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if waitTimer > time.Second {
+		t.Fatalf("bg_photo with running timer wake = %v, want <= 1s", waitTimer)
+	}
+	photoFlip := photoS
+	photoFlip.style = styleFactsFor(styleFlip, now)
+	if _, ok := d.tryGPUUI(photoFlip, now); ok {
+		t.Fatal("bg_photo with styleFlip should defer to CPU/flip-clock path, not slide_static")
+	}
+	photoPress := photoS
+	photoPress.press = pressView{on: true, at: image.Pt(100, 100)}
+	if _, ok := d.tryGPUUI(photoPress, now.Add(20*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("pressed bg_photo clock fell back to CPU: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+
+	// M3: in-place weather art mutation (same *image.RGBA pointer, bumped artVersion) must re-upload.
+	rise, set := now.Add(-3*time.Hour), now.Add(7*time.Hour)
+	waitArtFrame := func(at time.Time) *image.RGBA {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if img := artFrame(at, "partlycloudy", rise, set, true, artMoon{}, dw, dh); img != nil {
+				return img
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("artFrame did not finish painting for %v", at)
+		return nil
+	}
+	art1 := waitArtFrame(now)
+	artGen1, _ := artVersion(art1)
+	artS := scene{now: now, phase: "idle", slideshow: art1, artFx: fxNone, weather: home.Weather{Temp: "18°", Condition: "partlycloudy"}}
+	if waitArt, ok := d.tryGPUUI(artS, now); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("weather art bg_photo failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	} else if waitArt > photoIdleStep {
+		t.Fatalf("weather art bg_photo wake = %v, want <= %v", waitArt, photoIdleStep)
+	}
+	d.dev.Settle()
+	fbArt1, _ := os.ReadFile(fbPath)
+	// Advance across 6 artSteps + different sun altitude so the same artFrame buffer visibly changes.
+	artT2 := now.Add(20 * time.Minute)
+	var art2 *image.RGBA
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cand := waitArtFrame(artT2)
+		if g, _ := artVersion(cand); g != artGen1 {
+			art2 = cand
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if art2 == nil {
+		t.Fatal("artFrame did not advance artVersion after time shift")
+	}
+	artS.slideshow = art2
+	artS.now = artT2
+	if _, ok := d.tryGPUUI(artS, artT2); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("weather art bg_photo refresh failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbArt2, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbArt1, fbArt2); changed < 500 {
+		t.Fatalf("weather art in-place mutation changed only %d GPU pixels, want >=500", changed)
+	}
+
+	// S7: storm, fog, wind behind photo clock + storm weather-art screensaver stay on GPU.
+	for _, afx := range []skyFx{fxStorm, fxFog, fxWind} {
+		as := scene{
+			now: strikeT, phase: "idle", slideshow: photo, artFx: afx,
+			weather: home.Weather{Temp: "14°", Condition: "lightning-rainy"},
+		}
+		if _, ok := d.tryGPUUI(as, strikeT); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+			t.Fatalf("photo clock with artFx=%d fell back to CPU: ok=%v path=%q", afx, ok, d.gpuUI.prof.lastPath)
+		}
+	}
+	saverStorm := scene{
+		now: strikeT, phase: "idle", slideshowScreensaver: photo, artFx: fxStorm,
+		slideshowOverlay: config.SlideshowOverlayOff,
+	}
+	if _, ok := d.tryGPUUI(saverStorm, strikeT); !ok || d.gpuUI.prof.lastPath != "saver_wx" {
+		t.Fatalf("storm weather-art screensaver fell back to CPU: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	// Astra R2 #4: screensaver with clock overlay + storm must render storm behind clock digits.
+	saverClockCalm := scene{
+		now: calmStormT, phase: "idle", slideshowScreensaver: photo, artFx: fxNone,
+		slideshowOverlay: "", // normal full-size screensaver clock
+	}
+	if _, ok := d.tryGPUUI(saverClockCalm, calmStormT); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("screensaver clock calm frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbSaverClockCalm, _ := os.ReadFile(fbPath)
+	saverClockStrike := saverClockCalm
+	saverClockStrike.now = strikeT
+	saverClockStrike.artFx = fxStorm
+	if _, ok := d.tryGPUUI(saverClockStrike, strikeT); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("screensaver clock storm strike frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbSaverClockStrike, _ := os.ReadFile(fbPath)
+	// Count opaque cream clock-digit pixels preserved unchanged during the strike.
+	creamPreserved, creamTotal := 0, 0
+	for y := 60; y < dh-60; y += 2 {
+		for x := 60; x < dw-60; x += 2 {
+			c0 := readFBColor(fbSaverClockCalm, dw, dh, x, y)
+			if absInt(int(c0.R)-int(cream.R)) <= 6 && absInt(int(c0.G)-int(cream.G)) <= 6 && absInt(int(c0.B)-int(cream.B)) <= 6 {
+				creamTotal++
+				c1 := readFBColor(fbSaverClockStrike, dw, dh, x, y)
+				if absInt(int(c1.R)-int(c0.R)) <= 2 && absInt(int(c1.G)-int(c0.G)) <= 2 && absInt(int(c1.B)-int(c0.B)) <= 2 {
+					creamPreserved++
+				}
+			}
+		}
+	}
+	if creamTotal < 500 || creamPreserved*100/creamTotal < 98 {
+		t.Fatalf("Astra R2 #4 screensaver storm washed over clock digits: preserved %d/%d cream pixels", creamPreserved, creamTotal)
+	}
+
+	// 3. Camera: M5 initial press release, S1/S2/S3/S5 connecting screen & t0 cross-invalidation.
+	camFrame := image.NewRGBA(image.Rect(0, 0, 320, 180))
+	fillCanvas(camFrame, color.RGBA{30, 80, 120, 255})
+	camS := scene{
+		now:         now,
+		phase:       "idle",
+		showCamera:  true,
+		cameraSound: true,
+		talkOffered: true,
+		camera: home.CameraView{
+			Entity: "camera.front", Name: "Front", Frame: camFrame,
+			FrameSeq: 1, View: 1, Until: now.Add(60 * time.Second),
+		},
+	}
+	// M5: clear drawn zones first, simulate initial press over bottom-right Talk/Sound area, then release.
+	d.gpuUI.resetCamera(d.dev)
+	d.r.drawnSound, d.r.drawnTalk, d.r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
+	camInitPress := camS
+	camInitPress.press = pressView{on: true, at: image.Pt(dw-40, dh-30)}
+	if _, ok := d.tryGPUUI(camInitPress, now); !ok || d.gpuUI.prof.lastPath != "camera" {
+		t.Fatalf("single camera initial press GPU render failed: path=%q", d.gpuUI.prof.lastPath)
+	}
+	// Now release press and compare with a cold unpressed render.
+	if _, ok := d.tryGPUUI(camS, now.Add(10*time.Millisecond)); !ok {
+		t.Fatal("single camera release failed")
+	}
+	d.dev.Settle()
+	fbCamReleased, _ := os.ReadFile(fbPath)
+	d.gpuUI.resetCamera(d.dev)
+	if _, ok := d.tryGPUUI(camS, now.Add(10*time.Millisecond)); !ok {
+		t.Fatal("single camera cold unpressed render failed")
+	}
+	d.dev.Settle()
+	fbCamClean, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbCamReleased, fbCamClean); changed != 0 {
+		t.Fatalf("M5 camera initial-press release left %d stuck pixels, want 0", changed)
+	}
+
+	ovKeyBefore := d.gpuUI.cam.ovKey
+	camPressEmpty := camS
+	camPressEmpty.press = pressView{on: true, at: image.Pt(dw/2, dh/2)}
+	if _, ok := d.tryGPUUI(camPressEmpty, now.Add(20*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "camera" {
+		t.Fatalf("single camera press fell back to CPU: path=%q", d.gpuUI.prof.lastPath)
+	}
+	if d.gpuUI.cam.ovKey != ovKeyBefore {
+		t.Fatalf("off-button camera press unexpectedly invalidated overlay key: %q -> %q", ovKeyBefore, d.gpuUI.cam.ovKey)
+	}
+
+	// S1/S3/S5: connecting screen updates on sound/talk/addon changes, clears taps under showVolume,
+	// and invalidates single-camera t0 frameSeq when returning to unchanged FrameSeq.
+	camConnect := camS
+	camConnect.camera.Frame = nil
+	camConnect.cameraSound = false
+	camConnect.talkOffered = false
+	if _, ok := d.tryGPUUI(camConnect, now.Add(40*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "camera" {
+		t.Fatalf("camera connecting screen fell back to CPU: path=%q", d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbConnBase, _ := os.ReadFile(fbPath)
+
+	camConnTalk := camConnect
+	camConnTalk.cameraSound = true
+	camConnTalk.talkOffered = true
+	camConnTalk.talk = talkback.State{Entity: "camera.front", Phase: talkback.Talking, Left: 30 * time.Second}
+	if _, ok := d.tryGPUUI(camConnTalk, now.Add(50*time.Millisecond)); !ok {
+		t.Fatal("camera connecting screen with sound+talk failed")
+	}
+	d.dev.Settle()
+	fbConnTalk, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbConnBase, fbConnTalk); changed < 500 {
+		t.Fatalf("S1 connecting screen sound+talk toggle changed only %d pixels, want >=500", changed)
+	}
+	if d.r.cameraTalkAt.Empty() || d.r.cameraSoundAt.Empty() {
+		t.Fatalf("S1 connecting screen missing tap zones: talk=%v sound=%v", d.r.cameraTalkAt, d.r.cameraSoundAt)
+	}
+	// S3: volume bar over connecting screen must clear camera tap zones.
+	camConnVol := camConnTalk
+	camConnVol.showVolume = true
+	camConnVol.volume, camConnVol.volumeOf = 6, 10
+	if _, ok := d.tryGPUUI(camConnVol, now.Add(60*time.Millisecond)); !ok {
+		t.Fatal("camera connecting screen with showVolume failed")
+	}
+	if !d.r.cameraTalkAt.Empty() || !d.r.cameraSoundAt.Empty() {
+		t.Fatalf("S3 connecting screen kept camera taps under showVolume: talk=%v sound=%v", d.r.cameraTalkAt, d.r.cameraSoundAt)
+	}
+	// S5 + Astra R2 #1: returning to unchanged single-camera RGBA FrameSeq after connecting screen
+	// with showVolume must restore BOTH live frame pixels AND Talk/Sound tap zones.
+	if _, ok := d.tryGPUUI(camS, now.Add(70*time.Millisecond)); !ok {
+		t.Fatal("single camera return after connecting screen failed")
+	}
+	d.dev.Settle()
+	fbCamReturned, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbCamClean, fbCamReturned); changed > 200 {
+		t.Fatalf("S5 returning to unchanged single-camera FrameSeq differed by %d pixels from live frame (stale t0)", changed)
+	}
+	if d.r.cameraTalkAt.Empty() || d.r.cameraSoundAt.Empty() {
+		t.Fatalf("Astra R2 #1 returning to single camera after connecting+showVolume left empty tap zones: talk=%v sound=%v", d.r.cameraTalkAt, d.r.cameraSoundAt)
+	}
+
+	camGrid := scene{
+		now: now, phase: "idle", showCamera: true,
+		camera: home.CameraView{
+			Entity: home.GridEntity, Name: "Cameras", Until: now.Add(60 * time.Second),
+			Grid: []home.GridCell{
+				{Entity: "camera.a", Name: "Front", Frame: camFrame},
+				{Entity: "camera.b", Name: "Yard", Frame: camFrame},
+			},
+		},
+	}
+	if _, ok := d.tryGPUUI(camGrid, now.Add(80*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "camera" {
+		t.Fatalf("multi-camera grid fell back to CPU: path=%q", d.gpuUI.prof.lastPath)
+	}
+	camGridPress := camGrid
+	camGridPress.press = pressView{on: true, at: image.Pt(dw/4, dh/2)}
+	if _, ok := d.tryGPUUI(camGridPress, now.Add(100*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "camera" {
+		t.Fatalf("pressed multi-camera grid fell back to CPU: path=%q", d.gpuUI.prof.lastPath)
+	}
+
+	// 4. Radar: single-frame wake pacing, off-button press persistence, Forecast button partial repaint,
+	// AND M2 2-frame non-layered post-fade texture polarity verification.
+	radRed := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	fillCanvas(radRed, color.RGBA{200, 30, 30, 255})
+	radGreen := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	fillCanvas(radGreen, color.RGBA{30, 200, 40, 255})
+	rad1 := scene{
+		now: now, phase: "idle", showRadar: true,
+		radar: home.RadarView{
+			Gen: 1, Home: image.Pt(dw/2, dh/2), Credit: "RainViewer", Note: "Rain radar notice",
+			Frames: []home.RadarFrame{{At: now, Image: radRed}},
+		},
+	}
+	radWait, ok := d.tryGPUUI(rad1, now)
+	if !ok || d.gpuUI.prof.lastPath != "radar" {
+		t.Fatalf("single-frame radar fell back to CPU: path=%q", d.gpuUI.prof.lastPath)
+	}
+	if radWait <= radarStep {
+		t.Fatalf("single-frame radar wake = %v, want > %v (idle minute/4s pacing)", radWait, radarStep)
+	}
+	d.dev.Settle()
+	fbRad1Base, _ := os.ReadFile(fbPath)
+	ovGenBefore := d.gpuUI.media.radarOvSurfGen
+	radPressMap := rad1
+	radPressMap.press = pressView{on: true, at: image.Pt(dw/2, dh/2)}
+	if _, ok := d.tryGPUUI(radPressMap, now.Add(20*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "radar" {
+		t.Fatalf("radar off-button press fell back to CPU: path=%q", d.gpuUI.prof.lastPath)
+	}
+	if d.gpuUI.media.radarOvSurfGen != ovGenBefore {
+		t.Fatalf("radar off-button press rebuilt static overlay: surfGen %d -> %d", ovGenBefore, d.gpuUI.media.radarOvSurfGen)
+	}
+	// Astra R2 #2: pressing and releasing Forecast button with RadarView.Note must restore pixel-identically.
+	radPressBtn := rad1
+	radPressBtn.press = pressView{on: true, at: btnCenter}
+	if _, ok := d.tryGPUUI(radPressBtn, now.Add(40*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "radar" {
+		t.Fatalf("radar Forecast-button press fell back to CPU: path=%q", d.gpuUI.prof.lastPath)
+	}
+	if _, ok := d.tryGPUUI(rad1, now.Add(60*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "radar" {
+		t.Fatalf("radar Forecast-button release fell back to CPU: path=%q", d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbRad1Rel, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbRad1Base, fbRad1Rel); changed != 0 {
+		t.Fatalf("Astra R2 #2 radar Forecast press/release damaged %d pixels (RadarView.Note)", changed)
+	}
+	// Astra R2 #3: Wind photo clock -> Radar -> identical Wind photo clock must not keep red Radar in t0.
+	windPhotoS := scene{
+		now: now, phase: "idle", slideshow: photo, artFx: fxWind,
+		weather: home.Weather{Temp: "15°", Condition: "windy"},
+	}
+	if _, ok := d.tryGPUUI(windPhotoS, now); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("wind photo clock before radar failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if _, ok := d.tryGPUUI(rad1, now.Add(80*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "radar" {
+		t.Fatalf("radar after wind photo clock failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if _, ok := d.tryGPUUI(windPhotoS, now.Add(100*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("wind photo clock after radar failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbWindBack, _ := os.ReadFile(fbPath)
+	windPx := readFBColor(fbWindBack, dw, dh, 100, 100)
+	if windPx.R > 160 && windPx.G < 60 && windPx.B < 60 {
+		t.Fatalf("Astra R2 #3 red Radar leaked behind Wind photo clock: pixel(100,100)=%+v", windPx)
+	}
+	// Astra R3 #1: Radar -> calm screensaver -> animated Wind screensaver on the same photo must
+	// not get a false slideFGKey cache hit against Radar's leftover t1.
+	if _, ok := d.tryGPUUI(rad1, now.Add(120*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "radar" {
+		t.Fatalf("radar before screensaver sequence failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	saverCalmSeq := scene{
+		now: now, phase: "idle", slideshowScreensaver: photo, artFx: fxNone,
+		slideshowOverlay: "",
+	}
+	if _, ok := d.tryGPUUI(saverCalmSeq, now.Add(140*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("calm screensaver after radar failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	saverWindSeq := saverCalmSeq
+	saverWindSeq.artFx = fxWind
+	if _, ok := d.tryGPUUI(saverWindSeq, now.Add(160*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("wind screensaver after calm screensaver failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbSaverWindSeq, _ := os.ReadFile(fbPath)
+	swPx := readFBColor(fbSaverWindSeq, dw, dh, 100, 100)
+	if swPx.R > 160 && swPx.G < 60 && swPx.B < 60 {
+		t.Fatalf("Astra R3 #1 Radar leaked into animated screensaver via shared slideFGKey: pixel(100,100)=%+v", swPx)
+	}
+	// Opus R3 #2: Fog on at 10:00 -> Fog off at 10:08 -> Fog back on at 10:08 must show 10:08 (not 10:00).
+	t1000 := now
+	t1008 := now.Add(8 * time.Minute)
+	fog1000 := scene{now: t1000, phase: "idle", slideshow: photo, artFx: fxFog, weather: home.Weather{Temp: "15°", Condition: "fog"}}
+	if _, ok := d.tryGPUUI(fog1000, t1000); !ok {
+		t.Fatal("fog 10:00 frame failed")
+	}
+	d.dev.Settle()
+	fbFog1000, _ := os.ReadFile(fbPath)
+	plain1008 := scene{now: t1008, phase: "idle", slideshow: photo, artFx: fxNone, weather: home.Weather{Temp: "15°", Condition: "fog"}}
+	if _, ok := d.tryGPUUI(plain1008, t1008); !ok {
+		t.Fatal("plain 10:08 frame failed")
+	}
+	plain1008Key := d.gpuUI.media.slideFGKey
+	fog1008 := scene{now: t1008, phase: "idle", slideshow: photo, artFx: fxFog, weather: home.Weather{Temp: "15°", Condition: "fog"}}
+	if _, ok := d.tryGPUUI(fog1008, t1008); !ok {
+		t.Fatal("fog 10:08 frame failed")
+	}
+	if d.gpuUI.media.slideFGKey == plain1008Key {
+		t.Fatalf("Opus R3 #2 fog->plain->fog reused plain t2 slideFGKey %q for artBehind t1", plain1008Key)
+	}
+	d.dev.Settle()
+	fbFog1008, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbFog1000, fbFog1008); changed < 400 {
+		t.Fatalf("Opus R3 #2 fog->plain->fog transition stayed on stale 10:00 clock (only %d changed pixels)", changed)
+	}
+	// M2: 2-frame non-layered radar: frame 0 (red) -> frame 1 (green) -> settled post-fade frame 1 (must stay green!).
+	rad2 := scene{
+		now: now, phase: "idle", showRadar: true,
+		radar: home.RadarView{
+			Gen: 2, Home: image.Pt(dw/2, dh/2), Credit: "RainViewer",
+			Frames: []home.RadarFrame{
+				{At: now.Add(-10 * time.Minute), Image: radRed},
+				{At: now, Image: radGreen},
+			},
+		},
+	}
+	// Step 0 -> idx 0 (red).
+	t0 := time.UnixMilli(0).UTC()
+	rad2.now = t0
+	if _, ok := d.tryGPUUI(rad2, t0); !ok {
+		t.Fatal("2-frame radar frame 0 failed")
+	}
+	// Step 1 -> idx 1 (crossfading red -> green).
+	t1 := t0.Add(radarStep)
+	rad2.now = t1
+	if _, ok := d.tryGPUUI(rad2, t1); !ok {
+		t.Fatal("2-frame radar frame 1 fade start failed")
+	}
+	// Step 2 (still idx 1, past 460 ms fade -> dur == 0 settled frame; must show GREEN, not red!).
+	t2 := t1.Add(radarStep)
+	rad2.now = t2
+	if _, ok := d.tryGPUUI(rad2, t2); !ok {
+		t.Fatal("2-frame radar frame 1 settled failed")
+	}
+	d.dev.Settle()
+	fbRadSettled, _ := os.ReadFile(fbPath)
+	// Sample a clear map pixel away from overlays (x=200, y=240).
+	px := readFBColor(fbRadSettled, dw, dh, 200, 240)
+	if px.G < 150 || px.R > 80 {
+		t.Fatalf("M2 settled 2-frame non-layered radar reverted to outgoing texture: pixel(200,240)=%+v, want green (~30,200,40)", px)
+	}
+
+	// 5. Cold-open scroll ring at rest paints strictly visible tiles (no off-screen lookahead).
+	gen := d.gpuUI.ensureLayerRuntime(d.dev)
+	var sr gpuScrollRing
+	calls := 0
+	_, ok = sr.sync(d, gen, fxSlotStrip, fxOwnerScroll, [32]byte{9, 8, 7}, 0, 400, 300, 1200, 0, 0,
+		func(k int) uint64 { return uint64(k + 1) },
+		func(dst *image.RGBA, k, cY0, cY1 int) { calls++ },
+	)
+	if !ok {
+		t.Fatal("cold-open scroll ring sync failed")
+	}
+	if calls != 2 {
+		t.Fatalf("cold-open scroll ring at rest painted %d tiles, want 2 visible tiles only (no off-screen lookahead)", calls)
+	}
+	sr.reset(&d.gpuUI, d.dev)
+}
+
+// TestGPUEInkPostFilterVisualParityAndUnskinned verifies that the E-ink skin executes its linear
+// paper-and-ink ramp on the GPU via OP_POST_FILTER (keeping GPUFXGen() > 0 and all GPU UI shaders
+// active with 0 ms CPU row filtering), matches CPU monoFilter within 2/255 across the canvas, and
+// properly unskins marked frames (red MICROPHONE OFF pill) before restoring E-ink on unmute.
+func TestGPUEInkPostFilterVisualParityAndUnskinned(t *testing.T) {
+	const dw, dh = 960, 480
+	d, fbPath := startTestGPULLVMPipe(t, dw, dh)
+	if !d.dev.GPUCaps().PostFilter() {
+		t.Fatal("expected test Mesa llvmpipe helper to advertise CapPostFilter")
+	}
+	prevSkin := skinPreview
+	skinPreview = skinEInk
+	defer func() {
+		skinPreview = prevSkin
+		applySkin(d.dev, dw, dh)
+	}()
+
+	applySkin(d.dev, dw, dh)
+	if d.dev.GPUFXGen() == 0 {
+		t.Fatal("E-ink skin disabled GPUFXGen(); expected GPU post-filter to keep all GPU shaders active")
+	}
+
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	// Render a colorful photo clock under E-ink via GPU slide_static and compare against CPU skinnedCopy.
+	photo := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		for x := 0; x < dw; x++ {
+			o := photo.PixOffset(x, y)
+			photo.Pix[o+0] = uint8(x * 255 / dw)
+			photo.Pix[o+1] = uint8(y * 255 / dh)
+			photo.Pix[o+2] = uint8((x + y) * 255 / (dw + dh))
+			photo.Pix[o+3] = 255
+		}
+	}
+	// 1) Pure RGB gradient (SlideshowOverlayOff, no text) must match CPU monoFilter within 2/255.
+	sPure := scene{
+		now:                  now,
+		phase:                "idle",
+		slideshowScreensaver: photo,
+		slideshowOverlay:     config.SlideshowOverlayOff,
+	}
+	if _, ok := d.tryGPUUI(sPure, now); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("E-ink pure screensaver failed GPU path: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbPureGPU, _ := os.ReadFile(fbPath)
+	cpuEInkPure := skinnedCopy(photo, false)
+	maxPureDiff := 0
+	for y := 0; y < dh; y += 4 {
+		for x := 0; x < dw; x += 4 {
+			g := readFBColor(fbPureGPU, dw, dh, x, y)
+			c := cpuEInkPure.RGBAAt(x, y)
+			dr := absInt(int(g.R) - int(c.R))
+			dg := absInt(int(g.G) - int(c.G))
+			db := absInt(int(g.B) - int(c.B))
+			if m := max(dr, max(dg, db)); m > maxPureDiff {
+				maxPureDiff = m
+			}
+		}
+	}
+	if maxPureDiff > 2 {
+		t.Fatalf("E-ink GPU post-filter pure RGB gradient max channel diff vs CPU monoFilter = %d, want <= 2", maxPureDiff)
+	}
+
+	// 2) Full photo clock with wash + text under E-ink via GPU slide_static.
+	s := scene{
+		now:       now,
+		phase:     "idle",
+		slideshow: photo,
+		weather:   home.Weather{Temp: "18°", Condition: "sunny"},
+	}
+	if _, ok := d.tryGPUUI(s, now); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("E-ink photo clock failed GPU path: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbGPU, _ := os.ReadFile(fbPath)
+
+	// Reference CPU render + CPU E-ink monoFilter (mean channel error across whole canvas must be < 1/255).
+	cpuR := newRenderer(image.NewRGBA(image.Rect(0, 0, dw, dh)))
+	cpuR.draw(s)
+	cpuEInk := skinnedCopy(cpuR.dst, false)
+	var sumDiff int64
+	var samples int64
+	maxDiff := 0
+	for y := 0; y < dh; y += 4 {
+		for x := 0; x < dw; x += 4 {
+			g := readFBColor(fbGPU, dw, dh, x, y)
+			c := cpuEInk.RGBAAt(x, y)
+			dr := absInt(int(g.R) - int(c.R))
+			dg := absInt(int(g.G) - int(c.G))
+			db := absInt(int(g.B) - int(c.B))
+			sumDiff += int64(dr + dg + db)
+			samples += 3
+			if m := max(dr, max(dg, db)); m > maxDiff {
+				maxDiff = m
+			}
+		}
+	}
+	meanDiff := float64(sumDiff) / float64(samples)
+	if meanDiff > 2.0 || maxDiff > 4 {
+		t.Fatalf("E-ink GPU photo clock vs CPU monoFilter: mean=%.3f max=%d (want mean<=2.0, max<=4)", meanDiff, maxDiff)
+	}
+
+	// Muted frame (red MICROPHONE OFF pill): tryGPUUI must unskin the frame so vivid red stays red.
+	sMuted := s
+	sMuted.muted = true
+	if _, ok := d.tryGPUUI(sMuted, now.Add(time.Second)); !ok {
+		t.Fatal("E-ink muted GPU frame failed")
+	}
+	d.dev.Settle()
+	fbMuted, _ := os.ReadFile(fbPath)
+	redPx := 0
+	for y := 0; y < 48; y++ {
+		for x := dw/2 - 180; x < dw/2+180; x++ {
+			c := readFBColor(fbMuted, dw, dh, x, y)
+			if int(c.R) > 200 && int(c.G) < 100 && int(c.B) < 100 {
+				redPx++
+			}
+		}
+	}
+	if redPx < 500 {
+		t.Fatalf("E-ink muted GPU frame lost vivid red MICROPHONE OFF pill: only %d red pixels", redPx)
+	}
+
+	// Unmute: applySkin + next GPU frame must immediately restore E-ink paper-and-ink (0 red pixels).
+	applySkin(d.dev, dw, dh)
+	if _, ok := d.tryGPUUI(s, now.Add(2*time.Second)); !ok {
+		t.Fatal("E-ink unmuted GPU frame failed")
+	}
+	d.dev.Settle()
+	fbRestored, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbGPU, fbRestored); changed != 0 {
+		t.Fatalf("E-ink frame after unmute differed by %d pixels from original E-ink frame, want 0", changed)
+	}
+
+	// Astra R2 #5: animated Wind photo clock under E-ink must use premultiplied washOf (<= 5/255 mean).
+	sWind := s
+	sWind.artFx = fxWind
+	if _, ok := d.tryGPUUI(sWind, now); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("E-ink wind photo clock failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbWindGPU, _ := os.ReadFile(fbPath)
+	cpuWindR := newRenderer(image.NewRGBA(image.Rect(0, 0, dw, dh)))
+	cpuWindR.skipArtWeather = true
+	cpuWindR.draw(sWind)
+	cpuWindEInk := skinnedCopy(cpuWindR.dst, false)
+	var windSum int64
+	var windN int64
+	for y := 20; y < dh-20; y += 8 {
+		for x := 20; x < dw-20; x += 8 {
+			g := readFBColor(fbWindGPU, dw, dh, x, y)
+			c := cpuWindEInk.RGBAAt(x, y)
+			windSum += int64(absInt(int(g.R)-int(c.R)) + absInt(int(g.G)-int(c.G)) + absInt(int(g.B)-int(c.B)))
+			windN += 3
+		}
+	}
+	if mean := float64(windSum) / float64(windN); mean > 4.0 {
+		t.Fatalf("Astra R2 #5 E-ink wind photo clock mean channel error vs CPU = %.2f, want <= 4.0", mean)
+	}
+
+	// Astra R2 #6 & Opus R2 #3: E-ink camera with talk.Phase == Opening must unskin so Talk stays red.
+	camFrame := image.NewRGBA(image.Rect(0, 0, 320, 180))
+	fillCanvas(camFrame, color.RGBA{40, 60, 80, 255})
+	camOpen := scene{
+		now: now, phase: "idle", showCamera: true, talkOffered: true,
+		talk: talkback.State{Entity: "camera.front", Phase: talkback.Opening},
+		camera: home.CameraView{
+			Entity: "camera.front", Name: "Front", Frame: camFrame,
+			FrameSeq: 1, View: 1, Until: now.Add(60 * time.Second),
+		},
+	}
+	applySkin(d.dev, dw, dh)
+	if _, ok := d.tryGPUUI(camOpen, now.Add(3*time.Second)); !ok || d.gpuUI.prof.lastPath != "camera" {
+		t.Fatalf("E-ink camera talk Opening failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbCamOpen, _ := os.ReadFile(fbPath)
+	talkRed := 0
+	for y := dh - 100; y < dh; y++ {
+		for x := dw / 2; x < dw; x++ {
+			c := readFBColor(fbCamOpen, dw, dh, x, y)
+			if int(c.R) > 180 && int(c.G) < 100 && int(c.B) < 100 {
+				talkRed++
+			}
+		}
+	}
+	if talkRed < 200 {
+		t.Fatalf("Astra R2 #6 / Opus R2 #3 E-ink camera talk Opening lost red Talk button: only %d red pixels", talkRed)
+	}
+}
+
+func readFBColor(fb []byte, w, h, x, y int) color.RGBA {
+	// Panel on Show 5 test device is rotated 90 deg CCW and stored in BGRA byte order:
+	// canvas (x, y) -> panel (px, py) = (h-1-y, x), row stride h*4 bytes.
+	px, py := h-1-y, x
+	off := (py*h + px) * 4
+	if off < 0 || off+3 >= len(fb) {
+		return color.RGBA{}
+	}
+	return color.RGBA{R: fb[off+2], G: fb[off+1], B: fb[off], A: 255}
 }

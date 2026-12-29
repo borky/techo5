@@ -474,6 +474,8 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 		Unreachable:     lb.Unreachable,
 		GPUAdjustLive:   liveAdj,
 		GPUDragGhost:    lb.Editing,
+		PrePlan:         plan,
+		PreTheme:        &th,
 	}
 	if !lb.Editing {
 		optsZones := optsBase

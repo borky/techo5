@@ -563,4 +563,43 @@ func TestLLVMPipeCompileAndPresentSpotShaders(t *testing.T) {
 	if d.gpuSpot.cueBaseKey == kCue2 {
 		t.Fatal("Spot GPU Cue key did not change when s.nextAlarm changed")
 	}
+
+	// Opus R3 #1: Spot E-ink GPU post-filter keeps GPUFXGen() > 0 while unskinned video frames
+	// (matching display_spot.go's live/waiting video branches) stay in vivid color.
+	prevSkin := skinPreview
+	skinPreview = skinEInk
+	defer func() {
+		skinPreview = prevSkin
+		applySkin(sdev, pw, ph)
+	}()
+	applySkin(sdev, pw, ph)
+	if sdev.GPUFXGen() == 0 {
+		t.Fatal("Spot E-ink skin disabled GPUFXGen(); expected GPU post-filter")
+	}
+	redFrame := make([]byte, pw*ph*4)
+	for i := 0; i < len(redFrame); i += 4 {
+		// Spot fb_test pixel format is BGRA (B=20, G=40, R=200, A=255).
+		redFrame[i+0], redFrame[i+1], redFrame[i+2], redFrame[i+3] = 20, 40, 200, 255
+	}
+	// With E-ink active and unskinned(sdev, true) as in display_spot.go's video branches, video stays red.
+	unskinned(sdev, true)
+	if err := sdev.PresentFrame(redFrame, image.Rectangle{}); err != nil {
+		t.Fatalf("Spot PresentFrame unskinned under E-ink failed: %v", err)
+	}
+	fbVid := readSpotFB(sdev)
+	midOff := (ph/2*pw + pw/2) * 4
+	b, g, r := fbVid[midOff], fbVid[midOff+1], fbVid[midOff+2]
+	if r < 180 || g > 60 || b > 60 {
+		t.Fatalf("Spot E-ink unskinned video lost color: BGRA=(%d,%d,%d), want ~(20,40,200)", b, g, r)
+	}
+	// Re-applying E-ink restores monochrome paper-and-ink output on the next frame.
+	applySkin(sdev, pw, ph)
+	if err := sdev.PresentFrame(redFrame, image.Rectangle{}); err != nil {
+		t.Fatalf("Spot PresentFrame filtered under E-ink failed: %v", err)
+	}
+	fbMono := readSpotFB(sdev)
+	mb, mg, mr := fbMono[midOff], fbMono[midOff+1], fbMono[midOff+2]
+	if absDiff(int(mr), int(mg)) > 15 || absDiff(int(mr), int(mb)) > 20 {
+		t.Fatalf("Spot E-ink filter did not restore monochrome after video: BGRA=(%d,%d,%d)", mb, mg, mr)
+	}
 }

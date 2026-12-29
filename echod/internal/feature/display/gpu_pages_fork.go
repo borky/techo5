@@ -1043,3 +1043,358 @@ func (d *Display) tryGPUWeatherCloudy(s scene, now time.Time) (time.Duration, bo
 	}
 	return next, true
 }
+
+// gpuClearNextBoundary returns the time until the next clear-day bird crossing begins (or ends),
+// matching weatherfx_calm.go birdCrossing so GPU frames sleep cleanly until birds appear.
+func gpuClearNextBoundary(now time.Time) time.Duration {
+	secs := float64(now.UnixMilli()) / 1000.0
+	cycle := math.Floor(secs / birdPeriod)
+	inWin := secs - cycle*birdPeriod
+	seed := windowSeed(cycle, 3000)
+	start := 20.0 + rnd(seed, 1)*(birdPeriod-20.0-birdMaxDur)
+	dur := birdMinDur + rnd(seed, 2)*(birdMaxDur-birdMinDur)
+	if inWin < start {
+		d := time.Duration((start - inWin) * float64(time.Second))
+		if d < 16*time.Millisecond {
+			return 16 * time.Millisecond
+		}
+		return d
+	}
+	if inWin < start+dur {
+		return calmFxFrame
+	}
+	nextSeed := windowSeed(cycle+1, 3000)
+	nextStart := birdPeriod + 20.0 + rnd(nextSeed, 1)*(birdPeriod-20.0-birdMaxDur)
+	d := time.Duration((nextStart - inWin) * float64(time.Second))
+	if d < 16*time.Millisecond {
+		return 16 * time.Millisecond
+	}
+	return d
+}
+
+// appendGPUClearBirdItems appends exact wing line-segment items (fxWeatherItemsShader kind=6) for
+// clear-day chevron birds when birdCrossing(secs) is active.
+func appendGPUClearBirdItems(items [][12]float32, secs float64, a image.Rectangle, k float64) [][12]float32 {
+	seed, u, ok := birdCrossing(secs)
+	if !ok || a.Empty() {
+		return items
+	}
+	sc := func(n int) float64 { return math.Round(float64(n) * max(k, 0.5)) }
+	w, h := float64(a.Dx()), float64(a.Dy())
+	dir := 1.0
+	if rnd(seed, 3) < 0.5 {
+		dir = -1.0
+	}
+	baseY := h * (0.14 + 0.24*rnd(seed, 4))
+	slope := (rnd(seed, 5) - 0.5) * h * 0.10
+	count := 3 + int(rnd(seed, 6)*3)
+	pad := sc(40)
+	leadX := -pad + u*(w+2*pad)
+	if dir < 0 {
+		leadX = w + pad - u*(w+2*pad)
+	}
+	fade := clamp01(u/0.08) * clamp01((1-u)/0.08)
+	colMode, alpha := float32(0), float32(0.36*fade)
+	if !dark() {
+		colMode, alpha = 1, float32(0.32*fade)
+	}
+	halfW := float32(math.Max(1, sc(2)*0.75) * 0.5)
+	for i := range count {
+		rank := (i + 1) / 2
+		side := 0.0
+		if i > 0 {
+			side = 1.0
+			if i%2 == 0 {
+				side = -1.0
+			}
+		}
+		bx := leadX - dir*float64(rank)*sc(18)*(0.85+0.3*rnd(seed+i, 7))
+		by := baseY + slope*(u-0.5) + side*float64(rank)*sc(11)*(0.8+0.4*rnd(seed+i, 8))
+		span := sc(7) * (0.85 + 0.3*rnd(seed+i, 9))
+		flap := math.Sin(secs*5.5 + rnd(seed+i, 10)*6.28)
+		wy := span * (0.45*flap - 0.15)
+		items = append(items,
+			[12]float32{float32(bx), float32(by), float32(bx - span), float32(by + wy), halfW, 0, 0, 0, 6, alpha, colMode, 0},
+			[12]float32{float32(bx), float32(by), float32(bx + span), float32(by + wy), halfW, 0, 0, 0, 6, alpha, colMode, 0},
+		)
+	}
+	return items
+}
+
+// appendGPUStormLightningItems appends active thunderstorm sky-flash (kind=7) and jagged bolt
+// segment (kind=6) items matching CPU weatherfx_glass.go lightning().
+func appendGPUStormLightningItems(items [][12]float32, secs float64, a, b image.Rectangle, k float64) [][12]float32 {
+	if a.Empty() {
+		return items
+	}
+	slot := int(math.Floor(secs / strikeSlot))
+	mainW := math.Max(1, math.Round(4*max(k, 0.5)))
+	for s := slot - 1; s <= slot; s++ {
+		if !strikes(s) {
+			continue
+		}
+		t := secs - (float64(s)+rnd(s, 102)*0.6)*strikeSlot
+		if t < 0 || t > 1.6 {
+			continue
+		}
+		level := strokeLevel(s, t)
+		if level < 0.02 {
+			continue
+		}
+		cloud := rnd(s, 103) < 0.3
+		strength, spread := 0.3, 0.8
+		cx := float64(b.Min.X+b.Max.X)/2 - float64(a.Min.X)
+		if cloud || b.Empty() {
+			strength, spread = 0.42, 0.5
+			cx = rnd(s, 105) * float64(a.Dx())
+		}
+		items = append(items, [12]float32{
+			0, 0, float32(a.Dx()), float32(a.Dy()),
+			float32(cx), float32(spread * float64(a.Dx())), 0, 0,
+			7, float32(level * strength), 0, 0,
+		})
+		if cloud || b.Empty() {
+			continue
+		}
+		rng := boltRand(uint32(s)*2654435761 | 1)
+		top, foot := float64(b.Min.Y), float64(b.Max.Y)-rng.next()*0.2*float64(b.Dy())
+		x0 := float64(b.Min.X) + (0.2+0.6*rng.next())*float64(b.Dx())
+		x1 := float64(b.Min.X) + (0.15+0.7*rng.next())*float64(b.Dx())
+		var segs []boltSeg
+		branches := 0
+		var channel func(x0, y0, x1, y1, w, al float64, levels int, branchy float64)
+		channel = func(x0, y0, x1, y1, w, al float64, levels int, branchy float64) {
+			pts := [][2]float64{{x0, y0}, {x1, y1}}
+			rough := 0.42
+			for range levels {
+				next := make([][2]float64, 0, 2*len(pts))
+				for i := 0; i+1 < len(pts); i++ {
+					ax, ay, bx, by := pts[i][0], pts[i][1], pts[i+1][0], pts[i+1][1]
+					l := math.Hypot(bx-ax, by-ay)
+					off := (rng.next() - 0.5) * 2 * rough * l
+					nx, ny := -(by-ay)/math.Max(l, 1e-6), (bx-ax)/math.Max(l, 1e-6)
+					next = append(next, pts[i], [2]float64{(ax+bx)/2 + nx*off, (ay+by)/2 + ny*off})
+				}
+				pts = append(next, pts[len(pts)-1])
+				rough *= 0.82
+			}
+			total := float64(len(pts) - 1)
+			for i := 0; i+1 < len(pts); i++ {
+				along := float64(i) / total
+				segs = append(segs, boltSeg{pts[i][0], pts[i][1], pts[i+1][0], pts[i+1][1],
+					w * (1 - 0.45*along), al * (1 - 0.55*along*branchy)})
+				if branches < 12 && i > 2 && i+3 < len(pts) && rng.next() < 0.09*branchy+0.03 {
+					branches++
+					dirx, diry := pts[i+1][0]-pts[i][0], pts[i+1][1]-pts[i][1]
+					l := math.Max(math.Hypot(dirx, diry), 1e-6)
+					turn := (0.4 + 0.6*rng.next()) * math.Copysign(1, rng.next()-0.5)
+					cs, sn := math.Cos(turn), math.Sin(turn)
+					ux, uy := (dirx*cs-diry*sn)/l, (dirx*sn+diry*cs)/l
+					if uy < 0.25 {
+						uy = 0.25
+					}
+					reach := (foot - top) * (0.12 + 0.28*rng.next()) * math.Max(0.5, al)
+					channel(pts[i][0], pts[i][1], pts[i][0]+ux*reach, pts[i][1]+uy*reach,
+						w*0.45, al*0.6, max(levels-2, 3), branchy*0.6)
+				}
+			}
+		}
+		channel(x0, top, x1, foot, mainW, 1, 6, 1)
+		lo, hi := math.Inf(1), math.Inf(-1)
+		for _, g := range segs {
+			lo, hi = math.Min(lo, math.Min(g.x0, g.x1)), math.Max(hi, math.Max(g.x0, g.x1))
+		}
+		if room := float64(b.Dx()); hi-lo > room {
+			mid, scale := (lo+hi)/2, room/(hi-lo)
+			cmid := float64(b.Min.X+b.Max.X) / 2
+			for i := range segs {
+				segs[i].x0 = cmid + (segs[i].x0-mid)*scale
+				segs[i].x1 = cmid + (segs[i].x1-mid)*scale
+			}
+		}
+		ox, oy := float64(a.Min.X), float64(a.Min.Y)
+		for _, g := range segs {
+			items = append(items, [12]float32{
+				float32(g.x0 - ox), float32(g.y0 - oy), float32(g.x1 - ox), float32(g.y1 - oy),
+				float32(g.w * 1.4), 0, 0, 0,
+				6, float32(0.30 * level * g.a), 2, 0,
+			})
+			items = append(items, [12]float32{
+				float32(g.x0 - ox), float32(g.y0 - oy), float32(g.x1 - ox), float32(g.y1 - oy),
+				float32(math.Max(1, g.w) * 0.5), 0, 0, 0,
+				6, float32(math.Min(1, 1.15*level) * g.a), 3, 0,
+			})
+		}
+	}
+	return items
+}
+
+// tryGPUWeatherPage is the catch-all GPU weather forecast renderer covering EVERY skyFx state
+// not routed through tryGPUWeatherCloudy or legacy tryGPUWeatherForecast — specifically fxClear
+// (including flying birds), fxNone, AND any animated sky (rain/snow/storm/fog/wind/clear-night)
+// while transient Mode B overlays (timers, volume bar, notifications, listening dot) are active.
+func (d *Display) tryGPUWeatherPage(s scene, now time.Time) (time.Duration, bool) {
+	gen := d.gpuUI.ensureLayerRuntime(d.dev)
+	if gen == 0 {
+		return 0, false
+	}
+	r := d.r
+	r.useFont()
+
+	cond := weatherNow(s.weather, s.forecast, s.now)
+	tintCol, tintW := skySunTint(s.now, s.sunRise, s.sunSet, s.sunOK, s.sunPlaced, s.sky)
+	tintStep := uint8(math.Round(tintW * 64))
+	var fh fnv64
+	fh.h = 14695981039346656037
+	for _, day := range s.forecast {
+		fh.u64(uint64(day.When.Unix()))
+		fh.str(day.Condition)
+		fh.u64(math.Float64bits(day.High))
+		fh.u64(math.Float64bits(day.Low))
+		fh.bool(day.HasHigh)
+		fh.bool(day.HasLow)
+		fh.bool(day.Night)
+		fh.u64(uint64(day.Rain))
+	}
+	key := fmt.Sprintf("wxpg|%d|%d:%d|%d|%v|%x|%s|%v|%d|%s|%s|%s|%s|%v|%v|%v|%v|%v|%v|%v|%v|%v|%s|%v|%d|%dx%d",
+		s.sky, s.now.Hour(), s.now.Minute(), clockIndex(), s.weather, fh.h, cond, tintCol, tintStep,
+		s.missed, s.slideshowTrouble, playingWord(s), s.bt.Connected,
+		s.setupAsking, s.takes.Up(), s.takes.Run, s.join.Up(),
+		walnut, cream, amber, dim, ember, screenLang(), r.faceKey(), r.textSize, r.w, r.h)
+
+	pg := &d.gpuUI.pages
+	if pg.kind != "wx_page" || pg.gen != gen || pg.key != key || d.gpuUI.texOwner[fxSlotPage] != fxOwnerPages {
+		var top int
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerPages, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			r.press.on = false
+			r.weatherPageKept(s)
+			r.footer(s)
+			r.dst = origDst
+			r.press = origPress
+			top = brightestRGBAFast(dst)
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu pages: weather page upload failed", "err", err)
+			return 0, false
+		}
+		pg.kind = "wx_page"
+		pg.gen = gen
+		pg.key = key
+		pg.keyNoPress = key
+		pg.top = max(top, weatherParticleTop(s.sky))
+	}
+
+	var set0Prog, set0Reads uint32
+	var set0Quads [][12]float32
+	var set0Params [][4]float32
+	var everyMs, untilMs uint32
+	next := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
+	if next < 50*time.Millisecond {
+		next = 50 * time.Millisecond
+	}
+
+	secs := float64(s.now.UnixMilli()) / 1000.0
+	if gpuWeatherForecastSupported(s.sky) {
+		if !d.gpuUI.weatherOK {
+			return 0, false
+		}
+		w, h := r.w, r.h
+		if d.gpuUI.weatherGen != gen || !d.gpuUI.weatherItemsOK || d.gpuUI.weatherFx != s.sky ||
+			d.gpuUI.weatherDark != dark() || d.gpuUI.weatherW != w || d.gpuUI.weatherH != h {
+			items := buildGPUWeatherItems(s.sky, w, h, r.sk())
+			if len(items) > 0 {
+				d.gpuUI.weatherGen = gen
+				d.gpuUI.weatherFx = s.sky
+				d.gpuUI.weatherDark = dark()
+				d.gpuUI.weatherW, d.gpuUI.weatherH = w, h
+				d.gpuUI.weatherItems = items
+				d.gpuUI.weatherItemsOK = true
+			}
+		}
+		if !d.gpuUI.weatherItemsOK || d.gpuUI.weatherFx != s.sky || len(d.gpuUI.weatherItems) == 0 {
+			return 0, false
+		}
+		items := d.gpuUI.weatherItems
+		stormStrike := false
+		if s.sky == fxStorm {
+			boltR := image.Rect(r.w/2-r.s(80), r.s(70), r.w/2-r.s(10), r.s(400))
+			baseN := len(items)
+			items = appendGPUStormLightningItems(append([][12]float32(nil), items...), secs, r.dst.Rect, boltR, r.sk())
+			stormStrike = len(items) > baseN
+		}
+		tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 3600.0))
+		set0Prog = fxProgWeatherItems
+		set0Reads = 1 << fxSlotPage
+		set0Quads = items
+		// refractMode = -1 samples t0 for glass raindrops instead of canvas_tex.
+		set0Params = gpuWeatherParams(tOff, -1, image.Rectangle{}, 0, 0, 0)
+		if s.sky == fxStorm {
+			if stormStrike {
+				next = min(next, 33*time.Millisecond)
+			} else {
+				next = min(next, 120*time.Millisecond)
+			}
+		}
+		if s.sky == fxClearNight {
+			if mb := gpuClearNightNextBoundary(now); mb < next {
+				next = mb
+			}
+		}
+		everyMs = gpuWeatherStepMs(s.sky, now)
+		untilMs = uint32(next.Milliseconds()) + 200
+	} else if s.sky == fxClear {
+		if !d.gpuUI.weatherOK {
+			return 0, false
+		}
+		if birds := appendGPUClearBirdItems(nil, secs, r.dst.Rect, r.sk()); len(birds) > 0 {
+			set0Prog = fxProgWeatherItems
+			set0Quads = birds
+			set0Params = gpuWeatherParams(0, 0, image.Rectangle{}, 0, 0, 0)
+		}
+		if cb := gpuClearNextBoundary(now); cb < next {
+			next = cb
+		}
+	}
+
+	d.mu.Lock()
+	wu := d.weatherUntil
+	d.mu.Unlock()
+	if !wu.IsZero() {
+		if left := wu.Sub(now); left > 0 && left < next {
+			next = max(left, 50*time.Millisecond)
+		}
+	}
+
+	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+		baseMode:       fxBaseModeT0,
+		baseReads:      1 << fxSlotPage,
+		dim0:           1,
+		dim1:           1,
+		set0Prog:       set0Prog,
+		set0Reads:      set0Reads,
+		set0Params:     set0Params,
+		set0Quads:      set0Quads,
+		everyMs:        everyMs,
+		untilMs:        untilMs,
+		baseTop:        pg.top,
+		portalPill:     image.Rectangle{},
+		clearAlerts:    true,
+		forceHeader:    s.headerShown(),
+		snapshotSource: "wx_page",
+	})
+	if !ok {
+		return 0, false
+	}
+	d.clockDrawn = ""
+	if nextCap > 0 && nextCap < next {
+		next = nextCap
+	}
+	if d.dev.LiftBusy() {
+		next = min(next, fxLiftPace)
+	}
+	return next, true
+}

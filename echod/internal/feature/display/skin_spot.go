@@ -26,7 +26,5 @@ func applySkin(p skinPanel, w, h int) {
 		colBackground, colText, colDim, colTrack = c[roleGround], c[roleText], c[roleDim], c[roleRules]
 		colAccent, colTimer = c[roleAccent], c[roleAccent]
 	}
-	if p != nil {
-		p.SetFilter(skinFilterOn(w, h))
-	}
+	applySkinFilter(p, w, h)
 }

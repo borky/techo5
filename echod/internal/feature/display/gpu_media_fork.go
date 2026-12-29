@@ -13,6 +13,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 	xdraw "golang.org/x/image/draw"
 )
@@ -34,17 +35,22 @@ import (
 const fxCrossfadeShader = `
 vec3 fx(vec2 c) {
 	vec2 uv = c / csize;
-	float t = p[0].y > 0.001 ? clamp((since + p[0].x) / p[0].y, 0.0, 1.0) : 1.0;
-	float k = t * t * (3.0 - 2.0 * t);
-	vec3 a, b;
-	if (p[1].w >= 0.5) {
-		a = texture2D(t1, uv).rgb;
-		b = texture2D(t0, uv).rgb;
+	vec3 col;
+	if (p[0].y > 0.001) {
+		float t = clamp((since + p[0].x) / p[0].y, 0.0, 1.0);
+		float k = t * t * (3.0 - 2.0 * t);
+		vec3 a, b;
+		if (p[1].w >= 0.5) {
+			a = texture2D(t1, uv).rgb;
+			b = texture2D(t0, uv).rgb;
+		} else {
+			a = texture2D(t0, uv).rgb;
+			b = texture2D(t1, uv).rgb;
+		}
+		col = mix(a, b, k);
 	} else {
-		a = texture2D(t0, uv).rgb;
-		b = texture2D(t1, uv).rgb;
+		col = p[1].w >= 0.5 ? texture2D(t0, uv).rgb : texture2D(t1, uv).rgb;
 	}
-	vec3 col = mix(a, b, k);
 	if (p[0].z > 0.001) {
 		col = mix(col, p[1].rgb, p[0].z);
 	}
@@ -62,10 +68,14 @@ type gpuMediaState struct {
 	// Slideshow crossfade cache (foreground painted directly into hole-punched t2 memfd)
 	slideGen     uint64
 	slidePrevPtr *image.RGBA
+	slidePrevArt uint64
 	slideCurPtr  *image.RGBA
+	slideCurArt  uint64
 	slideFGKey   string
 	slideFGPort  image.Rectangle
 	slideTop     int
+	slideArtKey  string
+	slideArtGen  uint64
 
 	// Screensaver weather-art cache
 	saverGen       uint64
@@ -79,7 +89,8 @@ type gpuMediaState struct {
 	radarProgOK    bool
 	radarGen       uint64
 	radarOvSurfGen uint64
-	radarBaseKey   string
+	radarMapKey    string
+	radarPressBtn  bool
 	radarGroundPtr *image.RGBA
 	radarLayered   bool
 	radarFrameIdx  int
@@ -142,15 +153,16 @@ func (g *gpuUIState) ensureRadarProgram(dev interface {
 func (g *gpuUIState) resetMedia(dev interface{ ReleaseFXTexture(uint32) }) {
 	m := &g.media
 	m.saverBaseOK = false
-	if m.slideGen == 0 && m.slideFGKey == "" && m.radarGen == 0 && m.radarBaseKey == "" &&
+	if m.slideGen == 0 && m.slideFGKey == "" && m.radarGen == 0 && m.radarMapKey == "" &&
 		g.texOwner[fxTexChrome] != fxOwnerMedia &&
 		g.texOwner[fxTexList] != fxOwnerMedia &&
 		g.texOwner[fxSlotFrozen] != fxOwnerMedia &&
 		g.texOwner[fxTexOverlay] != fxOwnerMedia {
 		return
 	}
-	m.slideGen, m.slidePrevPtr, m.slideCurPtr, m.slideFGKey = 0, nil, nil, ""
-	m.radarGen, m.radarOvSurfGen, m.radarBaseKey, m.radarHasFrame = 0, 0, "", false
+	m.slideGen, m.slidePrevPtr, m.slidePrevArt, m.slideCurPtr, m.slideCurArt, m.slideFGKey = 0, nil, 0, nil, 0, ""
+	m.slideArtKey, m.slideArtGen = "", 0
+	m.radarGen, m.radarOvSurfGen, m.radarMapKey, m.radarPressBtn, m.radarHasFrame = 0, 0, "", false, false
 	m.radarGroundPtr, m.radarLayered = nil, false
 	m.radarFrameIdx = -1
 	m.radarFrameAt = time.Time{}
@@ -193,9 +205,9 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 	m := &d.gpuUI.media
 	// Slideshow and Radar share fxOwnerMedia on t0/t1/t2 (plus t3 for layered radar);
 	// invalidate Radar cache and release warm t3 rain texture immediately on switch.
-	if m.radarGen != 0 || m.radarHasFrame || m.radarBaseKey != "" || m.radarGroundPtr != nil || m.radarLayered ||
+	if m.radarGen != 0 || m.radarHasFrame || m.radarMapKey != "" || m.radarGroundPtr != nil || m.radarLayered ||
 		d.gpuUI.texOwner[fxSlotFrozen] == fxOwnerMedia {
-		m.radarGen, m.radarOvSurfGen, m.radarBaseKey, m.radarHasFrame = 0, 0, "", false
+		m.radarGen, m.radarOvSurfGen, m.radarMapKey, m.radarPressBtn, m.radarHasFrame = 0, 0, "", false, false
 		m.radarGroundPtr, m.radarLayered = nil, false
 		m.radarFrameIdx = -1
 		m.radarFrameAt = time.Time{}
@@ -204,9 +216,11 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 		m.radarLastAt = time.Time{}
 		d.gpuUI.releaseOwned(d.dev, fxSlotFrozen, fxOwnerMedia)
 	}
+	prevArt, _ := artVersion(prev)
+	curArt, _ := artVersion(cur)
 	// Upload outgoing (t0) and incoming (t1) photos once per transition pair via hole-punched memfd
 	// so static slideshow photos do not retain ~8 MB of staging RAM on Show 8.
-	if m.slideGen != gen || m.slidePrevPtr != prev || d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia {
+	if m.slideGen != gen || m.slidePrevPtr != prev || m.slidePrevArt != prevArt || d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia {
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexChrome, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			copyRectRows(dst, prev, r.dst.Rect.Min.X, r.dst.Rect.Max.X, r.dst.Rect.Min.Y, r.dst.Rect.Max.Y)
 			return 0, 0, true
@@ -216,8 +230,10 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 			return 0, false
 		}
 		m.slidePrevPtr = prev
+		m.slidePrevArt = prevArt
+		m.slideArtKey, m.slideArtGen = "", 0
 	}
-	if m.slideGen != gen || m.slideCurPtr != cur || d.gpuUI.texOwner[fxTexList] != fxOwnerMedia {
+	if m.slideGen != gen || m.slideCurPtr != cur || m.slideCurArt != curArt || d.gpuUI.texOwner[fxTexList] != fxOwnerMedia {
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexList, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			copyRectRows(dst, cur, r.dst.Rect.Min.X, r.dst.Rect.Max.X, r.dst.Rect.Min.Y, r.dst.Rect.Max.Y)
 			return 0, 0, true
@@ -227,6 +243,7 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 			return 0, false
 		}
 		m.slideCurPtr = cur
+		m.slideCurArt = curArt
 	}
 
 	// Determine wash and whether a foreground overlay is needed.
@@ -281,9 +298,13 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 		everyMs, untilMs = 0, 0
 		nextWait = min(nextWait, fxLiftPace)
 	}
+	washCol := walnut
+	if !dark() {
+		washCol = cream
+	}
 	params := [][4]float32{
 		{float32(elapsed.Seconds()), float32(dur.Seconds()), washAlpha, 1},
-		{float32(walnut.R) / 255, float32(walnut.G) / 255, float32(walnut.B) / 255, 0},
+		{float32(washCol.R) / 255, float32(washCol.G) / 255, float32(washCol.B) / 255, 0},
 	}
 	reads := uint32((1 << fxTexChrome) | (1 << fxTexList) | (1 << fxTexOverlay))
 	if !d.dev.PresentFX(true, fxProgCrossfade, params, reads, everyMs, untilMs, m.slideTop) {
@@ -298,10 +319,357 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 	return nextWait, true
 }
 
-// tryGPUScreensaverWeatherFX runs 30 fps GPU rain/snow/glass-droplets over the weather-art
+// styleShowsSeconds reports whether st visibly advances every second (analog second hand,
+// binary clock seconds) so static photo clocks keep second-precision keys and 1 s pacing.
+func styleShowsSeconds(st string) bool {
+	return st == styleAnalog || st == styleBinary
+}
+
+// photoIdleStep is the idle wakeup ceiling for settled minute-only photo clocks and single-frame
+// radar (matching tryGPUGlowClock's 4 s cap so popupTick/idleDimTick/awayTick stay responsive
+// without re-presenting every second).
+const photoIdleStep = 4 * time.Second
+
+// tryGPUSlideshowStatic keeps settled Background photo clocks and Photo Screensavers on the GPU
+// after crossfade completes, uploading each photo once into t0 and repainting only the transparent
+// clock/date/caption foreground in t2 on minute ticks or presses instead of blending 4 MB on CPU.
+// Also handles animated weather art behind the clock (fxStorm, fxFog, fxWind on Background photo
+// clocks, and any supported animated weather on Photo Screensavers with a clock overlay) via the
+// unified layer pipeline so lightning/fog/wind/rain stay behind clock digits on the GPU.
+func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, bool) {
+	if (s.slideshow == nil && s.slideshowScreensaver == nil) || s.phase != "idle" ||
+		s.nowPlaying || s.photoHide != nil || s.showDrawer || s.showSheet || s.showDash ||
+		s.showWeather || s.showCalendar || s.showDeck || s.showCamera || s.showAlert ||
+		s.showCast || s.showRadar || s.eq != nil || s.addonPage != nil || s.addonFace != nil ||
+		s.custom.name != "" || s.sunrise > 0 || d.r.rainbowCovering(s) ||
+		gpuTakeoverBlocked(s) || s.ytapp != nil {
+		return 0, false
+	}
+	if s.slideshow != nil && s.slideshowScreensaver == nil && (c64Skin() || s.style.style() == styleFlip || d.r.flipBusy(now)) {
+		return 0, false
+	}
+	if p := skinPack(); p != nil && p.Card.Blur > 0 {
+		return 0, false
+	}
+	clockArtBehind := s.slideshow != nil && s.slideshowScreensaver == nil &&
+		(s.artFx == fxStorm || s.artFx == fxFog || s.artFx == fxWind)
+	saverArtBehind := s.slideshowScreensaver != nil &&
+		(s.slideshowOverlay != config.SlideshowOverlayOff || len(s.slideshowCaptions) > 0 || s.slideshowCollageTitle != "") &&
+		gpuWeatherForecastSupported(s.artFx)
+	artBehind := clockArtBehind || saverArtBehind
+	if artBehind && skyCovered(s) {
+		// CPU suppresses photo/screensaver weather while covered (e.g. showVolume).
+		return 0, false
+	}
+	if !artBehind && (gpuOverlayActive(s) || (s.artFx != fxNone && !s.artFx.calm())) {
+		return 0, false
+	}
+	cur := s.slideshow
+	if s.slideshowScreensaver != nil {
+		cur = s.slideshowScreensaver
+	}
+	r := d.r
+	if cur == nil || cur.Rect.Size() != r.dst.Rect.Size() {
+		return 0, false
+	}
+	artGen, isArt := artVersion(cur)
+	showsSec := s.slideshowScreensaver == nil && styleShowsSeconds(s.style.style())
+	perMinute := len(runningTimers(s)) == 0 && s.call.Phase == phone.Idle && !showsSec
+	keyScene := s
+	if perMinute {
+		keyScene.now = s.now.Truncate(time.Minute)
+	}
+	if artBehind {
+		keyScene.artFx = fxNone
+	}
+	ckey := clockFrameKey(keyScene)
+	if ckey == "" && s.slideshowScreensaver == nil {
+		return 0, false
+	}
+	washAlpha := float32(slideshowWash) / 255.0
+	if s.slideshowScreensaver != nil && s.slideshowOverlay == config.SlideshowOverlayOff {
+		washAlpha = 0
+	}
+	fgCountdown := 0
+	if s.saverCountdown {
+		fgCountdown = int(min(max(s.saverDone, 0), 1)*200 + 0.5)
+	}
+	pressSig := ""
+	if s.press.on {
+		pressSig = fmt.Sprintf("|P:%d,%d", s.press.at.X, s.press.at.Y)
+	}
+	fgKey := fmt.Sprintf("slst|%v|%p|%d|%s|%v|%v|%v|%v|%s|%v|%d|%v|%v|%v|%v|%v|%dx%d%s",
+		artBehind, cur, artGen, ckey, s.slideshowOverlay, s.slideshowClockAt, s.saverWeather,
+		s.slideshowCaptions, s.slideshowCollageTitle, s.saverCountdown, fgCountdown,
+		s.callButton, s.strip, walnut, cream, r.faceKey(), r.w, r.h, pressSig)
+
+	m := &d.gpuUI.media
+	if m.radarGen != 0 || m.radarHasFrame || m.radarMapKey != "" || m.radarGroundPtr != nil || m.radarLayered ||
+		d.gpuUI.texOwner[fxSlotFrozen] == fxOwnerMedia {
+		m.radarGen, m.radarOvSurfGen, m.radarMapKey, m.radarPressBtn, m.radarHasFrame = 0, 0, "", false, false
+		m.radarGroundPtr, m.radarLayered = nil, false
+		m.radarFrameIdx = -1
+		m.radarFrameAt = time.Time{}
+		m.radarClockMin = time.Time{}
+		m.radarSwap = false
+		m.radarLastAt = time.Time{}
+		d.gpuUI.releaseOwned(d.dev, fxSlotFrozen, fxOwnerMedia)
+	}
+
+	if artBehind {
+		gen := d.gpuUI.ensureLayerRuntime(d.dev)
+		if gen == 0 || !d.gpuUI.weatherOK {
+			return 0, false
+		}
+		washCol := walnut
+		if !dark() {
+			washCol = cream
+		}
+		artBgKey := fmt.Sprintf("slart|%p|%d|%v|%.3f|%dx%d", cur, artGen, washCol, washAlpha, r.w, r.h)
+		if m.slideArtGen != gen || m.slideArtKey != artBgKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerMedia {
+			var bgTop int
+			err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+				if washAlpha > 0.001 {
+					r.washed.lay(dst, cur, washOf(washCol, slideshowWash))
+				} else {
+					copyRectRows(dst, cur, r.dst.Rect.Min.X, r.dst.Rect.Max.X, r.dst.Rect.Min.Y, r.dst.Rect.Max.Y)
+				}
+				bgTop = brightestRGBAFast(dst)
+				return 0, 0, true
+			})
+			if err != nil {
+				slog.Warn("gpu ui: static slideshow art bg upload failed", "err", err)
+				return 0, false
+			}
+			m.slideArtGen = gen
+			m.slideArtKey = artBgKey
+			m.slidePrevPtr, m.slidePrevArt = nil, 0
+			m.slideTop = max(bgTop, weatherParticleTop(s.artFx))
+		}
+		unpinBG := d.gpuUI.pinSlots(1 << fxSlotPage)
+		if m.slideGen != gen || m.slideFGKey != fgKey || d.gpuUI.texOwner[fxSlotStrip] != fxOwnerMedia {
+			var fgTop int
+			err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotStrip, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+				clear(dst.Pix)
+				origDst := r.dst
+				r.dst = dst
+				r.transparentGround = true
+				r.skipArtWeather = true
+				r.draw(s)
+				r.skipArtWeather = false
+				r.transparentGround = false
+				m.slideFGPort = r.portalPillAt()
+				fgTop = brightestRGBAFast(dst)
+				r.dst = origDst
+				return 0, 0, true
+			})
+			if err != nil {
+				unpinBG()
+				slog.Warn("gpu ui: static slideshow art fg upload failed", "err", err)
+				return 0, false
+			}
+			m.slideFGKey = fgKey
+			m.slideCurPtr, m.slideCurArt = nil, 0
+			m.slideTop = max(m.slideTop, fgTop)
+		}
+		unpinBG()
+		m.slideGen = gen
+
+		w, h := r.w, r.h
+		if d.gpuUI.weatherGen != gen || !d.gpuUI.weatherItemsOK || d.gpuUI.weatherFx != s.artFx ||
+			d.gpuUI.weatherDark != dark() || d.gpuUI.weatherW != w || d.gpuUI.weatherH != h {
+			items := buildGPUWeatherItems(s.artFx, w, h, r.sk())
+			if len(items) == 0 {
+				return 0, false
+			}
+			d.gpuUI.weatherGen = gen
+			d.gpuUI.weatherFx = s.artFx
+			d.gpuUI.weatherDark = dark()
+			d.gpuUI.weatherW, d.gpuUI.weatherH = w, h
+			d.gpuUI.weatherItems = items
+			d.gpuUI.weatherItemsOK = true
+		}
+		items := d.gpuUI.weatherItems
+		stormStrike := false
+		if s.artFx == fxStorm {
+			boltR := image.Rect(r.w/5, 0, r.w*4/5, r.h/2)
+			baseN := len(items)
+			items = appendGPUStormLightningItems(append([][12]float32(nil), items...), float64(s.now.UnixMilli())/1000.0, r.dst.Rect, boltR, r.sk())
+			stormStrike = len(items) > baseN
+		}
+		tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 3600.0))
+		set0Params := gpuWeatherParams(tOff, -1, image.Rectangle{}, 0, 0, 0)
+		set1Quads := [][12]float32{{
+			0, 0, float32(r.w), float32(r.h),
+			0, 0, float32(r.w), float32(r.h),
+			0, 1.0, 0, 0,
+		}}
+		next := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
+		if !perMinute || s.saverCountdown {
+			next = min(next, time.Second)
+		} else {
+			next = min(next, photoIdleStep)
+		}
+		if s.saverStep > 0 && s.saverStep < next {
+			next = s.saverStep
+		}
+		if isArt {
+			stepRem := now.Truncate(artStep).Add(artStep).Sub(now) + 10*time.Millisecond
+			if stepRem < next {
+				next = stepRem
+			}
+		}
+		if s.artFx == fxStorm {
+			if stormStrike {
+				next = min(next, 33*time.Millisecond)
+			} else {
+				next = min(next, 120*time.Millisecond)
+			}
+		}
+		if s.artFx == fxClearNight {
+			if mb := gpuClearNightNextBoundary(now); mb < next {
+				next = mb
+			}
+		}
+		if next < 33*time.Millisecond {
+			next = 33 * time.Millisecond
+		}
+		everyMs := gpuWeatherStepMs(s.artFx, now)
+		untilMs := uint32(next.Milliseconds()) + 200
+		nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+			baseMode:       fxBaseModeT0,
+			baseReads:      1 << fxSlotPage,
+			dim0:           1,
+			dim1:           1,
+			set0Prog:       fxProgWeatherItems,
+			set0Reads:      1 << fxSlotPage,
+			set0Params:     set0Params,
+			set0Quads:      items,
+			set1Prog:       fxProgQuadT1,
+			set1Reads:      1 << fxSlotStrip,
+			set1TexW:       r.w,
+			set1TexH:       r.h,
+			set1Quads:      set1Quads,
+			everyMs:        everyMs,
+			untilMs:        untilMs,
+			baseTop:        m.slideTop,
+			portalPill:     m.slideFGPort,
+			clearAlerts:    false,
+			forceHeader:    s.headerShown(),
+			snapshotSource: "slide_static",
+		})
+		if !ok {
+			return 0, false
+		}
+		d.clockDrawn = ""
+		if !s.showVideo && s.phase == "idle" {
+			d.gpuUI.prewarmStep(d.dev)
+		}
+		if nextCap > 0 && nextCap < next {
+			next = nextCap
+		}
+		if d.dev.LiftBusy() {
+			return fxLiftPace, true
+		}
+		return next, true
+	}
+
+	gen := d.gpuUI.ensureCrossfadeProgram(d.dev)
+	if gen == 0 {
+		return 0, false
+	}
+
+	// Reuse cur if it is already resident in t1 (right after a crossfade) or t0; otherwise upload
+	// once into t0 so minute ticks and presses touch zero photo bytes. In fxCrossfadeShader with
+	// dur == 0, swapF >= 0.5 selects t0 and swapF < 0.5 selects t1 (matching k=1.0).
+	var photoSlot uint32 = fxTexChrome
+	var swapF float32 = 1
+	if m.slideGen == gen && m.slideCurPtr == cur && m.slideCurArt == artGen && d.gpuUI.texOwner[fxTexList] == fxOwnerMedia {
+		photoSlot = fxTexList
+		swapF = 0
+	} else if m.slideGen != gen || m.slidePrevPtr != cur || m.slidePrevArt != artGen || d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia {
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexChrome, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			copyRectRows(dst, cur, r.dst.Rect.Min.X, r.dst.Rect.Max.X, r.dst.Rect.Min.Y, r.dst.Rect.Max.Y)
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: static slideshow photo upload failed", "err", err)
+			return 0, false
+		}
+		m.slidePrevPtr = cur
+		m.slidePrevArt = artGen
+		m.slideArtKey, m.slideArtGen = "", 0
+	}
+
+	if m.slideGen != gen || m.slideFGKey != fgKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia {
+		var fgTop int
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			origDst := r.dst
+			r.dst = dst
+			r.transparentGround = true
+			r.draw(s)
+			r.transparentGround = false
+			m.slideFGPort = r.portalPillAt()
+			fgTop = brightestRGBAFast(dst)
+			r.dst = origDst
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: static slideshow fg upload failed", "err", err)
+			return 0, false
+		}
+		m.slideFGKey = fgKey
+		m.slideTop = max(brightestRGBAFast(cur), fgTop)
+	}
+	m.slideGen = gen
+
+	washCol := walnut
+	if !dark() {
+		washCol = cream
+	}
+	params := [][4]float32{
+		{0, 0, washAlpha, 1},
+		{float32(washCol.R) / 255, float32(washCol.G) / 255, float32(washCol.B) / 255, swapF},
+	}
+	reads := uint32((1 << photoSlot) | (1 << fxTexOverlay))
+	if !d.dev.PresentFX(true, fxProgCrossfade, params, reads, 0, 0, m.slideTop) {
+		return 0, false
+	}
+	r.clearGPUOverlays(m.slideFGPort, false)
+	d.gpuUI.clearCanvasFresh()
+	d.clockDrawn = ""
+	if !s.showVideo && s.phase == "idle" {
+		d.gpuUI.prewarmStep(d.dev)
+	}
+	if d.dev.LiftBusy() {
+		return fxLiftPace, true
+	}
+	next := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
+	if !perMinute || s.saverCountdown {
+		next = min(next, time.Second)
+	} else {
+		next = min(next, photoIdleStep)
+	}
+	if isArt {
+		stepRem := now.Truncate(artStep).Add(artStep).Sub(now) + 10*time.Millisecond
+		if stepRem < next {
+			next = stepRem
+		}
+	}
+	if s.press.on && next > 500*time.Millisecond {
+		next = 500 * time.Millisecond
+	}
+	if next < 50*time.Millisecond {
+		next = 50 * time.Millisecond
+	}
+	return next, true
+}
+
+// tryGPUScreensaverWeatherFX runs 30 fps GPU rain/snow/storm/glass-droplets over the weather-art
 // screensaver using the existing fxProgPassthrough + fxProgWeatherItems shaders.
 func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Duration, bool) {
-	if s.slideshowScreensaver == nil || !gpuWeatherSupported(s.artFx) || s.press.on ||
+	if s.slideshowScreensaver == nil || !gpuWeatherForecastSupported(s.artFx) || s.press.on ||
 		s.showDrawer || s.showSheet || s.showDash || s.showWeather || s.showCalendar ||
 		s.showDeck || s.showCamera || s.showAlert || s.showCast || s.showRadar || s.eq != nil ||
 		s.addonPage != nil || s.custom.name != "" || gpuBaseBlocked(s) {
@@ -318,12 +686,13 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 	keyScene := s
 	keyScene.now = s.now.Truncate(time.Minute)
 	sk := skin()
+	artGen, isArt := artVersion(s.slideshowScreensaver)
 	countdownBucket := 0
 	if s.saverCountdown {
 		countdownBucket = int(min(max(s.saverDone, 0), 1)*200 + 0.5)
 	}
-	saverKey := fmt.Sprintf("svwx|%p|%v|%v|%v|%s|%v|%v|%v|%s|%v|%v|%v|%d|%v|%s|%p|%v|%s|%v|%v|%dx%d",
-		s.slideshowScreensaver, keyScene.now.Unix(), s.slideshowOverlay, s.slideshowClockAt,
+	saverKey := fmt.Sprintf("svwx|%p|%d|%v|%v|%v|%s|%v|%v|%v|%s|%v|%v|%v|%d|%v|%s|%p|%v|%s|%v|%v|%dx%d",
+		s.slideshowScreensaver, artGen, keyScene.now.Unix(), s.slideshowOverlay, s.slideshowClockAt,
 		s.slideshowCollageTitle, s.saverWeather, s.weather.Temp, s.weather.Condition,
 		s.linkDown, s.muted, s.addonListening, s.saverCountdown, countdownBucket,
 		s.slideshowCaptions, sk, skinPackOf(sk), r.faceKey(), screenLang(), walnut, cream, r.w, r.h)
@@ -339,21 +708,30 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 
 	w, h := r.dst.Rect.Dx(), r.dst.Rect.Dy()
 	if d.gpuUI.weatherGen != gen || !d.gpuUI.weatherItemsOK || d.gpuUI.weatherFx != s.artFx ||
-		d.gpuUI.weatherW != w || d.gpuUI.weatherH != h {
+		d.gpuUI.weatherDark != dark() || d.gpuUI.weatherW != w || d.gpuUI.weatherH != h {
 		items := buildGPUWeatherItems(s.artFx, w, h, r.sk())
 		if len(items) == 0 {
 			return 0, false
 		}
 		d.gpuUI.weatherGen = gen
 		d.gpuUI.weatherFx = s.artFx
+		d.gpuUI.weatherDark = dark()
 		d.gpuUI.weatherW, d.gpuUI.weatherH = w, h
 		d.gpuUI.weatherItems = items
 		d.gpuUI.weatherItemsOK = true
 	}
 
 	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 3600.0))
+	items := d.gpuUI.weatherItems
+	stormStrike := false
+	if s.artFx == fxStorm {
+		boltR := image.Rect(r.w/5, 0, r.w*4/5, r.h/2)
+		baseN := len(items)
+		items = appendGPUStormLightningItems(append([][12]float32(nil), items...), float64(s.now.UnixMilli())/1000.0, r.dst.Rect, boltR, r.sk())
+		stormStrike = len(items) > baseN
+	}
 	itemParams := gpuWeatherParams(tOff, 1, image.Rectangle{}, 0, 0, 0)
-	if err := d.dev.SetFXItems(fxProgWeatherItems, 0, d.gpuUI.weatherItems, itemParams, 0); err != nil {
+	if err := d.dev.SetFXItems(fxProgWeatherItems, 0, items, itemParams, 0); err != nil {
 		slog.Warn("gpu ui: screensaver weather items upload failed", "err", err)
 		d.gpuUI.weatherOK = false
 		m.saverBaseOK = false
@@ -363,6 +741,19 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 	nextWait := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
 	if s.saverStep > 0 && s.saverStep < nextWait {
 		nextWait = s.saverStep
+	}
+	if isArt {
+		stepRem := now.Truncate(artStep).Add(artStep).Sub(now) + 10*time.Millisecond
+		if stepRem < nextWait {
+			nextWait = stepRem
+		}
+	}
+	if s.artFx == fxStorm {
+		if stormStrike {
+			nextWait = min(nextWait, 33*time.Millisecond)
+		} else {
+			nextWait = min(nextWait, 120*time.Millisecond)
+		}
 	}
 	if nextWait < 33*time.Millisecond {
 		nextWait = 33 * time.Millisecond
@@ -424,7 +815,7 @@ func (d *Display) uploadRadarFrame(slot uint32, src *image.RGBA, dstRect image.R
 // labels, credits, Forecast button) in premultiplied t2, updates only the 60 px top timestamp bar
 // via partial upload on each step, and crossfades radar frames (t0 -> t1) on the GPU.
 func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
-	if !s.showRadar || len(s.radar.Frames) < 2 || s.press.on ||
+	if !s.showRadar || len(s.radar.Frames) == 0 ||
 		s.showDrawer || s.showSheet || s.showDash || s.showCalendar ||
 		s.showDeck || s.showCamera || s.showAlert || s.showCast || s.eq != nil ||
 		s.addonPage != nil || s.custom.name != "" || gpuBaseBlocked(s) {
@@ -450,9 +841,12 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 	}
 
 	m := &d.gpuUI.media
-	// Radar and Slideshow share fxOwnerMedia on t0/t1/t2; invalidate Slideshow cache on switch.
-	if m.slideGen != 0 || m.slidePrevPtr != nil || m.slideCurPtr != nil || m.slideFGKey != "" {
-		m.slideGen, m.slidePrevPtr, m.slideCurPtr, m.slideFGKey = 0, nil, nil, ""
+	// Radar and Slideshow share fxOwnerMedia on t0/t1/t2; invalidate all Slideshow state (including
+	// layered art-behind-clock t0 cache) on switch.
+	if m.slideGen != 0 || m.slidePrevPtr != nil || m.slideCurPtr != nil || m.slideFGKey != "" ||
+		m.slideArtGen != 0 || m.slideArtKey != "" {
+		m.slideGen, m.slidePrevPtr, m.slidePrevArt, m.slideCurPtr, m.slideCurArt, m.slideFGKey = 0, nil, 0, nil, 0, ""
+		m.slideArtGen, m.slideArtKey = 0, ""
 	}
 	var alertSig string
 	for _, a := range s.alerts.Here {
@@ -465,14 +859,17 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 	for _, pl := range v.Places {
 		placeSig += fmt.Sprintf("|P:%s:%d,%d", pl.Name, pl.At.X, pl.At.Y)
 	}
-	baseKey := fmt.Sprintf("rad|%d|%d|%v|%v|%s|%s|%v|%v|%s|%v|%v|%v|%v|%v|%v|%dx%d|%s%s%s",
+	pressBtn := s.press.on && s.press.at.In(r.weatherButton())
+	mapKey := fmt.Sprintf("rad|%d|%d|%v|%v|%s|%s|%v|%v|%s|%v|%v|%v|%v|%v|%v|%dx%d|%s%s%s",
 		v.Gen, n, v.Home, v.Origin, v.Credit, v.Note,
 		s.muted, s.micOffSaid(), s.linkDown, s.addonListening, walnut, amber, cream, dim, r.faceKey(),
 		r.w, r.h, screenLang(), alertSig, placeSig)
 	topBandH := min(r.margin+r.s(42), r.h)
 
 	// Build full static premultiplied overlay in hole-punched t2 once per radar view, or
-	// partial-update only the top 60 px timestamp/clock band via PaintFXSurfaceRows on step/minute.
+	// partial-update only the top 60 px timestamp/clock band via PaintFXSurfaceRowsGen on step/minute.
+	// Forecast-button press changes rebuild t2 cleanly (preserving RadarView.Note, places, and alert
+	// shapes in overlapping rows) while keeping mapRebuild false so map layers t0/t1/t3 stay cached.
 	paintTopBand := func(dst *image.RGBA) {
 		clearStripRows(dst, 0, topBandH)
 		origDst := r.dst
@@ -488,7 +885,9 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 		r.dst = origDst
 	}
 	frameChanged := m.radarFrameIdx != idx || !m.radarFrameAt.Equal(f.At)
-	ovFullRebuild := m.radarGen != gen || m.radarOvSurfGen == 0 || m.radarBaseKey != baseKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia
+	mapRebuild := m.radarGen != gen || m.radarMapKey != mapKey
+	pressChanged := m.radarPressBtn != pressBtn
+	ovFullRebuild := mapRebuild || pressChanged || m.radarOvSurfGen == 0 || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia
 	if !ovFullRebuild && (frameChanged || m.radarClockMin != s.now.Truncate(time.Minute)) {
 		_, err := d.dev.PaintFXSurfaceRowsGen(fxTexOverlay, m.radarOvSurfGen, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			paintTopBand(dst)
@@ -549,7 +948,10 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 				shade(image.Rect(0, r.h-r.s(62), r.margin+r.width(r.tiny, note)+r.s(10), r.h-r.s(34)))
 				r.text(r.tiny, note, r.margin, r.h-r.s(40), amber)
 			}
+			origPress := r.press
+			r.press = s.press
 			r.weatherToggle(tr("ui_forecast"))
+			r.press = origPress
 			r.header(s)
 			ovTop = brightestRGBAFast(dst)
 			r.dst = origDst
@@ -561,7 +963,8 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 		}
 		m.radarOvSurfGen = surfGen
 		m.radarOvTop = ovTop
-		m.radarBaseKey = baseKey
+		m.radarMapKey = mapKey
+		m.radarPressBtn = pressBtn
 	}
 	m.radarClockMin = s.now.Truncate(time.Minute)
 
@@ -577,7 +980,7 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 
 	layered := v.Ground != nil && f.Rain != nil && d.gpuUI.ensureRadarProgram(d.dev) != 0
 	if layered {
-		needGround := ovFullRebuild || !m.radarLayered || m.radarGroundPtr != v.Ground ||
+		needGround := mapRebuild || !m.radarLayered || m.radarGroundPtr != v.Ground ||
 			d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia
 		if needGround {
 			if err := d.uploadRadarFrame(fxTexChrome, v.Ground, r.dst.Rect, false, true); err != nil {
@@ -626,7 +1029,7 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 			}
 		}
 	} else {
-		if ovFullRebuild || m.radarLayered || !m.radarHasFrame || d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia ||
+		if mapRebuild || m.radarLayered || !m.radarHasFrame || d.gpuUI.texOwner[fxTexChrome] != fxOwnerMedia ||
 			d.gpuUI.texOwner[fxTexList] != fxOwnerMedia {
 			if err := d.uploadRadarFrame(fxTexChrome, f.Image, r.dst.Rect, false, true); err != nil {
 				return 0, false
@@ -697,6 +1100,16 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 	d.clockDrawn = ""
 	if d.dev.LiftBusy() {
 		return fxLiftPace, true
+	}
+	if n <= 1 {
+		next := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
+		if next > photoIdleStep {
+			next = photoIdleStep
+		}
+		if next < 50*time.Millisecond {
+			next = 50 * time.Millisecond
+		}
+		return next, true
 	}
 	stepMs := radarStep.Milliseconds()
 	mod := s.now.UnixMilli() % stepMs

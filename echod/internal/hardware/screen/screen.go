@@ -163,7 +163,17 @@ type Device struct {
 // pixels at a time, y its row; nil takes it off. name tells one filter from another, so a new one
 // filters every row again. The canvas itself is not touched: drawing goes on as before, and a row
 // drawn again is filtered again from what was drawn, never from what was filtered.
-func (d *Device) SetFilter(name string, f func(row []byte, y int)) { d.filter.set(name, f) }
+func (d *Device) SetFilter(name string, f func(row []byte, y int)) {
+	d.setFilter(name, nil, f)
+}
+
+// SetAffineFilter installs a linear affine color filter (out = m * in + off * alpha) that runs
+// on the GPU when the active helper supports OP_POST_FILTER (keeping all GPU UI shaders active
+// with zero CPU row filtering), falling back automatically to the CPU row filter on framebuffer
+// scanout or older helpers.
+func (d *Device) SetAffineFilter(name string, m [9]float64, off [3]float64, fallback func(row []byte, y int)) {
+	d.setFilter(name, &gpu.PostFilter{Matrix: m, Offset: off}, fallback)
+}
 
 // source is what Present sends: the canvas, or the canvas through the filter.
 func (d *Device) source() *image.RGBA { return d.filter.over(d.canvas) }
@@ -798,11 +808,12 @@ func SetBacklightFloat(level float64) error {
 func setBacklightRaw(path string, top, raw int) error {
 	backlightMu.Lock()
 	defer backlightMu.Unlock()
-	if raw > 0 && backlightOff && layout.AthenaMainline() {
-		// Some 2nd gen Show 8 panels (JD9365, #253) stop following the level once it has been 0, until
-		// the PWM is driven full once; so a backlight coming back from off goes full first, before the
-		// level it is set to. It has to stay full a moment for the panel to take it: written straight
-		// after, the level was missed, and 5 ms was enough on the reporter's unit, so 10.
+	if raw > 0 && backlightOff && backlightFullFromOff() {
+		// Show 8 panels using JD9365/JD936x (2nd gen athena #253 and 1st gen crown on mainline
+		// 6.18) stop following the PWM level once it has been 0, until the PWM is driven full
+		// once; so a backlight coming back from off goes full first, before the level it is set
+		// to. It has to stay full a moment for the panel to take it: written straight after, the
+		// level was missed, and 5 ms was enough on the reporter's unit, so 10.
 		if err := os.WriteFile(path, []byte(strconv.Itoa(top)), 0o644); err != nil {
 			return fmt.Errorf("screen: backlight: %w", err)
 		}
@@ -814,6 +825,12 @@ func setBacklightRaw(path string, top, raw int) error {
 	}
 	backlightOff = raw == 0
 	return nil
+}
+
+// backlightFullFromOff reports whether this board's panel needs a brief full-PWM wake pulse when
+// coming back from brightness 0 (JD9365/JD936x on mainline Show 8 1st & 2nd gen). Variable for tests.
+var backlightFullFromOff = func() bool {
+	return layout.AthenaMainline() || layout.CrownMainline()
 }
 
 // backlightOff is whether the last level written was 0: until a level is written the backlight is taken

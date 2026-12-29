@@ -672,6 +672,15 @@ func (d *Display) open(b *buffer, start bool) error {
 			}
 		}
 	}
+	if d.fx.postFilter != nil && h.caps.PostFilter() {
+		if perr := d.sendPostFilterLocked(h); perr != nil {
+			slog.Warn("gpu: the post filter could not be given again", "err", perr)
+			if broken(perr) && !errors.Is(perr, syscall.ENOSYS) {
+				drop(perr)
+				return perr
+			}
+		}
+	}
 	// And draws without a lift, which the backlight was turned down for.
 	if d.gain > 1 {
 		if _, lerr := h.call(request{op: opLift, a: [7]uint32{liftWire(d.gain)}}, nil); lerr != nil {

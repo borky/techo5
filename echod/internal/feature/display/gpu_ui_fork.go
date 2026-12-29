@@ -147,7 +147,7 @@ void item() {
 		gl_Position = at(pos);
 		return;
 	}
-	if (kind >= 4.5) {
+	if (kind >= 4.5 && kind < 5.5) {
 		if (a2.w < 0.5) {
 			// Clear-night twinkling star with optional 4-point cross glint (matching weatherfx_calm.go).
 			float twinkle = 0.5 + 0.5 * sin(t * a1.z + a2.z);
@@ -182,6 +182,35 @@ void item() {
 		gl_Position = at(pos);
 		return;
 	}
+	if (kind >= 5.5 && kind < 6.5) {
+		// Exact AA line segment in box-local coords (used for clear-day birds & storm lightning bolts).
+		vec2 p0 = boxMin + a0.xy;
+		vec2 p1 = boxMin + a0.zw;
+		vec2 dvec = p1 - p0;
+		float segLen = max(length(dvec), 0.5);
+		vec2 dir = dvec / segLen;
+		vec2 perp = vec2(-dir.y, dir.x);
+		float halfW = max(a1.x, 0.5);
+		float pad = halfW + 1.0;
+		vec2 mid = 0.5 * (p0 + p1);
+		float halfL = 0.5 * segLen;
+		vec2 pos = mid + dir * (loc.y * (halfL + pad)) + perp * (loc.x * pad);
+		v_uv = vec2(loc.x * pad, loc.y * (halfL + pad));
+		v_pos = pos;
+		v_meta = vec4(7.0, a2.y, a2.z, halfW);
+		v_clip = vec4(halfL, halfW, clipRect.z, clipRect.w);
+		gl_Position = at(pos);
+		return;
+	}
+	if (kind >= 6.5) {
+		// Storm sky flash matching CPU weatherfx_glass.go flashSky.
+		vec2 pos = mix(boxMin + a0.xy, boxMin + a0.zw, corner);
+		v_uv = corner;
+		v_pos = pos;
+		v_meta = vec4(8.0, a2.y, boxMin.x + a1.x, a1.y);
+		gl_Position = at(pos);
+		return;
+	}
 	// Refracting raindrop on the glass: cycles lifetime, fades in/out, optional slow slide.
 	float period = max(a1.w, 4.0);
 	float u = mod(t + a2.z, period);
@@ -204,13 +233,15 @@ void item() {
 }
 #else
 vec4 color() {
-	if (v_pos.x < v_clip.x || v_pos.x > v_clip.z || v_pos.y < v_clip.y || v_pos.y > v_clip.w) {
-		discard;
-	}
 	float kind = v_meta.x;
 	float alpha = v_meta.y;
 	if (alpha <= 0.002) {
 		discard;
+	}
+	if (kind < 6.5 || kind >= 7.5) {
+		if (v_pos.x < v_clip.x || v_pos.x > v_clip.z || v_pos.y < v_clip.y || v_pos.y > v_clip.w) {
+			discard;
+		}
 	}
 	if (kind < 0.5) {
 		// Soft anti-aliased rain streak tapered at both ends.
@@ -264,7 +295,7 @@ vec4 color() {
 		}
 		return vec4(col * a, a);
 	}
-	if (kind >= 5.5) {
+	if (kind >= 5.5 && kind < 6.5) {
 		// Shooting star tapered meteor tail + head (respects dark/light sky color via v_meta.z).
 		vec3 col = v_meta.z > 1.5 ? vec3(0.35, 0.42, 0.56) : vec3(0.92, 0.95, 1.0);
 		float across = 1.0 - smoothstep(0.1, 1.0, abs(v_uv.x));
@@ -274,6 +305,33 @@ vec4 color() {
 			discard;
 		}
 		return vec4(col * a, a);
+	}
+	if (kind >= 6.5 && kind < 7.5) {
+		// Exact AA capsule line segment (birds & lightning bolts).
+		float dy = max(abs(v_uv.y) - v_clip.x, 0.0);
+		float dist = length(vec2(v_uv.x, dy)) - v_clip.y;
+		float a = clamp(0.5 - dist, 0.0, 1.0) * alpha;
+		if (a <= 0.002) {
+			discard;
+		}
+		vec3 col = vec3(0.8471, 0.8314, 0.8000); // fxBirdDark
+		if (v_meta.z > 2.5) {
+			col = vec3(0.9804, 0.9843, 1.0); // fxBoltColor
+		} else if (v_meta.z > 1.5) {
+			col = vec3(0.7059, 0.7529, 1.0); // fxBoltGlow
+		} else if (v_meta.z > 0.5) {
+			col = vec3(0.2667, 0.2824, 0.3216); // fxBirdLight
+		}
+		return vec4(col * a, a);
+	}
+	if (kind >= 7.5) {
+		// Storm sky flash (fxFlashSky = 0xd6, 0xdc, 0xff).
+		float e = (v_pos.x - v_meta.z) / max(v_meta.w, 1.0);
+		float k = alpha * (1.0 - 0.65 * clamp(v_uv.y, 0.0, 1.0)) * (0.35 + 0.65 * exp(-e * e));
+		if (k <= 0.002) {
+			discard;
+		}
+		return vec4(vec3(0.8392, 0.8627, 1.0) * k, k);
 	}
 	// Optical raindrop on glass: inverted refracted backdrop (canvas or t0), or specular-only
 	// translucent droplet when p[1].w == 0 (scrolled dashboard pictures).
@@ -1293,13 +1351,20 @@ func (r *renderer) clearStaleGPUPageZones(s scene) {
 // scrolling, Glow clock, Cue voice-turn light and Forecast weather animations on the GPU using
 // OP_FX_*. Returns (nextWait, true) when handled; false falls back cleanly to CPU.
 func (d *Display) tryGPUUI(s scene, now time.Time) (next time.Duration, ok bool) {
+	plain := gpuFramePlain(s)
 	defer func() {
-		if ok && d.r != nil {
-			d.r.clearStaleGPUPageZones(s)
-			if !s.showCamera {
-				d.gpuUI.cam.ovKey = ""
-				d.gpuUI.cam.nv12OverKey = ""
+		if ok {
+			d.shotPlain = plain
+			if d.r != nil {
+				d.r.clearStaleGPUPageZones(s)
+				if !s.showCamera {
+					d.gpuUI.cam.ovKey = ""
+					d.gpuUI.cam.nv12OverKey = ""
+				}
 			}
+		} else if plain && d.dev != nil {
+			w, h := d.dev.Size()
+			applySkinFilter(d.dev, w, h)
 		}
 	}()
 	// Track drawer and dashboard open/close transitions before every early return (including shots
@@ -1316,6 +1381,9 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (next time.Duration, ok bool)
 	if d.dev == nil || d.r == nil || len(d.shots) > 0 {
 		d.gpuUI.drawerClose.active = false
 		return 0, false
+	}
+	if plain {
+		unskinned(d.dev, true)
 	}
 	if next, ok := d.tryGPUVolume(s, now); ok {
 		d.gpuUI.drawerClose.active = false
@@ -1399,10 +1467,32 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (next time.Duration, ok bool)
 			d.gpuUI.prof.lastPath = "nowplaying"
 			return next, true
 		}
-		if s.showWeather && s.sky == fxCloudy && !s.press.on && !gpuBaseBlocked(s) && !s.showCamera && !s.showAlert &&
+		if s.showWeather && !gpuTakeoverBlocked(s) && s.ytapp == nil && !s.showCamera && !s.showAlert &&
 			!s.showCalendar && s.addonPage == nil && s.custom.name == "" && !s.showCast && !s.showDeck && !s.showRadar {
-			if next, ok := d.tryGPUWeatherCloudy(s, now); ok {
-				d.gpuUI.prof.lastPath = "wx_cloudy"
+			if s.sky == fxCloudy {
+				d.gpuUI.forecastBaseOK = false
+				if next, ok := d.tryGPUWeatherCloudy(s, now); ok {
+					d.gpuUI.resetMedia(d.dev)
+					d.gpuUI.prof.lastPath = "wx_cloudy"
+					return next, true
+				}
+			}
+			if !gpuOverlayActive(s) && gpuWeatherForecastSupported(s.sky) {
+				d.gpuUI.resetPages(d.dev)
+				if next, ok := d.tryGPUWeatherForecast(s, now); ok {
+					d.gpuUI.resetMedia(d.dev)
+					d.gpuUI.prof.lastPath = "wx_forecast"
+					return next, true
+				}
+				// If the animated forecast shader failed or is disabled, fall back to CPU rather
+				// than presenting a still sky via tryGPUWeatherPage.
+				d.gpuUI.forecastBaseOK = false
+				return 0, false
+			}
+			d.gpuUI.forecastBaseOK = false
+			if next, ok := d.tryGPUWeatherPage(s, now); ok {
+				d.gpuUI.resetMedia(d.dev)
+				d.gpuUI.prof.lastPath = "wx_page"
 				return next, true
 			}
 		}
@@ -1419,6 +1509,10 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (next time.Duration, ok bool)
 			d.gpuUI.prof.lastPath = "slide_xfade"
 			return next, true
 		}
+		if next, ok := d.tryGPUSlideshowStatic(s, now); ok {
+			d.gpuUI.prof.lastPath = "slide_static"
+			return next, true
+		}
 		if next, ok := d.tryGPUScreensaverWeatherFX(s, now); ok {
 			d.gpuUI.prof.lastPath = "saver_wx"
 			return next, true
@@ -1428,13 +1522,6 @@ func (d *Display) tryGPUUI(s scene, now time.Time) (next time.Duration, ok bool)
 			return next, true
 		}
 		d.gpuUI.resetMedia(d.dev)
-		if s.showWeather && gpuWeatherSupported(s.sky) && !s.press.on && !gpuBaseBlocked(s) && !s.showCamera && !s.showAlert &&
-			!s.showCalendar && s.addonPage == nil && s.custom.name == "" && !s.showCast && !s.showDeck && !s.showRadar {
-			if next, ok := d.tryGPUWeatherForecast(s, now); ok {
-				d.gpuUI.prof.lastPath = "wx_forecast"
-				return next, true
-			}
-		}
 		d.gpuUI.forecastBaseOK = false
 		return 0, false
 	}
@@ -2666,8 +2753,8 @@ func weatherParticleTop(fx skyFx) int {
 	switch fx {
 	case fxSnow, fxHail, fxSleet:
 		return 248
-	case fxRain, fxPour:
-		return 255 // glass raindrop specular highlights
+	case fxRain, fxPour, fxStorm:
+		return 255 // glass raindrop specular highlights / lightning flash
 	default:
 		return 224
 	}
@@ -2745,6 +2832,12 @@ func gpuWeatherSupported(fx skyFx) bool {
 	return fx.falls() || fx == fxFog || fx == fxWind || fx == fxClearNight
 }
 
+// gpuWeatherForecastSupported includes fxStorm for paths that emit thunderstorm lightning bolts
+// and sky flashes (Forecast page, Photo Clock weather art, and Weather-Art Screensaver).
+func gpuWeatherForecastSupported(fx skyFx) bool {
+	return gpuWeatherSupported(fx) || fx == fxStorm
+}
+
 func gpuWeatherFXBlocked(s scene) bool {
 	return !gpuWeatherSupported(s.artFx) || skyCovered(s) || skyOnPage(s) || rainbowHere(s) ||
 		s.streaming || s.listening || s.updateActive || s.longer.up()
@@ -2753,7 +2846,7 @@ func gpuWeatherFXBlocked(s scene) bool {
 // tryGPUWeatherFX runs smooth 30 fps GPU weather particles (rain, pouring, snow, sleet, hail
 // + refracting glass drops) over the kept clock backdrop (r.skyUnder) using OP_FX_ITEMS + self-timed
 // OP_FX_PRESENT. Returns (nextWait, true) when handled.
-func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (time.Duration, bool) {
+func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (next time.Duration, ok bool) {
 	if d.dev == nil || d.r == nil || len(d.shots) > 0 || !d.r.skyKept || d.r.skyUnder == nil {
 		return 0, false
 	}
@@ -2766,6 +2859,18 @@ func (d *Display) tryGPUWeatherFX(s scene, now time.Time, reuseCanvas bool) (tim
 	if light, _ := cueOver(s); light && cueLit(s.cue) {
 		return 0, false
 	}
+	plain := gpuFramePlain(s)
+	if plain {
+		unskinned(d.dev, true)
+	}
+	defer func() {
+		if ok {
+			d.shotPlain = plain
+		} else if plain && d.dev != nil {
+			w, h := d.dev.Size()
+			applySkinFilter(d.dev, w, h)
+		}
+	}()
 	gen := d.gpuUI.ensurePrograms(d.dev)
 	if gen == 0 || !d.gpuUI.weatherOK {
 		return 0, false
@@ -2872,8 +2977,16 @@ func (d *Display) tryGPUWeatherForecast(s scene, now time.Time) (time.Duration, 
 		d.gpuUI.weatherItemsOK = true
 	}
 	tOff := float32(math.Mod(float64(time.Now().UnixMilli())/1000.0, 3600.0))
+	items := d.gpuUI.weatherItems
+	stormStrike := false
+	if s.sky == fxStorm {
+		boltR := image.Rect(r.w/2-r.s(80), r.s(70), r.w/2-r.s(10), r.s(400))
+		baseN := len(items)
+		items = appendGPUStormLightningItems(append([][12]float32(nil), items...), float64(s.now.UnixMilli())/1000.0, r.dst.Rect, boltR, r.sk())
+		stormStrike = len(items) > baseN
+	}
 	itemParams := gpuWeatherParams(tOff, 1, image.Rectangle{}, 0, 0, 0)
-	if err := d.dev.SetFXItems(fxProgWeatherItems, 0, d.gpuUI.weatherItems, itemParams, 0); err != nil {
+	if err := d.dev.SetFXItems(fxProgWeatherItems, 0, items, itemParams, 0); err != nil {
 		slog.Warn("gpu ui: forecast weather items upload failed; disabling for helper", "err", err)
 		d.gpuUI.weatherOK = false
 		d.gpuUI.forecastBaseOK = false
@@ -2882,6 +2995,13 @@ func (d *Display) tryGPUWeatherForecast(s scene, now time.Time) (time.Duration, 
 	nextWait := now.Truncate(time.Minute).Add(time.Minute).Sub(now)
 	if nextWait < 50*time.Millisecond {
 		nextWait = 50 * time.Millisecond
+	}
+	if s.sky == fxStorm {
+		if stormStrike {
+			nextWait = min(nextWait, 33*time.Millisecond)
+		} else {
+			nextWait = min(nextWait, 120*time.Millisecond)
+		}
 	}
 	if s.sky == fxClearNight {
 		if mb := gpuClearNightNextBoundary(now); mb < nextWait {
@@ -3028,6 +3148,9 @@ func buildGPUWeatherItemsScaled(fx skyFx, w, h int, k, scale float64) [][12]floa
 		addGlass(scaledCount(18, 5), 0.75)
 	case fxHail:
 		addSnow(scaledCount(80, 18), true, 0.82)
+	case fxStorm:
+		addRain(scaledCount(110, 22), 1.25, 0.62)
+		addGlass(scaledCount(30, 8), 0.90)
 	case fxFog:
 		halfH := 40.0 * fk
 		sway := 20.0 * fk

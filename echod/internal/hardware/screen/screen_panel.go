@@ -101,6 +101,11 @@ func (d *Device) String() string {
 // (screen.go); nil takes it off. The canvas itself is not touched.
 func (d *Device) SetFilter(name string, f func(row []byte, y int)) { d.filter.set(name, f) }
 
+// SetAffineFilter falls back to the CPU row filter on Android panel builds.
+func (d *Device) SetAffineFilter(name string, _ [9]float64, _ [3]float64, fallback func(row []byte, y int)) {
+	d.SetFilter(name, fallback)
+}
+
 // source is what Present sends: the canvas, or the canvas through the filter. On a tablet stood on end
 // the filter is over what was drawn on, the band or the whole, made for that size; a band is then set
 // into the surface between its two bands of color (compose).

@@ -31,6 +31,59 @@ func (d *Device) GPUFXGen() uint64 {
 	return d.gpu.FXGen()
 }
 
+// setFilter updates the active panel row/affine filter safely under yieldMu. When pf is non-nil
+// and the active GPU helper advertises CapPostFilter, the CPU row filter stays cleared so all GPU
+// UI shaders remain enabled and syncPostFilterLocked latches pf lazily before the next present.
+func (d *Device) setFilter(name string, pf *gpu.PostFilter, fallback func(row []byte, y int)) {
+	if d == nil {
+		return
+	}
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	d.gpuPath.postName = name
+	if pf != nil {
+		cp := *pf
+		d.gpuPath.postFilter = &cp
+	} else {
+		d.gpuPath.postFilter = nil
+	}
+	d.gpuPath.postFallback = fallback
+	if d.gpuPath.postFilter != nil && d.gpu != nil && d.gpu.Caps().PostFilter() {
+		d.filter.set("", nil)
+		return
+	}
+	d.filter.set(name, fallback)
+}
+
+// syncPostFilterLocked flushes any changed GPU affine post-filter state to the helper right before
+// a presentation (yieldMu held), costing zero IPC calls when the effective filter is unchanged.
+func (d *Device) syncPostFilterLocked() bool {
+	if d.gpu == nil || !d.gpu.Caps().PostFilter() {
+		return true
+	}
+	wantName := ""
+	var wantPF *gpu.PostFilter
+	if d.filter.f == nil && d.gpuPath.postFilter != nil {
+		wantName = d.gpuPath.postName
+		wantPF = d.gpuPath.postFilter
+	}
+	gen := d.gpu.FXGen()
+	if d.gpuPath.postSentGen == gen && d.gpuPath.postSentName == wantName {
+		return true
+	}
+	err := d.gpu.SetPostFilter(wantPF)
+	if err != nil && d.handleDeferredFXError(err) {
+		err = d.gpu.SetPostFilter(wantPF)
+	}
+	if err != nil {
+		d.leaveGPU(err)
+		return false
+	}
+	d.gpuPath.postSentGen = d.gpu.FXGen()
+	d.gpuPath.postSentName = wantName
+	return true
+}
+
 // GPULostCh returns a channel that closes as soon as the running GPU helper exits, or nil if
 // the device is not currently backed by a live GPU helper.
 func (d *Device) GPULostCh() <-chan struct{} {
@@ -293,6 +346,9 @@ func (d *Device) PresentMM21Slot(slotIdx, gen uint32, f gpu.MM21, over image.Rec
 		d.leaveGPU(errors.New("screen: the lift found the GPU helper gone"))
 		return ErrNoGPU
 	}
+	if !d.syncPostFilterLocked() {
+		return ErrNoGPU
+	}
 	err := lit.present(false, func(bool) (int, error) {
 		d.gpuPath.ahead = false
 		d.gpuPath.aheadWasFX = false
@@ -513,6 +569,9 @@ func (d *Device) PresentFX(skipCanvas bool, progSlot uint32, params [][4]float32
 		d.leaveGPU(errors.New("screen: the lift found the GPU helper gone"))
 		return false
 	}
+	if !d.syncPostFilterLocked() {
+		return false
+	}
 	gen := d.gpu.FXGen()
 	if d.fxSlotBlockedLocked(gen, progSlot) {
 		return false
@@ -575,6 +634,9 @@ func (d *Device) PresentFXFrame(spec gpu.FXFrameSpec, top int) (gpu.FXFrameResul
 	}
 	if lit.lost() {
 		d.leaveGPU(errors.New("screen: the lift found the GPU helper gone"))
+		return gpu.FXFrameResult{}, false
+	}
+	if !d.syncPostFilterLocked() {
 		return gpu.FXFrameResult{}, false
 	}
 	gen := d.gpu.FXGen()

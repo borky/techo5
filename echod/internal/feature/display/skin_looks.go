@@ -19,6 +19,34 @@ type skinPanel interface {
 	SetFilter(name string, f func(row []byte, y int))
 }
 
+// skinAffinePanel is an optional panel interface (implemented by screen.Device) that runs linear
+// affine color filters (such as E-ink's paper-and-ink ramp) directly in the GPU's panel shaders
+// while keeping all GPU UI shaders active and falling back to the CPU row filter when needed.
+type skinAffinePanel interface {
+	SetAffineFilter(name string, m [9]float64, off [3]float64, fallback func(row []byte, y int))
+}
+
+// applySkinFilter installs the active skin's filter on p, preferring GPU affine execution when
+// the skin's filter is a pure linear luminance ramp (e.g. E-ink) and p supports SetAffineFilter.
+func applySkinFilter(p skinPanel, w, h int) {
+	if p == nil {
+		return
+	}
+	sk := skin()
+	spec := skinLookOf(sk).mono
+	if spec == nil {
+		p.SetFilter("", nil)
+		return
+	}
+	if ap, ok := p.(skinAffinePanel); ok {
+		if m, off, ok := spec.affineFilter(); ok {
+			ap.SetAffineFilter(sk, m, off, monoFilter(sk, spec, w, h))
+			return
+		}
+	}
+	p.SetFilter(sk, monoFilter(sk, spec, w, h))
+}
+
 // unskinned takes the skin's filter off the panel for a frame drawn in colors that mean something,
 // when plain: the red night clock, red so as not to light the room; on the Show a frame with the header's
 // "microphone off" pill or Talk red while live (paint.marked); and on the Spot the red ring that says
@@ -85,6 +113,27 @@ type monoSpec struct {
 	grid int
 	// dither turns the brightness to four levels, with a 2 by 2 pattern between them.
 	dither bool
+	// linear marks a pure linear ramp from lut[0] to lut[255] with no spatial effects, eligible for
+	// GPU shader execution via SetAffineFilter.
+	linear bool
+}
+
+// affineFilter expresses a pure linear luminance ramp (matching monoFilter's 77/150/29 weights)
+// as out = m * in + off in [0, 1] RGB space.
+func (s *monoSpec) affineFilter() (m [9]float64, off [3]float64, ok bool) {
+	if s == nil || !s.linear || s.scan != 0 || s.vignette != 0 || s.grid != 0 || s.dither {
+		return m, off, false
+	}
+	const lr, lg, lb = 77.0 / 256.0, 150.0 / 256.0, 29.0 / 256.0
+	dark, light := s.lut[0], s.lut[255]
+	for ch := range 3 {
+		scale := (float64(light[ch]) - float64(dark[ch])) / 255.0
+		m[ch*3+0] = scale * lr
+		m[ch*3+1] = scale * lg
+		m[ch*3+2] = scale * lb
+		off[ch] = float64(dark[ch]) / 255.0
+	}
+	return m, off, true
 }
 
 // ramp is a LUT from dark to light along curve's brightness, each channel its own from-to.
@@ -98,7 +147,7 @@ func ramp(dark, light uint32, curve float64) (lut [256][3]uint8) {
 	return lut
 }
 
-var eInkSpec = monoSpec{lut: ramp(0x1b1b1b, 0xeeeae1, 1)}
+var eInkSpec = monoSpec{lut: ramp(0x1b1b1b, 0xeeeae1, 1), linear: true}
 
 // monoFilters keeps the filter made for each skin and panel size: its shading is worked out once.
 var monoFilters struct {

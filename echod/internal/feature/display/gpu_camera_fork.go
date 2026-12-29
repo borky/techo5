@@ -53,6 +53,9 @@ type gpuCameraState struct {
 	gen       uint64
 	ovKey     string
 	ovTop     int
+	gridGen   uint64
+	gridKey   string
+	gridTop   int
 	portal    image.Rectangle
 	talkAt    image.Rectangle
 	sndAt     image.Rectangle
@@ -86,7 +89,7 @@ func (c *gpuCameraState) unregisterSlots(dev any) {
 
 func (g *gpuUIState) resetCamera(dev interface{ ReleaseFXTexture(uint32) }) {
 	c := &g.cam
-	if c.gen == 0 && c.ovKey == "" && !c.nv12Active && c.nv12OverKey == "" &&
+	if c.gen == 0 && c.ovKey == "" && c.gridGen == 0 && c.gridKey == "" && !c.nv12Active && c.nv12OverKey == "" &&
 		c.nv12Stage == nil && c.frameSeq == 0 && c.slotGPU == 0 &&
 		g.texOwner[fxTexChrome] != fxOwnerCamera &&
 		g.texOwner[fxTexOverlay] != fxOwnerCamera {
@@ -94,12 +97,51 @@ func (g *gpuUIState) resetCamera(dev interface{ ReleaseFXTexture(uint32) }) {
 	}
 	c.unregisterSlots(dev)
 	c.gen, c.ovKey = 0, ""
+	c.gridGen, c.gridKey, c.gridTop = 0, "", 0
 	c.frameView, c.frameSeq, c.frameRect = 0, 0, image.Rectangle{}
 	c.nv12Active, c.nv12OverGen, c.nv12OverKey, c.nv12CanvasSeq, c.nv12Stage = false, 0, "", 0, nil
 	if dev != nil {
 		g.releaseOwned(dev, fxTexChrome, fxOwnerCamera)
 		g.releaseOwned(dev, fxTexOverlay, fxOwnerCamera)
 	}
+}
+
+// gpuFramePlain mirrors renderer's d.shotPlain (s.redClockFace() || r.marked) for GPU-rendered
+// frames so unskinned(d.dev, plain) keeps red night clocks, red mic-off / listening / link-down
+// header pills, and red live Talk controls unfiltered even when a monochrome skin like E-ink is on.
+func gpuFramePlain(s scene) bool {
+	if s.redClockFace() {
+		return true
+	}
+	if s.showSheet {
+		return s.addonMicShown()
+	}
+	if s.micOffSaid() || s.addonMicShown() || headerLine(s) != "" {
+		return true
+	}
+	if s.showCamera && len(s.camera.Grid) == 0 && s.talkOffered &&
+		s.talk.Entity == s.camera.Entity && s.talk.Phase != talkback.Idle {
+		return true
+	}
+	return false
+}
+
+func cameraPressSig(s scene, r *renderer) string {
+	if !s.press.on {
+		return ""
+	}
+	if !r.drawnSound.Empty() && s.press.at.In(r.drawnSound) {
+		return "|P:snd"
+	}
+	if !r.drawnTalk.Empty() && s.press.at.In(r.drawnTalk) {
+		return "|P:talk"
+	}
+	for i, b := range r.drawnButtons {
+		if s.press.at.In(b) {
+			return fmt.Sprintf("|P:btn%d", i)
+		}
+	}
+	return ""
 }
 
 func cameraOverlayKey(s scene, r *renderer, v home.CameraView, fade, wordless, stale bool, leftSec int64) string {
@@ -111,12 +153,12 @@ func cameraOverlayKey(s scene, r *renderer, v home.CameraView, fade, wordless, s
 	for _, b := range s.camButtons {
 		btnSig += fmt.Sprintf("|%s:%v:%v", b.label, b.armed, b.failed)
 	}
-	return fmt.Sprintf("cam|%s|%s|%s|%s|%v|%v|%v|%v|%d|%v|%v|%s|%v|%s|%v|%v|%s|%s|%d|%v|%v|%s|%v|%v|%dx%d|%v|%s",
+	return fmt.Sprintf("cam|%s|%s|%s|%s|%v|%v|%v|%v|%d|%v|%v|%s|%v|%s|%v|%v|%s|%s|%d|%v|%v|%s|%v|%v|%dx%d|%v|%s%s",
 		v.Entity, v.Name, v.Addon, v.AddonName, s.demo, fade, cameraStripShade(fade), wordless, leftSec, stale,
 		s.talkOffered, talkLabel(s.talk, v.Entity), s.talk.Phase, s.talk.Error, s.cameraSound, s.cameraSoundLive,
 		capSig, btnSig, s.now.Truncate(time.Minute).Unix(),
 		s.muted, s.micOffSaid(), s.linkDown, s.addonListening, s.unlitMute,
-		r.w, r.h, r.faceKey(), screenLang())
+		r.w, r.h, r.faceKey(), screenLang(), cameraPressSig(s, r))
 }
 
 // tryGPUCameraNV12 presents a live NV12 camera stream frame directly via PresentMM21Slot (zero
@@ -183,7 +225,11 @@ func (d *Display) tryGPUCameraNV12(s scene, v home.CameraView, ovKey string) (ti
 	if needOver {
 		clear(r.dst.Pix)
 		origPress := r.press
-		r.press.on = false
+		if cameraPressSig(s, r) != "" {
+			r.press = s.press
+		} else {
+			r.press = pressView{}
+		}
 		r.skipCameraFrame = true
 		r.drawnSound, r.drawnTalk, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
 		r.setPortalPill(image.Rectangle{})
@@ -282,11 +328,172 @@ func (d *Display) tryGPUCameraNV12(s scene, v home.CameraView, ovKey string) (ti
 	return 250 * time.Millisecond, true
 }
 
-// tryGPUCamera accelerates single-camera live views on GPU: zero-copy NV12 via PresentMM21Slot
-// for live RTSP/HLS streams, or warm direct-paint RGBA with FrameSeq dedup for snapshots/local.
+// tryGPUCameraGrid accelerates multi-camera grid views (len(v.Grid) > 0) and connecting/error
+// single-camera screens on the GPU via t0 + Mode B overlays, skipping full repaints when cell
+// frames and countdown text are unchanged.
+func (d *Display) tryGPUCameraGrid(s scene, now time.Time) (time.Duration, bool) {
+	gen := d.gpuUI.ensureLayerRuntime(d.dev)
+	if gen == 0 {
+		return 0, false
+	}
+	r := d.r
+	r.useFont()
+	v := s.camera
+	cs := &d.gpuUI.cam
+	if cs.nv12Active {
+		cs.unregisterSlots(d.dev)
+		cs.nv12Active, cs.nv12OverGen, cs.nv12OverKey, cs.nv12CanvasSeq, cs.nv12Stage = false, 0, "", 0, nil
+	}
+	fade := cameraBandsFade()
+	wordless := v.Caption != nil && v.Caption.Wordless()
+	talking := s.talk.Entity == v.Entity && s.talk.Phase != talkback.Idle
+	untilTapped := v.Caption != nil && v.Caption.UntilTapped
+	leftSec := int64(0)
+	if !untilTapped && !talking {
+		if left := time.Until(v.Until).Round(time.Second); left > 0 && left < 24*time.Hour {
+			leftSec = int64(left / time.Second)
+		}
+	}
+	pressSig := ""
+	if len(v.Grid) == 0 && !s.showVolume {
+		pressSig = cameraPressSig(s, r)
+	}
+	var gh fnv64
+	gh.h = 14695981039346656037
+	gh.str(v.Entity)
+	gh.str(v.Name)
+	gh.str(v.Addon)
+	gh.str(v.AddonName)
+	gh.str(v.Error)
+	gh.u64(v.View)
+	gh.u64(v.FrameSeq)
+	gh.u64(uint64(len(v.Grid)))
+	gh.u64(uint64(leftSec))
+	gh.u64(uint64(s.now.Truncate(time.Minute).Unix()))
+	gh.bool(s.demo)
+	gh.bool(fade)
+	gh.bool(wordless)
+	gh.u64(uint64(cameraStripShade(fade).A))
+	gh.bool(s.talkOffered)
+	gh.str(talkLabel(s.talk, v.Entity))
+	gh.u64(uint64(s.talk.Phase))
+	gh.str(s.talk.Error)
+	gh.bool(s.cameraSound)
+	gh.bool(s.cameraSoundLive)
+	gh.bool(s.showVolume)
+	gh.str(pressSig)
+	if v.Caption != nil {
+		gh.str(v.Caption.Title)
+		gh.str(v.Caption.Message)
+		gh.str(v.Caption.Size)
+		gh.bool(v.Caption.UntilTapped)
+	}
+	for _, b := range s.camButtons {
+		gh.str(b.label)
+		gh.bool(b.armed)
+		gh.bool(b.failed)
+	}
+	for _, c := range v.Grid {
+		gh.str(c.Entity)
+		gh.str(c.Name)
+		gh.str(c.Error)
+		gh.str(fmt.Sprintf("%p", c.Frame))
+		if c.Frame != nil {
+			gh.u64(uint64(c.Frame.Rect.Dx())<<16 | uint64(c.Frame.Rect.Dy()))
+		}
+	}
+	gridKey := fmt.Sprintf("camg|%x|%v|%v|%v|%v|%dx%d|%v|%s",
+		gh.h, walnut, amber, cream, dim, r.w, r.h, r.faceKey(), screenLang())
+	if cs.gridGen != gen || cs.gridKey != gridKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerCamera {
+		var top int
+		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerCamera, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
+			origDst := r.dst
+			origPress := r.press
+			r.dst = dst
+			if len(v.Grid) == 0 && pressSig != "" {
+				r.press = s.press
+			} else {
+				r.press = pressView{}
+			}
+			fillCanvas(r.dst, walnut)
+			r.drawnSound, r.drawnTalk, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
+			r.cameraView(s, v)
+			if s.showVolume {
+				// Volume bar covers the camera controls: what cannot be seen cannot be tapped.
+				r.drawnTalk, r.drawnSound, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
+			}
+			r.publishCameraTaps()
+			top = brightestRGBAFast(dst)
+			r.dst = origDst
+			r.press = origPress
+			return 0, 0, true
+		})
+		if err != nil {
+			slog.Warn("gpu ui: camera grid upload failed", "err", err)
+			return 0, false
+		}
+		cs.gridGen, cs.gridKey, cs.gridTop = gen, gridKey, top
+		// Invalidate single-camera frame & overlay caches so returning to a live RGBA/NV12 stream
+		// repaints t0 and republishes Talk/Sound/action tap zones cleanly.
+		cs.frameView, cs.frameSeq, cs.frameRect = 0, 0, image.Rectangle{}
+		cs.ovKey, cs.nv12OverKey = "", ""
+	} else {
+		if len(v.Grid) == 0 && s.talkOffered && !s.announceRecording && !s.showAnnouncement &&
+			!s.showReminder && !s.showNotification && s.popup == nil {
+			talkback.Get().Seen(v.Entity)
+		}
+		if s.showVolume {
+			r.drawnTalk, r.drawnSound, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
+			r.publishCameraTaps()
+			cs.ovKey, cs.nv12OverKey = "", ""
+		}
+	}
+	var sdfQuads [][12]float32
+	if s.press.on && len(v.Grid) > 0 {
+		if idx := r.gridCellAt(s.press.at, len(v.Grid)); idx >= 0 {
+			cells := r.gridCells(len(v.Grid))
+			if idx < len(cells) {
+				sdfQuads = append(sdfQuads, sdfRectItem(cells[idx], cream, pressTint, 0, 0))
+			}
+		}
+	}
+	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
+		baseMode:       fxBaseModeT0,
+		baseReads:      1 << fxSlotPage,
+		dim0:           1,
+		dim1:           1,
+		sdfQuads:       sdfQuads,
+		baseTop:        max(cs.gridTop, 180),
+		portalPill:     image.Rectangle{},
+		clearAlerts:    true,
+		forceHeader:    s.headerShown(),
+		snapshotSource: "camera",
+	})
+	if !ok {
+		return 0, false
+	}
+	d.clockDrawn = ""
+	next := 250 * time.Millisecond
+	if nextCap > 0 && nextCap < next {
+		next = nextCap
+	}
+	if d.dev.LiftBusy() {
+		next = min(next, fxLiftPace)
+	}
+	return next, true
+}
+
+// tryGPUCamera accelerates single-camera live views (zero-copy NV12 via PresentMM21Slot or warm
+// RGBA), multi-camera grid views, and connecting states on the GPU, including touch presses.
 func (d *Display) tryGPUCamera(s scene, now time.Time) (time.Duration, bool) {
-	if !s.showCamera || (s.camera.Frame == nil && s.camera.NV12 == nil) || len(s.camera.Grid) > 0 ||
-		s.press.on || s.showDrawer || s.showSheet || gpuBaseBlocked(s) {
+	if !s.showCamera || s.showDrawer || s.showSheet || gpuTakeoverBlocked(s) || s.ytapp != nil {
+		d.gpuUI.resetCamera(d.dev)
+		return 0, false
+	}
+	if len(s.camera.Grid) > 0 || (s.camera.Frame == nil && s.camera.NV12 == nil) {
+		return d.tryGPUCameraGrid(s, now)
+	}
+	if gpuBaseBlocked(s) {
 		d.gpuUI.resetCamera(d.dev)
 		return 0, false
 	}
@@ -333,7 +540,11 @@ func (d *Display) tryGPUCamera(s scene, now time.Time) (time.Duration, bool) {
 			origDst := r.dst
 			origPress := r.press
 			r.dst = dst
-			r.press.on = false
+			if cameraPressSig(s, r) != "" {
+				r.press = s.press
+			} else {
+				r.press = pressView{}
+			}
 			r.skipCameraFrame = true
 			r.drawnSound, r.drawnTalk, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
 			r.setPortalPill(image.Rectangle{})
@@ -417,6 +628,8 @@ func (d *Display) tryGPUCamera(s scene, now time.Time) (time.Duration, bool) {
 		cs.frameView = v.View
 		cs.frameSeq = v.FrameSeq
 		cs.frameRect = fr
+		// Invalidate grid/connecting cache since both paths own fxTexChrome/fxSlotPage (t0).
+		cs.gridGen, cs.gridKey = 0, ""
 	}
 	cs.gen = gen
 

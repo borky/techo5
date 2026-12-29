@@ -134,6 +134,9 @@ enum {
 				// a[1] size, a[2] gen, a[3] bit 0 unregister, bit 1 dmabuf; fd when registering
 	OP_PRESENT_VIDEO_SLOT = 25, // present registered video slot (zero CPU copy, generation checked)
 	OP_METRICS = 26,	// helper-side telemetry (struct gpu_metrics in reply.text, len in reply.a[0])
+	OP_POST_FILTER = 27,	// GPU post-process affine color filter (e.g. E-ink paper-and-ink ramp):
+				// a[0] bit 0 = enable (with struct post_filter in shm fd), 0 = disable;
+				// latched for subsequent presents without triggering an immediate redraw.
 };
 
 enum {
@@ -156,6 +159,7 @@ enum {
 	CAP_ASYNC_DRM       = 1u << 16,
 	CAP_CAMERA_GL       = 1u << 17,
 	CAP_METRICS         = 1u << 18,
+	CAP_POST_FILTER     = 1u << 19,
 };
 
 enum {
@@ -241,6 +245,13 @@ enum {
 struct color {
 	int32_t m[9];
 	uint16_t curve[3][256];
+};
+
+// struct post_filter is OP_POST_FILTER's buffer: an affine transform applied to the panel's R, G, B
+// (row-major 3x3 matrix + 3-element offset, 16.16 fixed point: out = m * in + off * alpha).
+struct post_filter {
+	int32_t m[9];
+	int32_t off[3];
 };
 
 struct req {
@@ -473,12 +484,15 @@ static void rect_quad(void)
 	"  return min(floor(k * gain + (m + 0.5) / 16.0), 255.0) / 255.0;\n" \
 	"}\n"
 
-// The color matrix (OP_COLOR) where the display pipeline has no block for it: applied to what goes to
-// the panel, after the lift. It is linear, so the canvas's controls blended over a frame can each be
-// put through it before the blend.
+// The color matrix (OP_COLOR on fbdev) and/or affine post-filter (OP_POST_FILTER on both DRM and
+// fbdev): applied to what goes to the panel, after the lift. Because an affine transform
+// F(c) = ctm * c + ctm_off satisfies F(fg + bg*(1-a)) = (ctm*fg + ctm_off*a) + F(bg)*(1-a),
+// premultiplied OVER blends distribute cleanly through tone_a(v, a).
 #define TONE_GLSL \
 	"uniform mat3 ctm;\n" \
-	"vec3 tone(vec3 c) { return clamp(ctm * c, 0.0, 1.0); }\n"
+	"uniform vec3 ctm_off;\n" \
+	"vec3 tone(vec3 c) { return clamp(ctm * c + ctm_off, 0.0, 1.0); }\n" \
+	"vec3 tone_a(vec3 c, float a) { return clamp(ctm * c + ctm_off * a, 0.0, 1.0); }\n"
 
 // The canvas onto the panel: panel pixel (px, py) shows canvas (py, panelW-1-px) when rotated, as
 // hardware/screen's rotate does. The canvas is premultiplied RGBA; the panel has no alpha.
@@ -528,7 +542,11 @@ static const char *fs_canvas =
 	"#endif\n"
 	"#endif\n"
 	"#ifdef TONE\n"
+	"#ifdef OVER\n"
+	"  v = tone_a(v, t.a);\n"
+	"#else\n"
 	"  v = tone(v);\n"
+	"#endif\n"
 	"#endif\n"
 	"#ifdef OVER\n"
 	"  gl_FragColor = vec4(v, t.a);\n"
@@ -688,7 +706,7 @@ static query_dmabuf_formats_fn query_dmabuf_formats;
 
 // Cached uniform locations & active sampler info per linked FX program variant.
 struct fx_locs {
-	GLint u_canvas, u_csize, u_panelw, u_panelh, u_rotated, u_flip, u_gain, u_ctm, u_since, u_p;
+	GLint u_canvas, u_csize, u_panelw, u_panelh, u_rotated, u_flip, u_gain, u_ctm, u_ctm_off, u_since, u_p;
 	GLint u_tex[FX_TEXTURES];
 	uint16_t sampler_mask;
 	uint8_t uses_canvas;
@@ -783,6 +801,7 @@ static struct {
 	uint32_t ctm_prop, lut_prop, lut_size;
 	int ctm_set, lut_set;
 	struct shm color;
+	struct shm post_filter;
 	// the lift's gain (OP_LIFT), and whether the last present was the canvas alone or an FX frame,
 	// so OP_LIFT and OP_COLOR can redraw what is currently on the panel
 	float gain;
@@ -807,6 +826,14 @@ static struct {
 	// the color matrix (OP_COLOR), column by column as GL takes it, where the shaders apply it
 	float ctm[9];
 	int ctm_on;
+	// the GPU post-process affine filter (OP_POST_FILTER), column-major matrix + offset
+	float post_m[9];
+	float post_off[3];
+	int post_on;
+	// effective shader tone transform: composed ctm * post (fbdev) or post alone (DRM)
+	float eff_ctm[9];
+	float eff_off[3];
+	int eff_tone_on;
 
 	// effects: each program's source and its variants (by V_LIFT and V_TONE), the textures and their
 	// pixels, the parameters' buffer, and the frame in hand: its program, its parameters as they were
@@ -1015,7 +1042,7 @@ enum { V_LIFT = 1, V_TONE = 2, V_OVER = 4 };
 
 static GLuint panel_program(int frame, int over)
 {
-	int v = (g.gain > 1 ? V_LIFT : 0) | (g.ctm_on ? V_TONE : 0) | (over && !frame ? V_OVER : 0);
+	int v = (g.gain > 1 ? V_LIFT : 0) | (g.eff_tone_on ? V_TONE : 0) | (over && !frame ? V_OVER : 0);
 	if (!g.p_panel[frame][v]) {
 		char defines[96];
 		int no_highp = !(g.caps.flags & CAP_HIGHP_FRAG);
@@ -1192,7 +1219,7 @@ static void probe_caps(void)
 	uint32_t flags = CAP_SAFE_SELF_TIME | CAP_FX_LIFT_COLOR | CAP_DITHERED_ITEMS |
 			 CAP_ROWS_ONLY_TEX | CAP_VIDEO_SKIP_OVER | CAP_ITEMS_TO_TEX | CAP_PRECOMPILE_VAR |
 			 CAP_FX_ALLOC | CAP_FX_ABORT | CAP_FX_FRAME | CAP_VIDEO_SLOTS |
-			 CAP_CANVAS_BANDS | CAP_STRUCT_ERR | CAP_METRICS;
+			 CAP_CANVAS_BANDS | CAP_STRUCT_ERR | CAP_METRICS | CAP_POST_FILTER;
 	if (g.fb >= 0)
 		flags |= CAP_PRESENTS_AHEAD;
 	else
@@ -1730,15 +1757,27 @@ static int panel(void)
 	return 0;
 }
 
+static void eff_tone_offset(float out[3])
+{
+	float s = g.gain > 1.0f ? g.gain : 1.0f;
+	for (int i = 0; i < 3; i++) {
+		float v = g.eff_off[i] * s;
+		out[i] = v > 1.0f ? 1.0f : (v < 0.0f ? 0.0f : v);
+	}
+}
+
 // panel_uniforms gives prog, one of the two that draw the panel's pixels, what both take.
 // A variant has only the uniforms it uses; the others' locations are -1, which GL ignores.
 static void panel_uniforms(GLuint prog)
 {
+	float off[3];
+	eff_tone_offset(off);
 	glUniform1f(glGetUniformLocation(prog, "panelw"), g.pw);
 	glUniform1f(glGetUniformLocation(prog, "panelh"), g.ph);
 	glUniform1f(glGetUniformLocation(prog, "gain"), g.gain);
 	glUniform1f(glGetUniformLocation(prog, "flip"), g.fb >= 0);
-	glUniformMatrix3fv(glGetUniformLocation(prog, "ctm"), 1, GL_FALSE, g.ctm);
+	glUniformMatrix3fv(glGetUniformLocation(prog, "ctm"), 1, GL_FALSE, g.eff_ctm);
+	glUniform3fv(glGetUniformLocation(prog, "ctm_off"), 1, off);
 }
 
 // draw_canvas draws the canvas onto the panel: all of it, or, with over, only its tight rectangle
@@ -2505,7 +2544,7 @@ static int present_video_common(const struct mm21 *m, const float *d, uint32_t o
 		if (err)
 			return err;
 	}
-	int pv = (g.gain > 1 ? V_LIFT : 0) | (g.ctm_on ? V_TONE : 0) | (m->flags & MM_NEAREST ? 4 : 0);
+	int pv = (g.gain > 1 ? V_LIFT : 0) | (g.eff_tone_on ? V_TONE : 0) | (m->flags & MM_NEAREST ? 4 : 0);
 	GLuint prog;
 	if (use_dmabuf) {
 		int clamp = m->cx || m->cy || m->cw != m->bw || m->ch != m->bh;
@@ -2517,9 +2556,16 @@ static int present_video_common(const struct mm21 *m, const float *d, uint32_t o
 		set_err(ERR_CLASS_SHADER, 0);
 		return -EINVAL;
 	}
-	// Clear panel once to black only when the video destination does not cover the full canvas.
+	// Clear panel once to black (or the affine filter's black floor) only when the video
+	// destination does not cover the full canvas.
 	if (m->nv12 && (d[0] > 0 || d[1] > 0 || d[2] < g.cw || d[3] < g.ch)) {
-		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		if (g.eff_tone_on) {
+			float off[3];
+			eff_tone_offset(off);
+			glClearColor(off[0], off[1], off[2], 1.0f);
+		} else {
+			glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+		}
 		glClear(GL_COLOR_BUFFER_BIT);
 	}
 	glUseProgram(prog);
@@ -2957,7 +3003,11 @@ static const char *fs_items_tail =
 	"#endif\n"
 	"#endif\n"
 	"#ifdef TONE\n"
+	"#ifdef OPAQUE_ITEMS\n"
 	"  c.rgb = tone(c.rgb);\n"
+	"#else\n"
+	"  c.rgb = tone_a(c.rgb, c.a);\n"
+	"#endif\n"
 	"#endif\n"
 	"  gl_FragColor = c;\n"
 	"}\n";
@@ -3050,6 +3100,7 @@ static void cache_fx_locs(GLuint prog, struct fx_locs *l, uint8_t max_p)
 	l->u_flip    = glGetUniformLocation(prog, "flip");
 	l->u_gain    = glGetUniformLocation(prog, "gain");
 	l->u_ctm     = glGetUniformLocation(prog, "ctm");
+	l->u_ctm_off = glGetUniformLocation(prog, "ctm_off");
 	l->u_since   = glGetUniformLocation(prog, "since");
 	l->u_p       = glGetUniformLocation(prog, "p");
 	l->uses_canvas = l->u_canvas >= 0 ? 1 : 0;
@@ -3103,7 +3154,7 @@ static GLuint items_program(const char *src, int v, int opaque, uint8_t need_p)
 static int fx_uniforms_fit(uint32_t slot, int v)
 {
 	uint32_t max_uni = g.caps.max_frag_uniforms ? g.caps.max_frag_uniforms : 16;
-	uint32_t overhead = 4 + ((v & V_LIFT) ? 1u : 0u) + ((v & V_TONE) ? 3u : 0u);
+	uint32_t overhead = 4 + ((v & V_LIFT) ? 1u : 0u) + ((v & V_TONE) ? 4u : 0u);
 	return (uint32_t)g.fx_need_p[slot] + overhead <= max_uni;
 }
 
@@ -3149,7 +3200,7 @@ static GLuint fx_program_variant(uint32_t slot, int v)
 
 static int fx_variant_idx(uint32_t slot)
 {
-	return g.fx_pass[slot] == 1 ? 0 : (g.gain > 1 ? V_LIFT : 0) | (g.ctm_on ? V_TONE : 0);
+	return g.fx_pass[slot] == 1 ? 0 : (g.gain > 1 ? V_LIFT : 0) | (g.eff_tone_on ? V_TONE : 0);
 }
 
 static GLuint fx_program(uint32_t slot)
@@ -3337,7 +3388,12 @@ static void fx_panel_uniforms(const struct fx_locs *l)
 	if (l->u_panelh >= 0) glUniform1f(l->u_panelh, (float)g.ph);
 	if (l->u_gain >= 0)   glUniform1f(l->u_gain, g.gain);
 	if (l->u_flip >= 0)   glUniform1f(l->u_flip, g.fb >= 0 ? 1.0f : 0.0f);
-	if (l->u_ctm >= 0)    glUniformMatrix3fv(l->u_ctm, 1, GL_FALSE, g.ctm);
+	if (l->u_ctm >= 0)     glUniformMatrix3fv(l->u_ctm, 1, GL_FALSE, g.eff_ctm);
+	if (l->u_ctm_off >= 0) {
+		float off[3];
+		eff_tone_offset(off);
+		glUniform3fv(l->u_ctm_off, 1, off);
+	}
 }
 
 // fx_bind_reads binds only the active texture slots in reads onto compact texture units 0..N
@@ -4656,6 +4712,66 @@ static int set_color(uint32_t flags, const struct color *c)
 	return err;
 }
 
+static void update_eff_tone(void)
+{
+	if (!g.ctm_on && !g.post_on) {
+		g.eff_tone_on = 0;
+		for (int i = 0; i < 9; i++)
+			g.eff_ctm[i] = (i % 4 == 0) ? 1.0f : 0.0f;
+		g.eff_off[0] = g.eff_off[1] = g.eff_off[2] = 0.0f;
+		return;
+	}
+	g.eff_tone_on = 1;
+	if (g.ctm_on && !g.post_on) {
+		memcpy(g.eff_ctm, g.ctm, sizeof(g.eff_ctm));
+		g.eff_off[0] = g.eff_off[1] = g.eff_off[2] = 0.0f;
+		return;
+	}
+	if (!g.ctm_on && g.post_on) {
+		memcpy(g.eff_ctm, g.post_m, sizeof(g.eff_ctm));
+		memcpy(g.eff_off, g.post_off, sizeof(g.eff_off));
+		return;
+	}
+	// Compose eff = ctm * post (both stored column-major: m[col*3 + row]).
+	for (int col = 0; col < 3; col++) {
+		for (int row = 0; row < 3; row++) {
+			float s = 0.0f;
+			for (int k = 0; k < 3; k++)
+				s += g.ctm[k * 3 + row] * g.post_m[col * 3 + k];
+			g.eff_ctm[col * 3 + row] = s;
+		}
+	}
+	for (int row = 0; row < 3; row++) {
+		float s = 0.0f;
+		for (int k = 0; k < 3; k++)
+			s += g.ctm[k * 3 + row] * g.post_off[k];
+		g.eff_off[row] = s;
+	}
+}
+
+static int post_filter(struct req *r, int *fd)
+{
+	if (!g.open)
+		return -ENODEV;
+	uint32_t flags = r->a[0] & 1;
+	if (!flags) {
+		g.post_on = 0;
+		update_eff_tone();
+		return 0;
+	}
+	int err = shm_take(&g.post_filter, fd, sizeof(struct post_filter));
+	if (err)
+		return err;
+	const struct post_filter *pf = g.post_filter.p;
+	for (int i = 0; i < 9; i++)
+		g.post_m[i % 3 * 3 + i / 3] = pf->m[i] / 65536.0f;
+	for (int i = 0; i < 3; i++)
+		g.post_off[i] = pf->off[i] / 65536.0f;
+	g.post_on = 1;
+	update_eff_tone();
+	return 0;
+}
+
 static int color(struct req *r, int *fd, struct rep *out)
 {
 	if (!g.open)
@@ -4675,6 +4791,7 @@ static int color(struct req *r, int *fd, struct rep *out)
 			if (c->m[i] != (i % 4 == 0 ? 65536 : 0))
 				g.ctm_on = 1;
 		}
+		update_eff_tone();
 		out->a[0] = 0, out->a[1] = 1;
 		if (g.canvas_shown)
 			return redraw();
@@ -5177,6 +5294,9 @@ int main(int argc, char **argv)
 			}
 			case OP_COLOR:
 				out.status = color(&r, &fds[0], &out);
+				break;
+			case OP_POST_FILTER:
+				out.status = post_filter(&r, &fds[0]);
 				break;
 			case OP_LIFT:
 				out.status = lift(&r);

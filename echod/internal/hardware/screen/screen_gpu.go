@@ -36,15 +36,20 @@ var (
 // gpuState is the GPU path's: the display (kept while the cores draw, for the retry), whether it is
 // drawing, and when to try it again.
 type gpuState struct {
-	disp       *gpu.Display
-	since      time.Time     // when it last took the panel
-	retryAt    time.Time     // when to try it again, while the cores draw; zero: never
-	wait       time.Duration // the wait after the last failure
-	ahead      bool          // the last frame was presented ahead, and may not be on the panel yet
-	aheadWasFX bool          // whether that ahead frame came from PresentFX (vs canvas Present)
-	canvasSeq  uint64        // bumped whenever the helper's canvas texture is overwritten
-	fxFailGen  uint64
-	fxFails    [gpu.FXMaxPrograms]uint8
+	disp         *gpu.Display
+	since        time.Time     // when it last took the panel
+	retryAt      time.Time     // when to try it again, while the cores draw; zero: never
+	wait         time.Duration // the wait after the last failure
+	ahead        bool          // the last frame was presented ahead, and may not be on the panel yet
+	aheadWasFX   bool          // whether that ahead frame came from PresentFX (vs canvas Present)
+	canvasSeq    uint64        // bumped whenever the helper's canvas texture is overwritten
+	fxFailGen    uint64
+	fxFails      [gpu.FXMaxPrograms]uint8
+	postName     string
+	postFilter   *gpu.PostFilter
+	postFallback func(row []byte, y int)
+	postSentName string
+	postSentGen  uint64
 }
 
 // useGPU moves the canvas into the helper's shared memory, and has the helper drive the panel when it
@@ -99,6 +104,11 @@ func (d *Device) enterGPU() error {
 	d.gpuPath.retryAt = time.Time{}
 	d.tintTable = nil // the pipeline tints from now, with the tint as it is now
 	d.tintGPU()
+	d.gpuPath.postSentGen = 0
+	d.gpuPath.postSentName = ""
+	if d.gpuPath.postFilter != nil && disp.Caps().PostFilter() {
+		d.filter.set("", nil)
+	}
 	useLift(disp)
 	slog.Info("screen: drawn by the GPU", "gpu", gpu.Name(), "canvas", d.canvas.Rect.Size(), "panel", disp.Panel())
 	return nil
@@ -253,6 +263,9 @@ func (d *Device) presentGPU() bool {
 		d.leaveGPU(errors.New("screen: the lift found the GPU helper gone"))
 		return false
 	}
+	if !d.syncPostFilterLocked() {
+		return false
+	}
 	src := d.gpuSource()
 	err := lit.present(true, func(measure bool) (int, error) {
 		// Any call on the display waits for a frame given ahead before it, and fails if that frame
@@ -320,6 +333,9 @@ func (d *Device) presentFrameGPU(frame []byte, over image.Rectangle) bool {
 	if d.gpu == nil {
 		return false
 	}
+	if !d.syncPostFilterLocked() {
+		return false
+	}
 	layout := gpu.FrameRGBA
 	if pixFmt(d.shift) == "bgra" {
 		layout = gpu.FrameBGRA
@@ -345,6 +361,9 @@ func (d *Device) presentFrameGPU(frame []byte, over image.Rectangle) bool {
 func (d *Device) presentMM21GPU(frame []byte, f gpu.MM21, over image.Rectangle) error {
 	d.retryGPU()
 	if d.gpu == nil {
+		return ErrNoGPU
+	}
+	if !d.syncPostFilterLocked() {
 		return ErrNoGPU
 	}
 	err := lit.present(false, func(bool) (int, error) {
@@ -387,6 +406,11 @@ func (d *Device) leaveGPU(err error) {
 	g.aheadWasFX = false
 	g.fxFailGen = 0
 	g.fxFails = [gpu.FXMaxPrograms]uint8{}
+	g.postSentGen = 0
+	g.postSentName = ""
+	if g.postFilter != nil && g.postFallback != nil {
+		d.filter.set(g.postName, g.postFallback)
+	}
 	d.pageOnShow()
 	useLift(nil)
 	d.tintTable = tintTable(d.tint) // a tint the pipeline was showing is drawn on the cores now

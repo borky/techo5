@@ -31,6 +31,7 @@ const (
 	opVideoSlot        = 24
 	opPresentVideoSlot = 25
 	opMetrics          = 26
+	opPostFilter       = 27
 
 	// Exported FX opcodes for structured StatusError attribution checks (e.g. deferred FX errors).
 	OpFXProgram uint8 = opFXProgram
@@ -132,6 +133,7 @@ const (
 	CapAsyncDRM      uint32 = 1 << 16
 	CapCameraGL      uint32 = 1 << 17
 	CapMetrics       uint32 = 1 << 18
+	CapPostFilter    uint32 = 1 << 19
 
 	// Supported OP_CAPS ABI revisions.
 	capsMinABI = 1
@@ -183,6 +185,7 @@ func (c Caps) StructErr() bool        { return c.Flags&CapStructErr != 0 }
 func (c Caps) AsyncDRM() bool         { return c.Flags&CapAsyncDRM != 0 }
 func (c Caps) CameraGL() bool         { return c.ABIVersion < 2 || c.Flags&CapCameraGL != 0 }
 func (c Caps) HasMetrics() bool       { return c.Flags&CapMetrics != 0 }
+func (c Caps) PostFilter() bool       { return c.Flags&CapPostFilter != 0 }
 func (c Caps) SlowReadback() bool {
 	return c.ScanoutKind == ScanoutFBDevReadback || c.ScanoutKind == ScanoutFBDevReadbackSwap
 }
@@ -280,7 +283,7 @@ func parseCapsBytes(b []byte) (Caps, bool) {
 	const v1Mask = CapPresentsAhead | CapHighPFrag | CapSafeSelfTime | CapFXLiftColor |
 		CapDitheredItems | CapRowsOnlyTex | CapVideoSkipOver | CapItemsToTex | CapPrecompileVar
 	const v2Mask = v1Mask | CapFXAlloc | CapFXAbort | CapFXFrame | CapVideoSlots |
-		CapDMABufVideo | CapCanvasBands | CapStructErr | CapAsyncDRM | CapCameraGL | CapMetrics
+		CapDMABufVideo | CapCanvasBands | CapStructErr | CapAsyncDRM | CapCameraGL | CapMetrics | CapPostFilter
 	if abi == 2 && len(b) < 72 {
 		return Caps{}, false
 	}
@@ -454,6 +457,81 @@ type fxState struct {
 	vslotBytes       [MaxVideoSlots]uint64
 	mmGLBytes        uint64 // helper g.mm_ytex + g.mm_uvtex estimated GL bytes (independent of staging)
 	nvGLBytes        uint64 // helper g.nv_ytex + g.nv_uvtex estimated GL bytes (independent of staging)
+	postFilter       *PostFilter
+	postBuf          *buffer
+}
+
+// PostFilter is an affine color transform applied by the GPU helper's panel shaders
+// (out = Matrix * in + Offset * alpha), used to accelerate linear monochrome skins like E-ink
+// on both DRM and fbdev without disabling GPU UI shaders or running a CPU per-row filter.
+type PostFilter struct {
+	Matrix [9]float64
+	Offset [3]float64
+}
+
+const postFilterSize = (9 + 3) * 4
+
+// SetPostFilter latches f on the active GPU helper for subsequent presentations (nil disables it).
+// Returns ErrNoHelper if the helper is not running or syscall.ENOSYS if the helper lacks OP_POST_FILTER.
+func (d *Display) SetPostFilter(f *PostFilter) error {
+	if err := d.reopen(nil); err != nil {
+		return err
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	h := running
+	if h == nil {
+		return ErrNoHelper
+	}
+	prev := d.fx.postFilter
+	if f != nil {
+		cp := *f
+		d.fx.postFilter = &cp
+	} else {
+		d.fx.postFilter = nil
+	}
+	if err := d.sendPostFilterLocked(h); err != nil {
+		d.fx.postFilter = prev
+		if broken(err) && !errors.Is(err, syscall.ENOSYS) {
+			drop(err)
+		}
+		return err
+	}
+	return nil
+}
+
+// sendPostFilterLocked transmits d.fx.postFilter to h (mu held).
+func (d *Display) sendPostFilterLocked(h *helper) error {
+	var flags uint32
+	var fds []int
+	if pf := d.fx.postFilter; pf != nil {
+		flags = 1
+		if d.fx.postBuf == nil {
+			b, err := newBuffer("techo5-post", postFilterSize)
+			if err != nil {
+				return err
+			}
+			d.fx.postBuf = b
+		}
+		m := d.fx.postBuf.mem
+		for i, v := range pf.Matrix {
+			binary.LittleEndian.PutUint32(m[i*4:], uint32(int32(math.Round(min(max(v, -32767), 32767)*65536))))
+		}
+		for i, v := range pf.Offset {
+			binary.LittleEndian.PutUint32(m[(9+i)*4:], uint32(int32(math.Round(min(max(v, -32767), 32767)*65536))))
+		}
+		if d.fx.postBuf.sent != h {
+			fds = []int{d.fx.postBuf.fd}
+		}
+	}
+	_, err := h.call(request{op: opPostFilter, a: [7]uint32{flags}}, fds)
+	if err != nil {
+		return err
+	}
+	if fds != nil && d.fx.postBuf != nil {
+		d.fx.postBuf.given()
+	}
+	return nil
 }
 
 func (f *fxState) resetSent() {
@@ -475,6 +553,9 @@ func (f *fxState) resetSent() {
 	}
 	if f.frameBuf != nil {
 		f.frameBuf.sent = nil
+	}
+	if f.postBuf != nil {
+		f.postBuf.sent = nil
 	}
 	for _, b := range f.items {
 		if b != nil {
@@ -502,6 +583,10 @@ func (f *fxState) close() {
 	if f.frameBuf != nil {
 		f.frameBuf.close()
 		f.frameBuf = nil
+	}
+	if f.postBuf != nil {
+		f.postBuf.close()
+		f.postBuf = nil
 	}
 	for i, b := range f.items {
 		if b != nil {
