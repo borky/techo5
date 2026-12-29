@@ -588,20 +588,21 @@ func (d *Display) tryGPUClimateSheet(s scene) (time.Duration, bool) {
 	// Match climateSheet's alpha=150 scrim: remaining brightness = 1 - 150/255 ≈ 0.412.
 	const scrimDim float32 = 1.0 - 150.0/255.0
 	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseProg:    baseProg,
-		baseMode:    baseMode,
-		baseReads:   baseReads,
-		dim0:        scrimDim,
-		dim1:        scrimDim,
-		set0Prog:    fxProgQuadT4,
-		set0Reads:   1 << fxSlotDrawer,
-		set0TexW:    r.w,
-		set0TexH:    r.h,
-		set0Quads:   cardQuads,
-		baseTop:     max(d.gpuUI.freeze.top, cs.climateTop),
-		portalPill:  image.Rectangle{},
-		clearAlerts: true,
-		forceHeader: s.headerShown(),
+		baseProg:     baseProg,
+		baseMode:     baseMode,
+		baseReads:    baseReads,
+		dim0:         scrimDim,
+		dim1:         scrimDim,
+		set0Prog:     fxProgQuadT4,
+		set0Reads:    1 << fxSlotDrawer,
+		set0TexW:     r.w,
+		set0TexH:     r.h,
+		set0Quads:    cardQuads,
+		baseTop:      max(d.gpuUI.freeze.top, cs.climateTop),
+		portalPill:   image.Rectangle{},
+		clearAlerts:  true,
+		forceHeader:  s.headerShown(),
+		preserveLive: true,
 	})
 	if !ok {
 		return 0, false

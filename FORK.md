@@ -437,18 +437,30 @@ files it touches, so it can be carried across upstream updates.
     drifting cloud sprite + exact premultiplied foreground), plus hooks in `gpu_volume_fork.go`
     (60 fps zero-repaint GPU Volume drag slider over live GPU & clean CPU pages),
     `gpu_dash_fork.go`, `gpu_controls_fork.go`, `gpu_blur_fork.go` (4-pass `t0→t7→t9→t7→t9`
-    Kawase Glass frost), `gpu_overlay_fork.go`, `gpu_media_fork.go`, `gpu_clock_fork.go`,
-    `gpu_turn_fork.go`, `gpu_runtime_fork.go`, and `gpu_ui_fork.go` (GPU Wind kind 4 & ClearNight
-    kind 5 twinkling stars + 180 s shooting star with synchronized 125 ms / 16 ms pacing, 60 fps
-    zero-repaint More-Info popup sliders, Local Dashboard card/dock slider drags, zero-upload
-    Set 0 tap pulses, Edit Mode floating drag ghost, and zero-CPU GPU Drawer freeze/blur over
-    Local Dashboards, Classic/Modern Now Playing, and muted clean CPU clocks); optional
+    Kawase Glass frost and slot-revision-verified `t3`/`t8` freeze/blur), `gpu_overlay_fork.go`,
+    `gpu_media_fork.go` (100% weather FX + unified layer `slide_static` photo clock/screensaver
+    with zero-upload clock-target SDF press and direct memfd wash), `gpu_picker_fork.go` (100% GPU
+    Settings & Drawer pickers for both `<= 18` multi-column and `> 18` scrollable lists over
+    dimmed `t3` freeze keeping Settings `t0`/`t1` and Drawer `t4`/`t5`/`t8` hot), `gpu_camera_fork.go`
+    (partial bottom-strip 1 s countdown overlay updates), `gpu_clock_fork.go`, `gpu_face_fork.go`,
+    `gpu_slots_fork.go`, `gpu_turn_fork.go`,
+    `gpu_runtime_fork.go` (visible-tiles-only cold scroll-ring init via `PaintFXSurfacePartialInit`,
+    `pressQuads` separation), `gpu_arch_fork.go` (`gpuPageID`, monotonic `FXTexRevs` dependency
+    receipts, `fxProgSpecs` + unified `resolveLayerSetParams`, `clockPageHits` capture/publish,
+    `gpuLookKey`, `paintInto`, unified `gpuLivePageForScene`), `gpu_invariants_fork_test.go`
+    (`TestRendererHitFieldsClassified` reflection tripwire + `TestGPUWarmEqualsColdInvariants`
+    Mesa llvmpipe harness), `gpu_ui_fork.go`, `hardware/gpu/{fx_fork.go,surface_fork.go}`
+    (`FXTexRevs`, `PaintFXSurfacePartialInit`, `OP_POST_FILTER` E-ink affine ramp),
+    `hardware/screen/{fx_fork.go,fx_other_fork.go}` (`CrownMainline` JD936x wake-from-off
+    backlight pulse), fork-only `.github/workflows/gpu-fork.yml` (runs Mesa llvmpipe GPU suites on
+    `develop` with `TECHO5_REQUIRE_GPU_TESTS=1`), plus minimal hooks in `render.go` (`skipHeader`),
+    `render_camera.go` (`cameraFootStrip*`), `sheet_widgets.go` (`skipHeader`), and
+    `under_drawer.go` (Now Playing track identity in `underKey`). Optional
     `tools/gpu/techo5-gpu.c` MT8163 on-demand burst clock boost (`TECHO5_GPU_CLOCK=max|off`,
     default auto-boost during animation/scroll bursts and relax after 600 ms idle), 1-deep async
     `fb_pan_worker` pthread overlapping `PresentAhead` pans (`fx_draw_later`/`redraw_later`) on
-    3+ page fbdev rings, and 128-bit aligned ARM NEON streaming copy (`copy_rgba_neon` +
-    `copy_rgba_to_bgra`).
-    Reviewed by Opus 5.6 and Astra across 9 total rounds (0 Must-Fix, 0 Should-Fix).
+    3+ page fbdev rings, 128-bit aligned ARM NEON streaming copy (`copy_rgba_neon` +
+    `copy_rgba_to_bgra`), and `OP_POST_FILTER` affine color post-filter for GPU E-ink rendering.
 
 ## Planned
 

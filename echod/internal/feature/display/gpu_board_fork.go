@@ -182,6 +182,7 @@ type gpuBoardState struct {
 	dockTop           int
 	dockTexW          int
 	dockTexH          int
+	dockOrigin        image.Point
 	dockAtlas         *gpuGlyphAtlas
 	dockAtlasY        int
 	dockCompactAtlas  *gpuGlyphAtlas
@@ -259,7 +260,7 @@ func (g *gpuUIState) resetBoard(dev interface{ ReleaseFXTexture(uint32) }) {
 	}
 	bs.bgGen, bs.bgKey, bs.bgTop = 0, "", 0
 	bs.blurGen, bs.blurKey = 0, ""
-	bs.dockGen, bs.dockKey, bs.dockTop, bs.dockTexW, bs.dockTexH = 0, "", 0, 0, 0
+	bs.dockGen, bs.dockKey, bs.dockTop, bs.dockTexW, bs.dockTexH, bs.dockOrigin = 0, "", 0, 0, 0, image.Point{}
 	bs.dockAtlas, bs.dockAtlasY = nil, 0
 	bs.dockCompactAtlas, bs.dockCompactAtlasY = nil, 0
 	bs.dragPillW, bs.dragPillH, bs.dragPillPad = 0, 0, 0
@@ -768,6 +769,8 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 				var regAtlas, cmpAtlas *gpuGlyphAtlas
 				regAtlasY, cmpAtlasY := 0, 0
 				t6W, t6H := r.w, r.h
+				dockRect := image.Rectangle{}
+				dockOrigin := image.Point{}
 				pillW, pillH, pillPad := 0, 0, 0
 				if needRegularAtlas {
 					vf := r.boardTextFace(optsBase, true, m.fontPx(16))
@@ -789,31 +792,57 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 						t6W = max(t6W, cmpAtlas.texW)
 						t6H += cmpAtlas.texH
 					}
+				} else if lb.Editing {
+					t6H = r.h + boardDragPillSlotH
 				} else {
-					if lb.Editing {
-						t6H = r.h + boardDragPillSlotH
-					} else {
-						curY := r.h
-						if regAtlas != nil {
-							regAtlasY = curY
-							curY += regAtlas.texH
-						}
-						if cmpAtlas != nil {
-							cmpAtlasY = curY
-							curY += cmpAtlas.texH
-						}
-						t6H = curY
+					for _, dk := range plan.Docks {
+						dockRect = dockRect.Union(dk.Rect)
 					}
+					dockRect = dockRect.Intersect(area)
+					if dockRect.Empty() {
+						dockRect = area
+					}
+					dockOrigin = dockRect.Min
+					t6W = dockRect.Dx()
+					if regAtlas != nil && regAtlas.texW > t6W {
+						t6W = regAtlas.texW
+					}
+					if cmpAtlas != nil && cmpAtlas.texW > t6W {
+						t6W = cmpAtlas.texW
+					}
+					curY := dockRect.Dy()
+					if regAtlas != nil {
+						regAtlasY = curY
+						curY += regAtlas.texH
+					}
+					if cmpAtlas != nil {
+						cmpAtlasY = curY
+						curY += cmpAtlas.texH
+					}
+					t6H = curY
 				}
 				err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotModal, fxOwnerBoard, t6W, t6H, image.Rect(0, 0, t6W, t6H), false, true, func(dst *image.RGBA) (int, int, bool) {
 					clear(dst.Pix)
 					savedDst := r.dst
-					if len(plan.Docks) > 0 || lb.Editing {
+					if lb.Editing {
 						r.dst = dst.SubImage(image.Rect(0, 0, r.w, r.h)).(*image.RGBA)
 						dockOpts := optsBase
 						dockOpts.OnlyDocks = true
 						r.renderBoard(lb.Doc, lb.ViewPath, area, dockOpts)
 						dtop = brightestRGBAFast(r.dst)
+					} else if len(plan.Docks) > 0 {
+						// Paint docks directly into the tight union rect in screen coordinates
+						// (avoiding a 4 MB full-screen texture when only a narrow dock bar exists).
+						dockDst := &image.RGBA{
+							Pix:    dst.Pix[:dockRect.Dy()*dst.Stride],
+							Stride: dst.Stride,
+							Rect:   dockRect,
+						}
+						r.dst = dockDst
+						dockOpts := optsBase
+						dockOpts.OnlyDocks = true
+						r.renderBoard(lb.Doc, lb.ViewPath, area, dockOpts)
+						dtop = brightestRGBAFast(dockDst)
 					}
 					if lb.Editing && dragActive && dragCard != nil {
 						pillSub := dst.SubImage(image.Rect(0, r.h, r.w, t6H)).(*image.RGBA)
@@ -834,7 +863,7 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 					return 0, false
 				}
 				bs.dockGen, bs.dockKey, bs.dockTop = gen, dockKey, dtop
-				bs.dockTexW, bs.dockTexH = t6W, t6H
+				bs.dockTexW, bs.dockTexH, bs.dockOrigin = t6W, t6H, dockOrigin
 				bs.dockAtlas, bs.dockAtlasY = regAtlas, regAtlasY
 				bs.dockCompactAtlas, bs.dockCompactAtlasY = cmpAtlas, cmpAtlasY
 				bs.dragPillW, bs.dragPillH, bs.dragPillPad = pillW, pillH, pillPad
@@ -867,10 +896,15 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 					})
 				}
 			} else {
+				ox, oy := bs.dockOrigin.X, bs.dockOrigin.Y
 				for _, dk := range plan.Docks {
+					dr := dk.Rect.Intersect(area)
+					if dr.Empty() {
+						continue
+					}
 					set2Quads = append(set2Quads, [12]float32{
-						float32(dk.Rect.Min.X), float32(dk.Rect.Min.Y), float32(dk.Rect.Max.X), float32(dk.Rect.Max.Y),
-						float32(dk.Rect.Min.X), float32(dk.Rect.Min.Y), float32(dk.Rect.Max.X), float32(dk.Rect.Max.Y),
+						float32(dr.Min.X), float32(dr.Min.Y), float32(dr.Max.X), float32(dr.Max.Y),
+						float32(dr.Min.X - ox), float32(dr.Min.Y - oy), float32(dr.Max.X - ox), float32(dr.Max.Y - oy),
 						0, 1.0, 0, 0,
 					})
 				}
@@ -1259,27 +1293,28 @@ func (d *Display) tryGPUBoardPopup(s scene, gen uint64, lb *dashboard.LocalBoard
 
 	dimK := float32(clamp01(1.0 - info.dimA))
 	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseProg:    baseProg,
-		baseMode:    baseMode,
-		baseReads:   baseReads,
-		dim0:        dimK,
-		dim1:        dimK,
-		list:        liveBodyClip,
-		set0Prog:    fxProgBoardSurface,
-		set0Reads:   surfReads,
-		set0Params:  set0Params,
-		set0Quads:   set0Quads,
-		set1Prog:    fxProgQuadT4,
-		set1Reads:   1 << fxSlotDrawer,
-		set1TexW:    pw,
-		set1TexH:    t4H,
-		set1Params:  set1Params,
-		set1Quads:   set1Quads,
-		sdfQuads:    sdfQuads,
-		baseTop:     max(d.gpuUI.freeze.top, bs.popTop),
-		portalPill:  image.Rectangle{},
-		clearAlerts: true,
-		forceHeader: s.headerShown(),
+		baseProg:     baseProg,
+		baseMode:     baseMode,
+		baseReads:    baseReads,
+		dim0:         dimK,
+		dim1:         dimK,
+		list:         liveBodyClip,
+		set0Prog:     fxProgBoardSurface,
+		set0Reads:    surfReads,
+		set0Params:   set0Params,
+		set0Quads:    set0Quads,
+		set1Prog:     fxProgQuadT4,
+		set1Reads:    1 << fxSlotDrawer,
+		set1TexW:     pw,
+		set1TexH:     t4H,
+		set1Params:   set1Params,
+		set1Quads:    set1Quads,
+		sdfQuads:     sdfQuads,
+		baseTop:      max(d.gpuUI.freeze.top, bs.popTop),
+		portalPill:   image.Rectangle{},
+		clearAlerts:  true,
+		forceHeader:  s.headerShown(),
+		preserveLive: true,
 		extraModeB: dashExtraModeB{
 			handle:           !s.dashHide,
 			boardUnreachable: lb.Unreachable,

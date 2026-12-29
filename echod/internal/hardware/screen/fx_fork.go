@@ -134,6 +134,19 @@ func (d *Device) GPUCaps() gpu.Caps {
 	return d.gpu.Caps()
 }
 
+// FXTexRevs returns a snapshot of the monotonic per-slot content revisions from hardware/gpu.
+func (d *Device) FXTexRevs() [gpu.FXMaxTextures]uint64 {
+	if d == nil {
+		return [gpu.FXMaxTextures]uint64{}
+	}
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil {
+		return [gpu.FXMaxTextures]uint64{}
+	}
+	return d.gpu.FXTexRevs()
+}
+
 // SetFXProgram compiles a shader into slot on the running GPU helper.
 func (d *Device) SetFXProgram(slot, kind uint32, src string) error {
 	d.yieldMu.Lock()
@@ -226,6 +239,23 @@ func (d *Device) PaintFXSurfaceRowsGen(
 		return gpu.FXSurface{}, ErrNoGPU
 	}
 	return d.gpu.PaintFXSurfaceRowsGen(slot, expectedGen, w, h, rect, linear, punchAfter, paint)
+}
+
+// PaintFXSurfacePartialInit allocates a fresh GPU texture slot via OP_FX_ALLOC (zero upload) and
+// uploads only the painted row band [dirtyY0, dirtyY1) via FX_TEX_ROWS_ONLY.
+func (d *Device) PaintFXSurfacePartialInit(
+	slot uint32,
+	w, h int,
+	rect image.Rectangle,
+	linear, punchAfter bool,
+	paint func(dst *image.RGBA) (dirtyY0, dirtyY1 int, ok bool),
+) (gpu.FXSurface, error) {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if d.gpu == nil || (d.yielded && !d.videoSuspended) {
+		return gpu.FXSurface{}, ErrNoGPU
+	}
+	return d.gpu.PaintFXSurfacePartialInit(slot, w, h, rect, linear, punchAfter, paint)
 }
 
 // GPUMetrics queries helper-side flip, upload, and latency telemetry via OP_METRICS.

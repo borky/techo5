@@ -1835,7 +1835,12 @@ const headerH = 36
 //
 // The strip is filled before the words are drawn, so the line stays readable over a photo, a camera
 // view or a sunrise. On an ordinary page that fill is the background and nothing shows but the words.
-func (r *renderer) header(s scene) { r.headerAt(s, r.s(4)) }
+func (r *renderer) header(s scene) {
+	if r.skipHeader {
+		return
+	}
+	r.headerAt(s, r.s(4))
+}
 
 // headerPillAt returns where header(s) draws the centered status pill when no add-on page is up
 // (such as on the clock or an add-on home face), or empty when there is no pill.

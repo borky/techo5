@@ -61,6 +61,11 @@ func (r *renderer) underDrawer(s scene, page func()) {
 // underKey is what the page under the drawer is drawn for, beyond the time: which page it is, the
 // screen's size, the clock style, and the look it is drawn in.
 func underKey(s scene, screen image.Rectangle) string {
-	return fmt.Sprintf("%v|%s|%s|%v|%v|%p|%p|%v|%s|%v", screen, s.phase, s.style.style(), s.showDash, s.nowPlaying, s.slideshow,
+	base := fmt.Sprintf("%v|%s|%s|%v|%v|%p|%p|%v|%s|%v", screen, s.phase, s.style.style(), s.showDash, s.nowPlaying, s.slideshow,
 		s.slideshowScreensaver, s.sunrise > 0, skin(), dark())
+	if s.nowPlaying {
+		return fmt.Sprintf("%s|np:%v|%v|%v|%s|%s|%s|%s|%p|%p",
+			base, s.modernMusic, s.playing, s.paused, s.radio.Now, s.radio.Chosen, s.radio.Title, s.radio.Artist, s.radio.Art, s.radio.Thumb)
+	}
+	return base
 }

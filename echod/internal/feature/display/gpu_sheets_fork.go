@@ -112,7 +112,7 @@ func (d *Display) resolveSheetBackdrop(s scene, gen uint64, blurPrefix string, p
 	}
 	// If this sheet already blurred the clean CPU canvas into t8 on frame 0 and stays open,
 	// keep reusing that cached t8 backdrop across subsequent taps so the sheet never drops to CPU!
-	if d.gpuUI.texOwner[fxSlotBlurB] == fxOwnerBlur && d.gpuUI.blur.gen == gen &&
+	if d.gpuUI.blurSlotLive(d.dev, gen) &&
 		strings.HasPrefix(d.gpuUI.blur.key, blurPrefix+"|cv|") &&
 		d.gpuUI.ensureBlurV2(d.dev) == gen {
 		return fxProgBlurBase, fxBaseModeCanvas, 1 << fxSlotBlurB, 0, true
@@ -216,21 +216,22 @@ func (d *Display) tryGPUAppsPopup(s scene, now time.Time) (time.Duration, bool) 
 		0, 1, 0, 0,
 	}}
 	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseProg:    baseProg,
-		baseMode:    baseMode,
-		baseReads:   baseReads,
-		dim0:        0.5,
-		dim1:        0.5,
-		set0Prog:    fxProgQuadT4,
-		set0Reads:   1 << fxSlotDrawer,
-		set0TexW:    r.w,
-		set0TexH:    r.h,
-		set0Quads:   cardQuads,
-		baseTop:     max(baseTop, sh.top),
-		portalPill:  image.Rectangle{},
-		clearAlerts: true,
-		forceHeader: s.headerShown(),
-		appsActive:  true,
+		baseProg:     baseProg,
+		baseMode:     baseMode,
+		baseReads:    baseReads,
+		dim0:         0.5,
+		dim1:         0.5,
+		set0Prog:     fxProgQuadT4,
+		set0Reads:    1 << fxSlotDrawer,
+		set0TexW:     r.w,
+		set0TexH:     r.h,
+		set0Quads:    cardQuads,
+		baseTop:      max(baseTop, sh.top),
+		portalPill:   image.Rectangle{},
+		clearAlerts:  true,
+		forceHeader:  s.headerShown(),
+		appsActive:   true,
+		preserveLive: true,
 	})
 	if !ok {
 		return 0, false
@@ -389,6 +390,7 @@ func (d *Display) tryGPUAlarmSheet(s scene) (time.Duration, bool) {
 		frame.dim1 = 0x1C / 255.0
 		frame.dimDur = 1
 	}
+	frame.preserveLive = true
 	nextCap, ok := d.presentGPULayerFrame(s, gen, frame)
 	if !ok {
 		return 0, false
@@ -512,20 +514,21 @@ func (d *Display) tryGPUVacuumSheet(s scene) (time.Duration, bool) {
 	}}
 	const scrimDim float32 = 1.0 - 150.0/255.0
 	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseProg:    baseProg,
-		baseMode:    baseMode,
-		baseReads:   baseReads,
-		dim0:        scrimDim,
-		dim1:        scrimDim,
-		set0Prog:    fxProgQuadT4,
-		set0Reads:   1 << fxSlotDrawer,
-		set0TexW:    r.w,
-		set0TexH:    r.h,
-		set0Quads:   cardQuads,
-		baseTop:     max(baseTop, sh.top),
-		portalPill:  image.Rectangle{},
-		clearAlerts: true,
-		forceHeader: s.headerShown(),
+		baseProg:     baseProg,
+		baseMode:     baseMode,
+		baseReads:    baseReads,
+		dim0:         scrimDim,
+		dim1:         scrimDim,
+		set0Prog:     fxProgQuadT4,
+		set0Reads:    1 << fxSlotDrawer,
+		set0TexW:     r.w,
+		set0TexH:     r.h,
+		set0Quads:    cardQuads,
+		baseTop:      max(baseTop, sh.top),
+		portalPill:   image.Rectangle{},
+		clearAlerts:  true,
+		forceHeader:  s.headerShown(),
+		preserveLive: true,
 	})
 	if !ok {
 		return 0, false
@@ -687,20 +690,21 @@ func (d *Display) tryGPUMediaSheet(s scene, now time.Time) (time.Duration, bool)
 	}}
 	const scrimDim float32 = 1.0 - 150.0/255.0
 	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseProg:    baseProg,
-		baseMode:    baseMode,
-		baseReads:   baseReads,
-		dim0:        scrimDim,
-		dim1:        scrimDim,
-		set0Prog:    fxProgQuadT4,
-		set0Reads:   1 << fxSlotDrawer,
-		set0TexW:    r.w,
-		set0TexH:    r.h,
-		set0Quads:   cardQuads,
-		baseTop:     max(baseTop, sh.top),
-		portalPill:  image.Rectangle{},
-		clearAlerts: true,
-		forceHeader: s.headerShown(),
+		baseProg:     baseProg,
+		baseMode:     baseMode,
+		baseReads:    baseReads,
+		dim0:         scrimDim,
+		dim1:         scrimDim,
+		set0Prog:     fxProgQuadT4,
+		set0Reads:    1 << fxSlotDrawer,
+		set0TexW:     r.w,
+		set0TexH:     r.h,
+		set0Quads:    cardQuads,
+		baseTop:      max(baseTop, sh.top),
+		portalPill:   image.Rectangle{},
+		clearAlerts:  true,
+		forceHeader:  s.headerShown(),
+		preserveLive: true,
 	})
 	if !ok {
 		return 0, false

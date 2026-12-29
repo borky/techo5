@@ -259,29 +259,7 @@ func (d *Display) tryGPUVolume(s scene, now time.Time) (time.Duration, bool) {
 // gpuExpectedLiveSource returns the GPU page snapshot source that matches what s is currently
 // showing, preventing a stale lastLive snapshot from covering a different page or changed track.
 func (d *Display) gpuExpectedLiveSource(s scene) string {
-	switch {
-	case s.showSheet || s.showDrawer || s.showCamera || s.showAlert || s.addonPage != nil ||
-		s.custom.name != "" || s.showCast || s.showRadar || s.showWeather || s.eq != nil:
-		return ""
-	case s.ytapp != nil:
-		return "ytapp"
-	case s.showDash && s.dashMode == config.DashboardDrawn:
-		if s.drawn.Local != nil {
-			return "board"
-		}
-		return "dash"
-	case s.showCalendar:
-		return "calendar"
-	case s.showDeck:
-		return "deck"
-	case s.nowPlaying && !s.musicSeek.shown && len(s.timers) == 0:
-		if d.gpuUI.pages.kind == "nowplaying" && d.gpuUI.pages.keyNoPress == nowPlayingPageKey(s, d.r, false) {
-			return "nowplaying"
-		}
-		return ""
-	default:
-		return ""
-	}
+	return d.gpuLivePageForScene(s, false).String()
 }
 
 // tryGPUVolumeSliderLayer renders the draggable volume slider via the Unified Layer Runtime:
@@ -441,6 +419,7 @@ func (d *Display) tryGPUVolumeSliderLayer(s scene, now time.Time) (time.Duration
 		clearAlerts:     false,
 		forceHeader:     baseMode != fxBaseModeCanvas && s.headerShown(),
 		keepCanvasFresh: baseMode == fxBaseModeCanvas,
+		preserveLive:    true,
 	})
 	if !ok {
 		return 0, false

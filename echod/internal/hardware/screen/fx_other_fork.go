@@ -13,10 +13,11 @@ import (
 
 var errNoPanelGPU = errors.New("screen: the GPU is not drawing the panel")
 
-func (d *Device) GPUFXGen() uint64  { return 0 }
-func (d *Device) CanvasSeq() uint64 { return 0 }
-func (d *Device) LiftBusy() bool    { return false }
-func (d *Device) GPUCaps() gpu.Caps { return gpu.Caps{} }
+func (d *Device) GPUFXGen() uint64                     { return 0 }
+func (d *Device) CanvasSeq() uint64                    { return 0 }
+func (d *Device) LiftBusy() bool                       { return false }
+func (d *Device) GPUCaps() gpu.Caps                    { return gpu.Caps{} }
+func (d *Device) FXTexRevs() [gpu.FXMaxTextures]uint64 { return [gpu.FXMaxTextures]uint64{} }
 
 func (d *Device) SetFXProgram(slot, kind uint32, src string) error { return errNoPanelGPU }
 func (d *Device) SetFXProgramEx(slot, kind uint32, src string, precompileVariants bool) error {
@@ -35,6 +36,9 @@ func (d *Device) PaintFXSurfaceRows(slot uint32, w, h int, rect image.Rectangle,
 	return gpu.FXSurface{}, errNoPanelGPU
 }
 func (d *Device) PaintFXSurfaceRowsGen(slot uint32, expectedGen uint64, w, h int, rect image.Rectangle, linear, punchAfter bool, paint func(dst *image.RGBA) (int, int, bool)) (gpu.FXSurface, error) {
+	return gpu.FXSurface{}, errNoPanelGPU
+}
+func (d *Device) PaintFXSurfacePartialInit(slot uint32, w, h int, rect image.Rectangle, linear, punchAfter bool, paint func(dst *image.RGBA) (int, int, bool)) (gpu.FXSurface, error) {
 	return gpu.FXSurface{}, errNoPanelGPU
 }
 func (d *Device) GPUMetrics() (gpu.Metrics, error)                       { return gpu.Metrics{}, errNoPanelGPU }

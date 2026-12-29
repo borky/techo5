@@ -99,6 +99,123 @@ func (d *Display) PaintFXSurfaceRowsGen(
 	return d.paintFXSurface(slot, expectedGen, w, h, rect, linear, punchAfter, true, paint)
 }
 
+// PaintFXSurfacePartialInit allocates a fresh (w x h) GPU texture slot via OP_FX_ALLOC
+// (glTexImage2D(..., NULL), zero bytes uploaded) and uploads only the rows [dirtyY0, dirtyY1)
+// returned by paint via FX_TEX_ROWS_ONLY. This lets large scroll rings avoid zero-filling and
+// uploading off-screen empty tiles on cold open. Falls back to PaintFXSurface on legacy helpers.
+func (d *Display) PaintFXSurfacePartialInit(
+	slot uint32,
+	w, h int,
+	rect image.Rectangle,
+	linear, punchAfter bool,
+	paint func(dst *image.RGBA) (dirtyY0, dirtyY1 int, ok bool),
+) (FXSurface, error) {
+	caps := d.Caps()
+	if !caps.FXAlloc() || !caps.RowsOnlyTex() {
+		return d.PaintFXSurface(slot, w, h, rect, linear, punchAfter, func(dst *image.RGBA) (int, int, bool) {
+			clear(dst.Pix)
+			_, _, ok := paint(dst)
+			return 0, 0, ok
+		})
+	}
+	if slot >= FXMaxTextures || paint == nil {
+		return FXSurface{}, errors.New("gpu: invalid FX surface arguments")
+	}
+	maxTex := int(caps.MaxTexSize)
+	if maxTex <= 0 || maxTex > maxSide {
+		maxTex = maxSide
+	}
+	if w <= 0 || h <= 0 || w > maxTex || h > maxTex {
+		return FXSurface{}, errors.New("gpu: invalid FX surface bounds")
+	}
+	if rect.Empty() {
+		rect = image.Rect(0, 0, w, h)
+	} else if rect.Dx() != w || rect.Dy() != h {
+		return FXSurface{}, errors.New("gpu: FX surface rect size mismatch")
+	}
+	if err := d.reopen(nil); err != nil {
+		return FXSurface{}, err
+	}
+	need := w * h * 4
+	if err := d.ensureFXBudget(slot, uint64(need), uint64(need)); err != nil {
+		return FXSurface{}, err
+	}
+	// Allocate backing GPU storage with NULL pixels (0 upload bytes) if not already this size,
+	// or replace cleanly so no stale pixels remain in metadata.
+	var allocFlags uint32
+	if linear {
+		allocFlags |= fxAllocLinear
+	}
+	_, allocHlp, err := callRunning(request{
+		op: opFXAlloc,
+		a:  [7]uint32{slot, uint32(w), uint32(h), allocFlags},
+	}, nil, replyWait)
+	if err != nil {
+		return FXSurface{}, err
+	}
+	// fx_alloc_texture drops the helper's shm mapping for slot, so mirror that by clearing b.sent
+	// before ensureFXTexBuf so the next OP_FX_TEXTURE re-sends the memfd descriptor.
+	mu.Lock()
+	if cur := d.fx.tex[slot]; cur != nil {
+		cur.sent = nil
+	}
+	d.fx.texHelper[slot] = allocHlp
+	d.fx.texW[slot], d.fx.texH[slot] = w, h
+	d.fx.punched[slot] = true
+	d.fx.backingComplete[slot] = false
+	d.fx.texGen[slot]++
+	d.fx.texRev[slot]++
+	mu.Unlock()
+
+	b, err := d.ensureFXTexBuf(slot, need)
+	if err != nil {
+		return FXSurface{}, err
+	}
+	dst := image.RGBA{
+		Pix:    b.mem[:need],
+		Stride: w * 4,
+		Rect:   rect,
+	}
+	y0, y1, ok := paint(&dst)
+	if !ok {
+		return FXSurface{}, nil
+	}
+	if y0 < 0 || y1 <= y0 || y1 > h {
+		return FXSurface{}, errors.New("gpu: invalid FX surface partial init row range")
+	}
+	var flags uint32 = fxTexRowsOnly
+	if linear {
+		flags |= fxTexLinear
+	}
+	mu.Lock()
+	fds := b.fdFor()
+	mu.Unlock()
+	_, hlp, err := callRunning(request{
+		op: opFXTexture,
+		a:  [7]uint32{slot, uint32(w), uint32(h), flags, uint32(y0), uint32(y1)},
+	}, fds, replyWait)
+	if err != nil {
+		return FXSurface{}, err
+	}
+	punched := false
+	if punchAfter {
+		if unix.Fallocate(b.fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, 0, int64(len(b.mem))) == nil {
+			punched = true
+		}
+	}
+	mu.Lock()
+	b.sent = hlp
+	d.fx.texHelper[slot] = hlp
+	d.fx.texW[slot], d.fx.texH[slot] = w, h
+	d.fx.punched[slot] = punched
+	d.fx.backingComplete[slot] = false
+	d.fx.texGen[slot]++
+	d.fx.texRev[slot]++
+	gen := d.fx.texGen[slot]
+	mu.Unlock()
+	return FXSurface{Slot: slot, W: w, H: h, Gen: gen}, nil
+}
+
 func (d *Display) paintFXSurface(
 	slot uint32,
 	expectedGen uint64,
@@ -231,6 +348,7 @@ func (d *Display) paintFXSurface(
 	if !rowsOnly || d.fx.texGen[slot] == 0 {
 		d.fx.texGen[slot]++
 	}
+	d.fx.texRev[slot]++
 	surf := FXSurface{Slot: slot, W: w, H: h, Gen: d.fx.texGen[slot]}
 	mu.Unlock()
 	return surf, nil

@@ -281,6 +281,13 @@ func TestGPUBoardSurfaceShaderCompileAndPresent(t *testing.T) {
 			if _, ok := d.tryGPUDashboard(cpuSc, now, true); !ok {
 				t.Fatalf("tryGPUDashboard(%s) returned false", tc.name)
 			}
+			// Verify tight t6 dock texture packing (must not allocate a full-screen dw x dh texture).
+			if (tc.dockPos == "bottom" || tc.dockPos == "top") && d.gpuUI.board.dockTexH >= dh/2 {
+				t.Fatalf("%s: expected tight t6 dock height < %d, got %dx%d", tc.name, dh/2, d.gpuUI.board.dockTexW, d.gpuUI.board.dockTexH)
+			}
+			if tc.dockPos == "left" && d.gpuUI.board.dockTexW >= dw/2 {
+				t.Fatalf("%s: expected tight t6 left dock width < %d, got %dx%d", tc.name, dw/2, d.gpuUI.board.dockTexW, d.gpuUI.board.dockTexH)
+			}
 			gpuImg := readCanvasFB()
 			r.zmu.Lock()
 			gpuTiles := append([]dashTile(nil), r.dashTiles...)

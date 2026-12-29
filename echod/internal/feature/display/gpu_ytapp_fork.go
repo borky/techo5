@@ -142,17 +142,13 @@ func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 	r := d.r
 	r.useFont()
 
-	sk := skin()
-	fk := r.faceKey()
-	pack := skinPackOf(sk)
-	styleKey := fmt.Sprintf("ytapp|%v|%v|%v|%v|%v|%v|%dx%d|%v|%s|%s|%p",
-		walnut, amber, cream, dim, ember, dark(), r.w, r.h, fk, screenLang(), sk, pack)
+	styleKey := fmt.Sprintf("ytapp|%v", r.lookKey())
 
 	avSide := r.s(36)
 	avCached := ytPics.has(v.active.AvatarURL, avSide, avSide, true)
-	chromeKey := fmt.Sprintf("%s|%s|%s|%t|%s|%s|%s|%t|%s|%s|%s|%t|%t|%t|%s|%t|%t|%t",
+	chromeKey := fmt.Sprintf("%s|%s|%s|%t|%s|%s|%s|%t|%s|%s|%s|%t|%t",
 		styleKey, v.tab, v.query, v.typing, v.draft, v.openPlaylistID, v.openPlaylistTitle, v.signedIn, v.active.ID, v.active.Name, v.active.AvatarURL, avCached,
-		v.videoOff, s.muted, s.linkDown, s.addonListening, s.unlitMute, s.micOffSaid())
+		v.videoOff)
 
 	st := &d.gpuUI.ytapp
 	if st.chromeGen != gen || st.chromeKey != chromeKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerYTApp {
@@ -163,19 +159,14 @@ func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 			ctop     int
 		)
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerYTApp, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
-			origDst := r.dst
-			origPress := r.press
-			r.dst = dst
-			r.press.on = false
-			r.marked = false
-			fillCanvas(r.dst, surface(0))
-			viewRect = r.ytDrawChrome(v, &cz)
-			r.setPortalPill(image.Rectangle{})
-			r.header(s)
-			portal = r.portalPillAt()
-			ctop = brightestRGBAFast(dst)
-			r.dst = origDst
-			r.press = origPress
+			r.paintInto(dst, pressView{}, true, func() {
+				r.marked = false
+				fillCanvas(r.dst, surface(0))
+				viewRect = r.ytDrawChrome(v, &cz)
+				r.setPortalPill(image.Rectangle{})
+				portal = r.portalPillAt()
+				ctop = brightestRGBAFast(dst)
+			})
 			return 0, 0, true
 		})
 		if err != nil {
@@ -379,6 +370,7 @@ func (d *Display) tryGPUYTApp(s scene, now time.Time) (time.Duration, bool) {
 		baseTop:        baseTop,
 		portalPill:     st.chromePortal,
 		clearAlerts:    true,
+		forceHeader:    s.headerShown(),
 		ytappActive:    true,
 		snapshotSource: "ytapp",
 		animTarget:     animTargetYTApp,
@@ -644,38 +636,39 @@ func (d *Display) tryGPUYTAppOptions(s scene, now time.Time) (time.Duration, boo
 	// Match ytDrawOptionsModal's r.dimAll(0.72): remaining backdrop brightness = 1 - 0.72 = 0.28.
 	const optDim float32 = 1.0 - 0.72
 	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseProg:    baseProg,
-		baseMode:    baseMode,
-		baseReads:   baseReads,
-		dim0:        optDim,
-		dim1:        optDim,
-		list:        m.listView,
-		fromScroll:  fromScroll,
-		toScroll:    scroll,
-		scrollDur:   scrollDur,
-		maxScroll:   m.maxScroll,
-		fadePx:      0,
-		thumbH:      thumbH,
-		thumbPadY:   float32(r.s(4)),
-		set0Prog:    fxProgQuadT4,
-		set0Reads:   1 << fxSlotDrawer,
-		set0TexW:    r.w,
-		set0TexH:    r.h,
-		set0Quads:   cardQuads,
-		set1Prog:    fxProgQuadT5,
-		set1Reads:   1 << fxSlotDrawerRow,
-		set1TexW:    stripW,
-		set1TexH:    stripH,
-		set1Quads:   listQuads,
-		sdfQuads:    sdfQuads,
-		everyMs:     everyMs,
-		untilMs:     untilMs,
-		baseTop:     max(bgTop, st.optChromeTop, st.optStripTop),
-		portalPill:  st.chromePortal,
-		clearAlerts: true,
-		forceHeader: s.headerShown(),
-		ytappActive: true,
-		animTarget:  animTargetYTApp,
+		baseProg:     baseProg,
+		baseMode:     baseMode,
+		baseReads:    baseReads,
+		dim0:         optDim,
+		dim1:         optDim,
+		list:         m.listView,
+		fromScroll:   fromScroll,
+		toScroll:     scroll,
+		scrollDur:    scrollDur,
+		maxScroll:    m.maxScroll,
+		fadePx:       0,
+		thumbH:       thumbH,
+		thumbPadY:    float32(r.s(4)),
+		set0Prog:     fxProgQuadT4,
+		set0Reads:    1 << fxSlotDrawer,
+		set0TexW:     r.w,
+		set0TexH:     r.h,
+		set0Quads:    cardQuads,
+		set1Prog:     fxProgQuadT5,
+		set1Reads:    1 << fxSlotDrawerRow,
+		set1TexW:     stripW,
+		set1TexH:     stripH,
+		set1Quads:    listQuads,
+		sdfQuads:     sdfQuads,
+		everyMs:      everyMs,
+		untilMs:      untilMs,
+		baseTop:      max(bgTop, st.optChromeTop, st.optStripTop),
+		portalPill:   st.chromePortal,
+		clearAlerts:  true,
+		forceHeader:  s.headerShown(),
+		ytappActive:  true,
+		preserveLive: true,
+		animTarget:   animTargetYTApp,
 	})
 	if !ok {
 		return 0, false

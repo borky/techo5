@@ -51,6 +51,8 @@ vec3 fx(vec2 c) {
 
 type gpuCameraState struct {
 	gen       uint64
+	ovSurfGen uint64
+	ovBaseKey string
 	ovKey     string
 	ovTop     int
 	gridGen   uint64
@@ -66,8 +68,10 @@ type gpuCameraState struct {
 	// NV12 zero-copy slot & cached overlay state
 	nv12Active    bool
 	nv12OverGen   uint64
+	nv12BaseKey   string
 	nv12OverKey   string
 	nv12CanvasSeq uint64
+	nv12DrawGen   uint64
 	nv12Stage     []byte
 	slotGPU       uint64
 	slotGen       [gpu.MaxVideoSlots]uint32
@@ -96,10 +100,10 @@ func (g *gpuUIState) resetCamera(dev interface{ ReleaseFXTexture(uint32) }) {
 		return
 	}
 	c.unregisterSlots(dev)
-	c.gen, c.ovKey = 0, ""
+	c.gen, c.ovSurfGen, c.ovBaseKey, c.ovKey = 0, 0, "", ""
 	c.gridGen, c.gridKey, c.gridTop = 0, "", 0
 	c.frameView, c.frameSeq, c.frameRect = 0, 0, image.Rectangle{}
-	c.nv12Active, c.nv12OverGen, c.nv12OverKey, c.nv12CanvasSeq, c.nv12Stage = false, 0, "", 0, nil
+	c.nv12Active, c.nv12OverGen, c.nv12BaseKey, c.nv12OverKey, c.nv12CanvasSeq, c.nv12DrawGen, c.nv12Stage = false, 0, "", "", 0, 0, nil
 	if dev != nil {
 		g.releaseOwned(dev, fxTexChrome, fxOwnerCamera)
 		g.releaseOwned(dev, fxTexOverlay, fxOwnerCamera)
@@ -144,7 +148,7 @@ func cameraPressSig(s scene, r *renderer) string {
 	return ""
 }
 
-func cameraOverlayKey(s scene, r *renderer, v home.CameraView, fade, wordless, stale bool, leftSec int64) string {
+func cameraOverlayBaseKey(s scene, r *renderer, v home.CameraView, fade, wordless, stale bool) string {
 	capSig := ""
 	if v.Caption != nil {
 		capSig = fmt.Sprintf("%s|%s|%s|%v", v.Caption.Title, v.Caption.Message, v.Caption.Size, v.Caption.UntilTapped)
@@ -153,17 +157,25 @@ func cameraOverlayKey(s scene, r *renderer, v home.CameraView, fade, wordless, s
 	for _, b := range s.camButtons {
 		btnSig += fmt.Sprintf("|%s:%v:%v", b.label, b.armed, b.failed)
 	}
-	return fmt.Sprintf("cam|%s|%s|%s|%s|%v|%v|%v|%v|%d|%v|%v|%s|%v|%s|%v|%v|%s|%s|%d|%v|%v|%s|%v|%v|%dx%d|%v|%s%s",
-		v.Entity, v.Name, v.Addon, v.AddonName, s.demo, fade, cameraStripShade(fade), wordless, leftSec, stale,
+	return fmt.Sprintf("cam|%s|%s|%s|%s|%v|%v|%v|%v|%v|%v|%s|%v|%s|%v|%v|%s|%s|%d|%v|%v|%s|%v|%v|%dx%d|%v|%s%s",
+		v.Entity, v.Name, v.Addon, v.AddonName, s.demo, fade, cameraStripShade(fade), wordless, stale,
 		s.talkOffered, talkLabel(s.talk, v.Entity), s.talk.Phase, s.talk.Error, s.cameraSound, s.cameraSoundLive,
 		capSig, btnSig, s.now.Truncate(time.Minute).Unix(),
 		s.muted, s.micOffSaid(), s.linkDown, s.addonListening, s.unlitMute,
 		r.w, r.h, r.faceKey(), screenLang(), cameraPressSig(s, r))
 }
 
+func cameraOverlayKeyWithBase(baseKey string, leftSec int64) string {
+	return fmt.Sprintf("%s|%d", baseKey, leftSec)
+}
+
+func cameraOverlayKey(s scene, r *renderer, v home.CameraView, fade, wordless, stale bool, leftSec int64) string {
+	return cameraOverlayKeyWithBase(cameraOverlayBaseKey(s, r, v, fade, wordless, stale), leftSec)
+}
+
 // tryGPUCameraNV12 presents a live NV12 camera stream frame directly via PresentMM21Slot (zero
 // CPU frame copies) with cached premultiplied chrome in canvas_tex (VideoSkipOverlay when unchanged).
-func (d *Display) tryGPUCameraNV12(s scene, v home.CameraView, ovKey string) (time.Duration, bool) {
+func (d *Display) tryGPUCameraNV12(s scene, v home.CameraView, fade bool, ovBaseKey, ovKey string) (time.Duration, bool) {
 	gen := d.dev.GPUFXGen()
 	if gen == 0 {
 		return 0, false
@@ -210,7 +222,7 @@ func (d *Display) tryGPUCameraNV12(s scene, v home.CameraView, ovKey string) (ti
 	if d.gpuUI.texOwner[fxTexChrome] == fxOwnerCamera || d.gpuUI.texOwner[fxTexOverlay] == fxOwnerCamera {
 		d.gpuUI.releaseOwned(d.dev, fxTexChrome, fxOwnerCamera)
 		d.gpuUI.releaseOwned(d.dev, fxTexOverlay, fxOwnerCamera)
-		cs.ovKey, cs.frameSeq, cs.frameView = "", 0, 0
+		cs.ovSurfGen, cs.ovBaseKey, cs.ovKey, cs.frameSeq, cs.frameView = 0, "", "", 0, 0
 	}
 
 	dw := min(max(fr.DispW, 1), r.w)
@@ -223,21 +235,36 @@ func (d *Display) tryGPUCameraNV12(s scene, v home.CameraView, ovKey string) (ti
 	needOver := cs.nv12OverGen != gen || cs.nv12OverKey != ovKey ||
 		cs.nv12CanvasSeq != d.dev.CanvasSeq() || !caps.VideoSkipOverlay()
 	if needOver {
-		clear(r.dst.Pix)
+		onlyFoot := cs.nv12OverGen == gen && cs.nv12BaseKey == ovBaseKey &&
+			cs.nv12CanvasSeq == d.dev.CanvasSeq() && cs.nv12DrawGen == r.drawGen &&
+			!d.gpuUI.overlay.dstValid &&
+			v.Caption == nil && len(s.camButtons) == 0
+		d.gpuUI.invalidateOverlay()
 		origPress := r.press
 		if cameraPressSig(s, r) != "" {
 			r.press = s.press
 		} else {
 			r.press = pressView{}
 		}
-		r.skipCameraFrame = true
-		r.drawnSound, r.drawnTalk, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
-		r.setPortalPill(image.Rectangle{})
-		r.cameraView(s, v)
-		r.header(s)
-		r.publishCameraTaps()
-		r.skipCameraFrame = false
-		cs.portal = r.portalPillAt()
+		if onlyFoot {
+			// Only the 1 s countdown ticked: clear and repaint only the ~110 px bottom strip
+			// instead of zeroing 4 MB and redrawing the top banner + header on CPU.
+			botY0 := r.cameraFootStripY(fade)
+			clearStripRows(r.dst, botY0, r.h)
+			r.drawnSound, r.drawnTalk = image.Rectangle{}, image.Rectangle{}
+			r.cameraFootStrip(s, v, fade)
+			r.publishCameraTaps()
+		} else {
+			clear(r.dst.Pix)
+			r.skipCameraFrame = true
+			r.drawnSound, r.drawnTalk, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
+			r.setPortalPill(image.Rectangle{})
+			r.cameraView(s, v)
+			r.header(s)
+			r.publishCameraTaps()
+			r.skipCameraFrame = false
+			cs.portal = r.portalPillAt()
+		}
 		r.press = origPress
 	} else if s.talkOffered && !s.announceRecording && !s.showAnnouncement &&
 		!s.showReminder && !s.showNotification && s.popup == nil {
@@ -317,8 +344,10 @@ func (d *Display) tryGPUCameraNV12(s scene, v home.CameraView, ovKey string) (ti
 	}
 	cs.nv12Active = true
 	cs.nv12OverGen = gen
+	cs.nv12BaseKey = ovBaseKey
 	cs.nv12OverKey = ovKey
 	cs.nv12CanvasSeq = d.dev.CanvasSeq()
+	cs.nv12DrawGen = r.drawGen
 	r.clearGPUOverlays(cs.portal, true)
 	d.gpuUI.clearCanvasFresh()
 	d.clockDrawn = ""
@@ -342,7 +371,7 @@ func (d *Display) tryGPUCameraGrid(s scene, now time.Time) (time.Duration, bool)
 	cs := &d.gpuUI.cam
 	if cs.nv12Active {
 		cs.unregisterSlots(d.dev)
-		cs.nv12Active, cs.nv12OverGen, cs.nv12OverKey, cs.nv12CanvasSeq, cs.nv12Stage = false, 0, "", 0, nil
+		cs.nv12Active, cs.nv12OverGen, cs.nv12BaseKey, cs.nv12OverKey, cs.nv12CanvasSeq, cs.nv12DrawGen, cs.nv12Stage = false, 0, "", "", 0, 0, nil
 	}
 	fade := cameraBandsFade()
 	wordless := v.Caption != nil && v.Caption.Wordless()
@@ -436,7 +465,7 @@ func (d *Display) tryGPUCameraGrid(s scene, now time.Time) (time.Duration, bool)
 		// Invalidate single-camera frame & overlay caches so returning to a live RGBA/NV12 stream
 		// repaints t0 and republishes Talk/Sound/action tap zones cleanly.
 		cs.frameView, cs.frameSeq, cs.frameRect = 0, 0, image.Rectangle{}
-		cs.ovKey, cs.nv12OverKey = "", ""
+		cs.ovSurfGen, cs.ovBaseKey, cs.ovKey, cs.nv12BaseKey, cs.nv12OverKey = 0, "", "", "", ""
 	} else {
 		if len(v.Grid) == 0 && s.talkOffered && !s.announceRecording && !s.showAnnouncement &&
 			!s.showReminder && !s.showNotification && s.popup == nil {
@@ -445,7 +474,7 @@ func (d *Display) tryGPUCameraGrid(s scene, now time.Time) (time.Duration, bool)
 		if s.showVolume {
 			r.drawnTalk, r.drawnSound, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
 			r.publishCameraTaps()
-			cs.ovKey, cs.nv12OverKey = "", ""
+			cs.ovSurfGen, cs.ovBaseKey, cs.ovKey, cs.nv12BaseKey, cs.nv12OverKey = 0, "", "", "", ""
 		}
 	}
 	var sdfQuads [][12]float32
@@ -513,10 +542,11 @@ func (d *Display) tryGPUCamera(s scene, now time.Time) (time.Duration, bool) {
 			leftSec = int64(left / time.Second)
 		}
 	}
-	ovKey := cameraOverlayKey(s, r, v, fade, wordless, stale, leftSec)
+	ovBaseKey := cameraOverlayBaseKey(s, r, v, fade, wordless, stale)
+	ovKey := cameraOverlayKeyWithBase(ovBaseKey, leftSec)
 
 	if v.NV12 != nil {
-		if wait, ok := d.tryGPUCameraNV12(s, v, ovKey); ok {
+		if wait, ok := d.tryGPUCameraNV12(s, v, fade, ovBaseKey, ovKey); ok {
 			return wait, true
 		}
 		if v.Frame == nil {
@@ -531,38 +561,82 @@ func (d *Display) tryGPUCamera(s scene, now time.Time) (time.Duration, bool) {
 	cs := &d.gpuUI.cam
 	if cs.nv12Active {
 		cs.unregisterSlots(d.dev)
-		cs.nv12Active, cs.nv12OverGen, cs.nv12OverKey, cs.nv12CanvasSeq, cs.nv12Stage = false, 0, "", 0, nil
+		cs.nv12Active, cs.nv12OverGen, cs.nv12BaseKey, cs.nv12OverKey, cs.nv12CanvasSeq, cs.nv12DrawGen, cs.nv12Stage = false, 0, "", "", 0, 0, nil
 	}
 
 	if cs.gen != gen || cs.ovKey != ovKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerCamera {
-		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerCamera, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
-			clear(dst.Pix)
-			origDst := r.dst
-			origPress := r.press
-			r.dst = dst
-			if cameraPressSig(s, r) != "" {
-				r.press = s.press
+		canPartial := cs.gen == gen && cs.ovSurfGen != 0 && cs.ovBaseKey == ovBaseKey &&
+			d.gpuUI.texOwner[fxTexOverlay] == fxOwnerCamera &&
+			v.Caption == nil && len(s.camButtons) == 0
+		var err error
+		if canPartial {
+			botY0 := r.cameraFootStripY(fade)
+			var rowTop int
+			_, err = d.dev.PaintFXSurfaceRowsGen(fxTexOverlay, cs.ovSurfGen, r.w, r.h, r.dst.Rect, false, false, func(dst *image.RGBA) (int, int, bool) {
+				clearStripRows(dst, botY0, r.h)
+				origDst := r.dst
+				origPress := r.press
+				r.dst = dst
+				if cameraPressSig(s, r) != "" {
+					r.press = s.press
+				} else {
+					r.press = pressView{}
+				}
+				r.drawnSound, r.drawnTalk = image.Rectangle{}, image.Rectangle{}
+				r.cameraFootStrip(s, v, fade)
+				r.publishCameraTaps()
+				rowTop = brightestRGBARows(dst, botY0, r.h)
+				r.dst = origDst
+				r.press = origPress
+				return botY0, r.h, true
+			})
+			if errors.Is(err, gpu.ErrSurfaceLost) {
+				canPartial = false
+				cs.ovSurfGen = 0
+			} else if err != nil {
+				slog.Warn("gpu ui: camera partial overlay upload failed", "err", err)
+				return 0, false
 			} else {
-				r.press = pressView{}
+				if rowTop > cs.ovTop {
+					cs.ovTop = rowTop
+				}
+				cs.ovKey = ovKey
 			}
-			r.skipCameraFrame = true
-			r.drawnSound, r.drawnTalk, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
-			r.setPortalPill(image.Rectangle{})
-			r.cameraView(s, v)
-			r.header(s)
-			r.publishCameraTaps()
-			r.skipCameraFrame = false
-			cs.portal = r.portalPillAt()
-			cs.ovTop = brightestRGBAFast(dst)
-			r.dst = origDst
-			r.press = origPress
-			return 0, 0, true
-		})
-		if err != nil {
-			slog.Warn("gpu ui: camera overlay upload failed", "err", err)
-			return 0, false
 		}
-		cs.ovKey = ovKey
+		if !canPartial {
+			// Keep fxTexOverlay warm (punchAfter=false) while camera is open so 1 s countdown
+			// partial-row updates incur zero page faults; resetCamera releases it on exit.
+			surfGen, ferr := d.gpuUI.paintOwnedSurfaceGen(d.dev, fxTexOverlay, fxOwnerCamera, r.w, r.h, r.dst.Rect, false, false, func(dst *image.RGBA) (int, int, bool) {
+				clear(dst.Pix)
+				origDst := r.dst
+				origPress := r.press
+				r.dst = dst
+				if cameraPressSig(s, r) != "" {
+					r.press = s.press
+				} else {
+					r.press = pressView{}
+				}
+				r.skipCameraFrame = true
+				r.drawnSound, r.drawnTalk, r.drawnButtons = image.Rectangle{}, image.Rectangle{}, nil
+				r.setPortalPill(image.Rectangle{})
+				r.cameraView(s, v)
+				r.header(s)
+				r.publishCameraTaps()
+				r.skipCameraFrame = false
+				cs.portal = r.portalPillAt()
+				cs.ovTop = brightestRGBAFast(dst)
+				r.dst = origDst
+				r.press = origPress
+				return 0, 0, true
+			})
+			if ferr != nil {
+				slog.Warn("gpu ui: camera overlay upload failed", "err", ferr)
+				return 0, false
+			}
+			cs.ovSurfGen = surfGen
+			cs.ovBaseKey = ovBaseKey
+			cs.ovKey = ovKey
+		}
 	} else if s.talkOffered && !s.announceRecording && !s.showAnnouncement &&
 		!s.showReminder && !s.showNotification && s.popup == nil {
 		// Keep talkback watchdog alive on cached-overlay frames too.

@@ -415,6 +415,7 @@ type gpuScrollRing struct {
 	owner      fxTexOwner
 	gen        uint64
 	surfGen    uint64
+	texRev     uint64
 	layoutKey  [32]byte
 	texW       int
 	texH       int
@@ -430,6 +431,7 @@ type gpuScrollRing struct {
 func (sr *gpuScrollRing) invalidate() {
 	sr.gen = 0
 	sr.surfGen = 0
+	sr.texRev = 0
 	sr.texW, sr.texH = 0, 0
 	for i := range sr.tileIndex {
 		sr.tileIndex[i] = -1
@@ -443,6 +445,7 @@ func (sr *gpuScrollRing) reset(g *gpuUIState, dev interface{ ReleaseFXTexture(ui
 	}
 	sr.gen = 0
 	sr.surfGen = 0
+	sr.texRev = 0
 	sr.layoutKey = [32]byte{}
 	sr.texW, sr.texH, sr.tileH, sr.numTiles, sr.totalH, sr.viewportH, sr.top = 0, 0, 0, 0, 0, 0, 0
 	sr.tileIndex = nil
@@ -597,9 +600,11 @@ func (sr *gpuScrollRing) sync(
 		}
 	}
 
+	revs, hasRevs := slotRevsOf(d.dev)
 	canSub := sr.gen == gen && sr.surfGen != 0 && d.gpuUI.texOwner[slot] == owner &&
 		sr.layoutKey == layoutKey && sr.texW == texW && sr.texH == texH &&
-		sr.tileH == tileH && sr.numTiles == numTiles && len(sr.tileIndex) == numTiles
+		sr.tileH == tileH && sr.numTiles == numTiles && len(sr.tileIndex) == numTiles &&
+		(!hasRevs || (sr.texRev != 0 && revs[slot] == sr.texRev))
 
 	paintIntoSlot := func(ringDst *image.RGBA, tileK int, needClear bool) (int, int, int) {
 		rs := tileK % numTiles
@@ -633,16 +638,87 @@ func (sr *gpuScrollRing) sync(
 		}
 		sr.top = 0
 		var top int
-		surfGen, err := d.gpuUI.paintOwnedSurfaceGen(d.dev, slot, owner, texW, texH, image.Rect(0, 0, texW, texH), false, true, func(dst *image.RGBA) (int, int, bool) {
-			clear(dst.Pix)
+		var surfGen uint64
+		var err error
+		type initTile struct {
+			k  int
+			rs int
+		}
+		partialInit := lookHi-lookLo < numTiles &&
+			d.dev.GPUCaps().FXAlloc() && d.dev.GPUCaps().RowsOnlyTex()
+		if partialInit {
+			initTiles := make([]initTile, 0, lookHi-lookLo)
 			for k := lookLo; k < lookHi; k++ {
-				_, _, bt := paintIntoSlot(dst, k, false)
-				if bt > top {
-					top = bt
-				}
+				initTiles = append(initTiles, initTile{k: k, rs: k % numTiles})
 			}
-			return 0, 0, true
-		})
+			for i := 1; i < len(initTiles); i++ {
+				v := initTiles[i]
+				j := i - 1
+				for j >= 0 && initTiles[j].rs > v.rs {
+					initTiles[j+1] = initTiles[j]
+					j--
+				}
+				initTiles[j+1] = v
+			}
+			first := true
+			for i := 0; i < len(initTiles); {
+				j := i + 1
+				for j < len(initTiles) && initTiles[j].rs == initTiles[j-1].rs+1 {
+					j++
+				}
+				run := initTiles[i:j]
+				runY0 := run[0].rs * tileH
+				runY1 := (run[len(run)-1].rs + 1) * tileH
+				if first {
+					d.gpuUI.claimSlot(slot, owner)
+					var surf gpu.FXSurface
+					surf, err = d.dev.PaintFXSurfacePartialInit(slot, texW, texH, image.Rect(0, 0, texW, texH), false, true, func(dst *image.RGBA) (int, int, bool) {
+						clearStripRows(dst, runY0, runY1)
+						for _, it := range run {
+							_, _, bt := paintIntoSlot(dst, it.k, false)
+							if bt > top {
+								top = bt
+							}
+						}
+						return runY0, runY1, true
+					})
+					if err != nil {
+						if d.gpuUI.texOwner[slot] == owner {
+							d.gpuUI.texOwner[slot] = fxOwnerNone
+						}
+						break
+					}
+					surfGen = surf.Gen
+					first = false
+				} else {
+					_, err = d.dev.PaintFXSurfaceRowsGen(slot, surfGen, texW, texH, image.Rect(0, 0, texW, texH), false, true, func(dst *image.RGBA) (int, int, bool) {
+						clearStripRows(dst, runY0, runY1)
+						for _, it := range run {
+							_, _, bt := paintIntoSlot(dst, it.k, false)
+							if bt > top {
+								top = bt
+							}
+						}
+						return runY0, runY1, true
+					})
+					if err != nil {
+						break
+					}
+				}
+				i = j
+			}
+		} else {
+			surfGen, err = d.gpuUI.paintOwnedSurfaceGen(d.dev, slot, owner, texW, texH, image.Rect(0, 0, texW, texH), false, true, func(dst *image.RGBA) (int, int, bool) {
+				clear(dst.Pix)
+				for k := lookLo; k < lookHi; k++ {
+					_, _, bt := paintIntoSlot(dst, k, false)
+					if bt > top {
+						top = bt
+					}
+				}
+				return 0, 0, true
+			})
+		}
 		if err != nil {
 			slog.Warn("gpu ui: scroll ring full paint failed", "slot", slot, "err", err)
 			sr.invalidate()
@@ -655,6 +731,11 @@ func (sr *gpuScrollRing) sync(
 		}
 		sr.gen = gen
 		sr.surfGen = surfGen
+		if postRevs, ok := slotRevsOf(d.dev); ok {
+			sr.texRev = postRevs[slot]
+		} else {
+			sr.texRev = 0
+		}
 		sr.layoutKey = layoutKey
 		sr.texW, sr.texH = texW, texH
 		sr.tileH, sr.numTiles = tileH, numTiles
@@ -747,6 +828,9 @@ func (sr *gpuScrollRing) sync(
 			sr.top = runTop
 		}
 		i = j
+	}
+	if postRevs, ok := slotRevsOf(d.dev); ok {
+		sr.texRev = postRevs[slot]
 	}
 	sr.totalH = totalH
 	sr.viewportH = viewportH
@@ -955,6 +1039,7 @@ type gpuLayerFrame struct {
 	set2Params [][4]float32
 	set2Quads  [][12]float32
 	sdfQuads   [][12]float32
+	pressQuads [][12]float32 // transient touch press SDF quads; rendered live but automatically omitted from t3 snapshots
 
 	everyMs             uint32
 	untilMs             uint32
@@ -967,8 +1052,9 @@ type gpuLayerFrame struct {
 	ytappActive         bool
 	appsActive          bool
 	keepCanvasFresh     bool   // preserve clean CPU canvas_tex freshness when baseMode==fxBaseModeCanvas and Mode B wrote nothing
-	snapshotSource      string // optional ("dash" or "ytapp") to retain settled frame for v2 t3 flatten
-	snapshotDropSDFTail int    // trailing SDF quads (e.g. tile press tint) excluded from snapshot
+	preserveLive        bool   // overlay frame (Drawer/Picker/Modal): do not clear underlying page's lastLive receipt
+	snapshotSource      string // optional page ID ("dash", "board", "settings", "slide_static", "drawer", etc.) to retain settled receipt
+	snapshotDropSDFTail int    // legacy trailing SDF count excluded from snapshot (prefer pressQuads)
 	animTarget          uint8  // optional animation timestamp retimed right at GPU submission
 }
 
@@ -1003,22 +1089,28 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 	}
 
 	// Capture the clean live snapshot BEFORE critical-notification pulse alters base/sets,
-	// excluding transient press-tint quads and any t4/t5 overlay quads (e.g. YouTube keyboard)
-	// that an overlay modal will overwrite.
+	// excluding transient pressQuads (and legacy snapshotDropSDFTail) and any t4/t5 overlay quads
+	// (e.g. YouTube keyboard) that an overlay modal will overwrite.
 	var snap gpuLayerFrame
 	if f.snapshotSource != "" {
 		snap = f
+		snap.pressQuads = nil
 		snap.fromScroll = float64(f.toScroll)
 		snap.scrollDur = 0
 		snap.slideDistX = 0
 		snap.slideDur = 0
 		snap.slideElapsed = 0
-		snap.dim0 = 1
-		snap.dim1 = 1
-		snap.dimDur = 0
+		if f.snapshotSource != "drawer" {
+			snap.dim0 = 1
+			snap.dim1 = 1
+			snap.dimDur = 0
+		} else {
+			snap.dim0 = f.dim1
+			snap.dimDur = 0
+		}
 		snap.set0Quads = append([][12]float32(nil), f.set0Quads...)
 		const overlaySlots = (1 << fxSlotDrawer) | (1 << fxSlotDrawerRow)
-		if (f.set1Reads & overlaySlots) != 0 {
+		if f.snapshotSource != "drawer" && (f.set1Reads&overlaySlots) != 0 {
 			snap.set1Prog, snap.set1Reads, snap.set1Quads = 0, 0, nil
 		} else {
 			snap.set1Quads = append([][12]float32(nil), f.set1Quads...)
@@ -1044,6 +1136,11 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 	set2Params := f.set2Params
 	set2Quads := f.set2Quads
 	sdfQuads := f.sdfQuads
+	if len(f.pressQuads) > 0 {
+		sdfQuads = make([][12]float32, 0, len(f.sdfQuads)+len(f.pressQuads))
+		sdfQuads = append(sdfQuads, f.sdfQuads...)
+		sdfQuads = append(sdfQuads, f.pressQuads...)
+	}
 	top := f.baseTop
 
 	// When a critical notification is pulsing, the red screen wash covers everything beneath Set 3.
@@ -1093,43 +1190,17 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 
 	var set0Params, set1Params, sdfParams [][4]float32
 	if len(set0Quads) > 0 {
-		if len(f.set0Params) > 0 {
-			set0Params = f.set0Params
-		} else {
-			set0Params = [][4]float32{
-				{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
-				{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
-				{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set0TexW, 1)), float32(max(f.set0TexH, 1))},
-			}
-		}
+		set0Params, _ = resolveLayerSetParams(f.set0Prog, f.set0Params, f.set0TexW, f.set0TexH, f, false)
 	}
 	if len(set1Quads) > 0 {
-		if len(f.set1Params) > 0 {
-			set1Params = f.set1Params
-		} else {
-			set1Params = [][4]float32{
-				{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
-				{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
-				{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set1TexW, 1)), float32(max(f.set1TexH, 1))},
-			}
-		}
+		set1Params, _ = resolveLayerSetParams(f.set1Prog, f.set1Params, f.set1TexW, f.set1TexH, f, false)
 	}
 	if set2Prog != 0 && len(set2Quads) > 0 {
-		if len(set2Params) == 0 {
-			set2Params = [][4]float32{
-				{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
-				{f.slideDistX, f.slideDur, f.slideElapsed, f.fadePx},
-				{float32(f.list.Min.Y), float32(f.list.Max.Y), float32(max(f.set2TexW, 1)), float32(max(f.set2TexH, 1))},
-			}
-		}
+		set2Params, _ = resolveLayerSetParams(set2Prog, set2Params, f.set2TexW, f.set2TexH, f, false)
 	} else if len(sdfQuads) > 0 {
 		set2Prog = fxProgQuadSDF
 		set2Reads = 0
-		sdfParams = [][4]float32{
-			{float32(f.fromScroll), float32(f.toScroll), f.scrollDur, float32(f.maxScroll)},
-			{f.slideDistX, f.slideDur, f.slideElapsed, 0},
-			{float32(f.list.Min.Y), float32(f.list.Max.Y), f.thumbH, f.thumbPadY},
-		}
+		sdfParams, _ = resolveLayerSetParams(fxProgQuadSDF, nil, 0, 0, f, false)
 		set2Params = sdfParams
 		set2Quads = sdfQuads
 	}
@@ -1221,15 +1292,40 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 	}
 
 	nextCap := d.commitModeBOverlay(s, gen, prep, f.portalPill, f.clearAlerts, f.ytappActive, f.appsActive, f.keepCanvasFresh)
-	if f.snapshotSource != "" {
+	if f.snapshotSource == "drawer" {
+		reads := snap.baseReads | snap.set0Reads | snap.set1Reads | snap.set2Reads
+		deps, mask := captureSlotDeps(d.dev, reads)
+		d.gpuUI.lastLiveSeq++
+		d.gpuUI.drawerLive = gpuLastLiveFrame{
+			valid:     true,
+			seq:       d.gpuUI.lastLiveSeq,
+			gen:       gen,
+			page:      gpuPageDrawer,
+			source:    "drawer",
+			deps:      deps,
+			depsMask:  mask,
+			canvasSeq: d.dev.CanvasSeq(),
+			frame:     snap,
+		}
+	} else if f.snapshotSource != "" {
+		reads := snap.baseReads | snap.set0Reads | snap.set1Reads | snap.set2Reads
+		deps, mask := captureSlotDeps(d.dev, reads)
 		d.gpuUI.lastLiveSeq++
 		d.gpuUI.lastLive = gpuLastLiveFrame{
-			valid:  true,
-			seq:    d.gpuUI.lastLiveSeq,
-			gen:    gen,
-			source: f.snapshotSource,
-			frame:  snap,
+			valid:     true,
+			seq:       d.gpuUI.lastLiveSeq,
+			gen:       gen,
+			page:      parseGPUPageID(f.snapshotSource),
+			source:    f.snapshotSource,
+			deps:      deps,
+			depsMask:  mask,
+			canvasSeq: d.dev.CanvasSeq(),
+			frame:     snap,
 		}
+	} else if !f.preserveLive {
+		// Any non-snapshotable primary page frame (e.g. mid-transition deck/board A->B->C or
+		// temporary pressed foreground) clears the prior receipt so an older page is never frozen.
+		d.gpuUI.lastLive = gpuLastLiveFrame{}
 	}
 	return nextCap, true
 }

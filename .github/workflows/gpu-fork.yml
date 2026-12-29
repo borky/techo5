@@ -1,0 +1,54 @@
+name: GPU Fork Verification
+
+# Fork-only CI workflow: runs real Mesa llvmpipe GPU invariant & pixel-parity tests on develop
+# without modifying upstream .github/workflows/check.yml.
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-llvmpipe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      GALLIUM_DRIVER: "llvmpipe"
+      TECHO5_REQUIRE_GPU_TESTS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: echod/go.mod
+          cache-dependency-path: echod/go.sum
+
+      - name: Install Mesa EGL/GLES2/GBM/DRM libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc pkg-config \
+            libegl1-mesa-dev libgles2-mesa-dev libgbm-dev libdrm-dev \
+            libgl1-mesa-dri
+
+      - name: Vet all build tags
+        working-directory: echod
+        run: |
+          go vet ./internal/hardware/gpu/... ./internal/hardware/screen/... ./internal/feature/display/...
+          go vet -tags spot ./internal/feature/display/...
+          go vet -tags panel ./internal/hardware/screen/... ./internal/feature/display/...
+          go vet -tags dot ./internal/feature/display/...
+
+      - name: Run hardware/gpu tests
+        working-directory: echod
+        run: go test -count=1 ./internal/hardware/gpu/...
+
+      - name: Run Mesa llvmpipe GPU invariants & pixel-parity tests
+        working-directory: echod
+        run: |
+          go test -v -count=1 ./internal/feature/display -run \
+            "TestGPU|TestRendererHitFieldsClassified|TestSpecializedV2ShadersCompileOnLLVMPipe"

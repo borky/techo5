@@ -52,6 +52,9 @@ type paint struct {
 	dashVisMode uint8
 	// skipArtWeather suppresses CPU artWeather when GPU weather items draw screensaver rain/snow.
 	skipArtWeather bool
+	// skipHeader suppresses r.header(s) when a GPU page renders the header via Mode B Set 3 so
+	// frozen t3 snapshots behind overlays never bake a stale dimmed header pill.
+	skipHeader bool
 	// skipRainbowGlow skips CPU rainbow.glowEnd when GPU TurnVis draws the settled perimeter aura.
 	skipRainbowGlow bool
 	// skipCameraFrame skips copying v.Frame onto r.dst when building the GPU camera overlay texture.

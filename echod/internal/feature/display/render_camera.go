@@ -78,12 +78,12 @@ func (r *renderer) cameraView(s scene, v home.CameraView) {
 	// Where the words go: the name and the clock on the top strip, the hint on the foot's. Fading strips
 	// have no edge to sit the words against, so there both lines are in one face and each in the middle
 	// of a strip as high as the foot's, the same way from the top and from the foot.
-	nameBase, hintBase, hintFace, side := r.s(32), r.h-r.s(11), r.tiny, r.margin
+	nameBase, side := r.s(32), r.margin
 	if fade {
 		m := r.small.Metrics()
 		mid := (m.Ascent.Ceil() - m.Descent.Ceil()) / 2
 		band := r.cameraStrip()
-		nameBase, hintBase, hintFace = band/2+mid, r.h-band/2+mid, r.small
+		nameBase = band/2 + mid
 		// The sides as far in as the top and the foot: the space above a capital, about seven tenths of
 		// the face's ascent high.
 		side = max((band-m.Ascent.Ceil()*7/10)/2, r.s(12))
@@ -108,6 +108,56 @@ func (r *renderer) cameraView(s scene, v home.CameraView) {
 		}
 		r.staleChip(image.Pt(side, top), false)
 	}
+	if v.Caption != nil && !wordless {
+		r.captionBar(*v.Caption)
+	}
+	r.cameraFootStripBG(fade)
+	// The view's action buttons, in a row above the strip, and above a notification's words when they
+	// are up, so neither Talk nor the words are under one.
+	foot := r.h - r.cameraStrip()
+	if v.Caption != nil && !wordless {
+		foot = r.captionRect(*v.Caption).Min.Y
+	}
+	r.cameraButtons(s.camButtons, foot)
+	r.cameraFootStripContent(s, v, fade)
+}
+
+// cameraFootStripY returns the top Y of the bottom camera strip (including the fade tail when
+// fade is enabled), used for partial 1 s countdown overlay updates on GPU.
+func (r *renderer) cameraFootStripY(fade bool) int {
+	if fade {
+		return r.h - max(r.cameraStrip(), r.s(110))
+	}
+	return r.h - r.cameraStrip()
+}
+
+func (r *renderer) cameraFootStripBG(fade bool) {
+	stripShade := cameraStripShade(fade)
+	if fade {
+		fadeStrip(r.dst, image.Rect(0, r.h-max(r.cameraStrip(), r.s(110)), r.w, r.h), stripShade, false)
+	} else {
+		draw.Draw(r.dst, image.Rect(0, r.h-r.cameraStrip(), r.w, r.h), image.NewUniform(stripShade), image.Point{}, draw.Over)
+	}
+}
+
+// cameraFootStrip draws the full bottom camera strip (background + hint/countdown + Talk/Sound
+// controls) for GPU partial-row countdown updates when no mid-screen caption or action buttons exist.
+func (r *renderer) cameraFootStrip(s scene, v home.CameraView, fade bool) {
+	r.cameraFootStripBG(fade)
+	r.cameraFootStripContent(s, v, fade)
+}
+
+// cameraFootStripContent draws the countdown/close hint, Talk button, and Sound button on the
+// bottom camera strip, updating drawnTalk and drawnSound.
+func (r *renderer) cameraFootStripContent(s scene, v home.CameraView, fade bool) {
+	hintBase, hintFace, side := r.h-r.s(11), r.tiny, r.margin
+	if fade {
+		m := r.small.Metrics()
+		mid := (m.Ascent.Ceil() - m.Descent.Ceil()) / 2
+		band := r.cameraStrip()
+		hintBase, hintFace = r.h-band/2+mid, r.small
+		side = max((band-m.Ascent.Ceil()*7/10)/2, r.s(12))
+	}
 	left := time.Until(v.Until).Round(time.Second)
 	hint := tr("drawer_camera_close")
 	talking := s.talk.Entity == v.Entity && s.talk.Phase != talkback.Idle // the view is held: no countdown
@@ -117,22 +167,6 @@ func (r *renderer) cameraView(s scene, v home.CameraView) {
 	if left > 0 && left < 24*time.Hour && !untilTapped && !talking {
 		hint = tr("drawer_camera_close") + "  ·  " + left.String()
 	}
-	if v.Caption != nil && !wordless {
-		r.captionBar(*v.Caption)
-	}
-	if fade {
-		fadeStrip(r.dst, image.Rect(0, r.h-max(r.cameraStrip(), r.s(110)), r.w, r.h), stripShade, false)
-	} else {
-		draw.Draw(r.dst, image.Rect(0, r.h-r.cameraStrip(), r.w, r.h), image.NewUniform(stripShade), image.Point{}, draw.Over)
-	}
-
-	// The view's action buttons, in a row above the strip, and above a notification's words when they
-	// are up, so neither Talk nor the words are under one.
-	foot := r.h - r.cameraStrip()
-	if v.Caption != nil && !wordless {
-		foot = r.captionRect(*v.Caption).Min.Y
-	}
-	r.cameraButtons(s.camButtons, foot)
 
 	// Talk, left of the sound's control (or at the end of the strip without one): a tap sends the
 	// microphones to the camera's speaker, and another ends it. Why a talk failed takes the hint's place

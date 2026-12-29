@@ -61,14 +61,22 @@ func TestGPUGlyphAtlasPackingAndQuads(t *testing.T) {
 	}
 }
 
+func skipOrFailGPU(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("TECHO5_REQUIRE_GPU_TESTS") != "" {
+		t.Fatalf("TECHO5_REQUIRE_GPU_TESTS set: "+format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 func startTestGPULLVMPipe(t *testing.T, dw, dh int) (*Display, string) {
 	t.Helper()
 	if _, err := exec.LookPath("cc"); err != nil {
-		t.Skip("cc not installed")
+		skipOrFailGPU(t, "cc not installed")
 	}
 	pkgFlags, err := exec.Command("pkg-config", "--cflags", "--libs", "egl", "glesv2", "gbm", "libdrm").Output()
 	if err != nil {
-		t.Skip("GLES2/EGL/GBM/DRM dev libraries not installed")
+		skipOrFailGPU(t, "GLES2/EGL/GBM/DRM dev libraries not installed")
 	}
 	repoRoot, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
 	if err != nil {
@@ -76,7 +84,7 @@ func startTestGPULLVMPipe(t *testing.T, dw, dh int) (*Display, string) {
 	}
 	srcPath := filepath.Join(repoRoot, "tools", "gpu", "techo5-gpu.c")
 	if _, err := os.Stat(srcPath); err != nil {
-		t.Skipf("techo5-gpu.c not found at %s", srcPath)
+		skipOrFailGPU(t, "techo5-gpu.c not found at %s", srcPath)
 	}
 	binPath := filepath.Join(t.TempDir(), "techo5-gpu-test")
 	args := append([]string{"-O2", "-o", binPath, srcPath}, strings.Fields(string(pkgFlags))...)
@@ -110,7 +118,7 @@ func startTestGPULLVMPipe(t *testing.T, dw, dh int) (*Display, string) {
 
 	sdev, err := screen.NewTestGPUDevice(dw, dh)
 	if err != nil {
-		t.Skipf("host surfaceless GLES2 unavailable: %v", err)
+		skipOrFailGPU(t, "host surfaceless GLES2 unavailable: %v", err)
 	}
 	t.Cleanup(func() { sdev.Close() })
 

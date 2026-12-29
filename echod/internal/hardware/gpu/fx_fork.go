@@ -440,6 +440,7 @@ type fxState struct {
 	texW             [FXMaxTextures]int
 	texH             [FXMaxTextures]int
 	texGen           [FXMaxTextures]uint64
+	texRev           [FXMaxTextures]uint64  // monotonic per-slot content revision (bumped on every upload/rows/alloc/pass/release)
 	texHelper        [FXMaxTextures]*helper // helper that owns the GL texture (even without memfd via OP_FX_ALLOC)
 	punched          [FXMaxTextures]bool
 	backingComplete  [FXMaxTextures]bool // true only when b.mem holds a full unpunched copy of the texture
@@ -544,6 +545,7 @@ func (f *fxState) resetSent() {
 		f.punched[i] = false
 		f.backingComplete[i] = false
 		f.texGen[i]++
+		f.texRev[i]++
 	}
 	f.vslotBytes = [MaxVideoSlots]uint64{}
 	f.mmGLBytes = 0
@@ -575,6 +577,7 @@ func (f *fxState) close() {
 		f.punched[i] = false
 		f.backingComplete[i] = false
 		f.texGen[i]++
+		f.texRev[i]++
 	}
 	if f.params != nil {
 		f.params.close()
@@ -760,6 +763,14 @@ func sizedGrow(b **buffer, name string, size int) error {
 	return nil
 }
 
+// FXTexRevs returns a snapshot of the monotonic per-slot content revision counters, bumped on
+// every full/partial texture upload, allocation, offscreen pass write, release, or helper reset.
+func (d *Display) FXTexRevs() [FXMaxTextures]uint64 {
+	mu.Lock()
+	defer mu.Unlock()
+	return d.fx.texRev
+}
+
 // FXGen returns a non-zero generation number identifying the currently live helper instance (0 when
 // no helper is running). When the helper restarts, FXGen advances so callers re-upload shaders and
 // persistent textures.
@@ -858,6 +869,7 @@ func (d *Display) ensureFXTexBuf(slot uint32, need int) (*buffer, error) {
 		d.fx.punched[slot] = false
 		d.fx.backingComplete[slot] = false
 		d.fx.texGen[slot]++
+		d.fx.texRev[slot]++
 		mu.Unlock()
 	}
 	return b, nil
@@ -953,6 +965,7 @@ func (d *Display) setFXTexture(slot uint32, img *image.RGBA, linear bool, y0, y1
 		d.fx.backingComplete[slot] = true
 		d.fx.texGen[slot]++
 	}
+	d.fx.texRev[slot]++
 	mu.Unlock()
 	return nil
 }
@@ -999,6 +1012,7 @@ func (d *Display) AllocFXTexture(slot uint32, w, h int, linear bool) error {
 		d.fx.punched[slot] = true
 		d.fx.backingComplete[slot] = false
 		d.fx.texGen[slot]++
+		d.fx.texRev[slot]++
 		mu.Unlock()
 		return nil
 	}
@@ -1036,6 +1050,7 @@ func (d *Display) AllocFXTexture(slot uint32, w, h int, linear bool) error {
 	d.fx.punched[slot] = punched
 	d.fx.backingComplete[slot] = !punched
 	d.fx.texGen[slot]++
+	d.fx.texRev[slot]++
 	mu.Unlock()
 	return nil
 }
@@ -1063,6 +1078,7 @@ func (d *Display) ReleaseFXTexture(slot uint32) {
 	d.fx.punched[slot] = false
 	d.fx.backingComplete[slot] = false
 	d.fx.texGen[slot]++
+	d.fx.texRev[slot]++
 	mu.Unlock()
 	if err := d.reopen(nil); err != nil {
 		return
@@ -1157,11 +1173,12 @@ func (d *Display) SetFXPassEx(progSlot, toSlot uint32, params [][4]float32, read
 	if err != nil {
 		return err
 	}
+	mu.Lock()
+	d.fx.texRev[toSlot]++
 	if pb != nil {
-		mu.Lock()
 		pb.sent = hlp
-		mu.Unlock()
 	}
+	mu.Unlock()
 	return nil
 }
 

@@ -26,6 +26,8 @@ type gpuPickerState struct {
 	chromeKey    string
 	chromePortal image.Rectangle
 	chromeTop    int
+	chromeSlot   uint32
+	cardBox      image.Rectangle
 
 	ring gpuScrollRing
 	anim gpuScrollAnim
@@ -53,15 +55,25 @@ type gpuLibraryState struct {
 
 func (g *gpuUIState) resetPicker(dev interface{ ReleaseFXTexture(uint32) }) {
 	p := &g.picker
+	if g.freeze.page == gpuPageSettings || g.freeze.page == gpuPageDrawer {
+		g.resetFreeze(dev)
+	}
 	if p.chromeGen == 0 && p.ring.gen == 0 &&
-		g.texOwner[fxSlotPage] != fxOwnerPicker && g.texOwner[fxSlotStrip] != fxOwnerPicker {
+		g.texOwner[fxSlotPage] != fxOwnerPicker && g.texOwner[fxSlotStrip] != fxOwnerPicker &&
+		g.texOwner[fxSlotDrawer] != fxOwnerPicker && g.texOwner[fxSlotDrawerRow] != fxOwnerPicker &&
+		g.texOwner[fxSlotModal] != fxOwnerPicker {
 		return
 	}
-	p.chromeKey, p.chromeGen, p.chromeTop = "", 0, 0
+	p.chromeKey, p.chromeGen, p.chromeTop, p.chromeSlot = "", 0, 0, 0
+	p.cardBox = image.Rectangle{}
 	p.anim.reset()
 	p.ring.reset(g, dev)
 	if dev != nil {
 		g.releaseOwned(dev, fxSlotPage, fxOwnerPicker)
+		g.releaseOwned(dev, fxSlotStrip, fxOwnerPicker)
+		g.releaseOwned(dev, fxSlotDrawer, fxOwnerPicker)
+		g.releaseOwned(dev, fxSlotDrawerRow, fxOwnerPicker)
+		g.releaseOwned(dev, fxSlotModal, fxOwnerPicker)
 	}
 }
 
@@ -111,8 +123,11 @@ func hashPickerOpts(styleKey string, p pickerView, card, list image.Rectangle) [
 	return out
 }
 
-// tryGPUPicker accelerates scrollable Settings & Drawer dropdown pickers at 60 fps using the
-// Unified GPU Layer Runtime (direct-paint punched t0 chrome + 2x-viewport t1 scroll ring).
+// tryGPUPicker accelerates ALL Settings & Drawer dropdown pickers (both <= pickScrollOver
+// multi-column pickers and > pickScrollOver scrollable pickers) at 60 fps using the Unified GPU
+// Layer Runtime. For Settings pickers, it freezes the live Settings page into dimmed t3 (<0.5 ms)
+// and paints only the compact picker card into t4 (plus optional scroll ring in t5), keeping
+// Settings' t0/t1 hot in VRAM so closing the picker returns to Settings with 0 KB uploaded.
 func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool) (time.Duration, bool) {
 	pickID := s.drawerPick
 	rawScroll := s.pickScroll
@@ -125,7 +140,7 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 	}
 	sv := s.view()
 	pv, ok := pickerFor(pickID, sv)
-	if !ok || len(pv.opts) <= pickScrollOver {
+	if !ok || len(pv.opts) == 0 {
 		return 0, false
 	}
 
@@ -134,100 +149,285 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 	fc := r.faces()
 	optH, pad, titleH, gap := r.s(54), r.s(18), r.s(62), r.s(8)
 	n := len(pv.opts)
-	totalH := n * optH
-	optW := r.s(640)
-	if tw := r.width(fc.header, pv.title) + r.s(12); optW < tw {
-		optW = tw
+	cols, scrolls := 1, n > pickScrollOver
+	switch {
+	case scrolls:
+	case n > 12:
+		cols = 3
+	case n > 6:
+		cols = 2
 	}
-	w := optW + 2*pad
-	h := titleH + pickRows*optH + pad
+	per := (n + cols - 1) / cols
+	optW := r.s(300)
+	switch {
+	case scrolls:
+		optW = r.s(640)
+	case cols == 3:
+		optW = r.s(220)
+	case cols == 2:
+		optW = r.s(250)
+	}
+	if !scrolls {
+		for _, o := range pv.opts {
+			optW = max(optW, min(r.width(fc.value, o)+r.s(90), (r.w-r.s(80))/cols-gap))
+		}
+	}
+	if tw := r.width(fc.header, pv.title) + r.s(12); cols*optW+(cols-1)*gap < tw {
+		optW = (tw - (cols-1)*gap + cols - 1) / cols
+	}
+	shown := per
+	if scrolls {
+		shown = pickRows
+	}
+	w := cols*optW + (cols-1)*gap + 2*pad
+	h := titleH + shown*optH + pad
 	card := image.Rect((r.w-w)/2, (r.h-h)/2, (r.w+w)/2, (r.h+h)/2)
-	list := image.Rect(card.Min.X+r.s(4), card.Min.Y+titleH, card.Max.X+r.s(2), card.Min.Y+titleH+pickRows*optH)
-	maxScroll := max(totalH-list.Dy(), 0)
-	if maxScroll == 0 {
-		return 0, false
+	list := image.Rect(card.Min.X+r.s(4), card.Min.Y+titleH, card.Max.X+r.s(2), card.Min.Y+titleH+shown*optH)
+	totalH := per * optH
+	maxScroll := 0
+	if scrolls {
+		maxScroll = max(totalH-list.Dy(), 0)
+		if maxScroll == 0 {
+			scrolls = false
+		}
 	}
 
-	// For Drawer pickers, require a warm underDrawer backdrop.
-	if !isSheet {
-		ukey := underKey(s, r.dst.Rect)
+	sk := skin()
+	pack := skinPackOf(sk)
+	look := r.lookKey()
+	sheetStyleKey := fmt.Sprintf("sheet|%v", look)
+	drawerStyleKey := fmt.Sprintf("drawer|%v", look)
+	styleKey := fmt.Sprintf("pick|%v|%v", isSheet, look)
+	ukey := underKey(s, r.dst.Rect)
+	var (
+		svCard     cardView
+		drows      []settingRow
+		dnote      string
+		underHash  [32]byte
+		underExtra string
+	)
+	if isSheet {
+		svCard = categoryCard(sv)
+		underHash = hashRows(sheetStyleKey, image.Rectangle{}, image.Rectangle{}, surface(1), svCard.rows, svCard.note)
+		underExtra = fmt.Sprintf("%d|%s|%s|%v", svCard.scroll, svCard.title, svCard.blurb, svCard.actions)
+	} else {
+		drows, dnote = drawerRows(s)
+		underHash = hashRows(drawerStyleKey, image.Rectangle{}, image.Rectangle{}, surface(2), drows, dnote)
+		underExtra = fmt.Sprintf("%d", s.drawerScroll)
+	}
+
+	// Freeze live Settings (t0+t1 -> t3, picker in t4/t5) OR live GPU Drawer (t8+t4+t5 -> t3,
+	// picker in t6 + optional t1) so Settings and Drawer both stay 100% GPU with zero CPU r.under
+	// fallback and 0 bytes uploaded on return.
+	useSettingsFreeze := false
+	useDrawerFreeze := false
+	if pack == nil || (pack.Card.Blur == 0 && pack.Card.Glow == 0) {
+		if isSheet {
+			wantSnapKey := fmt.Sprintf("%s|%d|%d|%s|%s|%v|%x",
+				sheetStyleKey, sv.st.cat, svCard.scroll, svCard.title, svCard.blurb, svCard.actions, underHash)
+			if d.gpuUI.settingsSnapKey == wantSnapKey {
+				if _, ok := d.snapshotLivePageToT3(gen, "settings"); ok {
+					useSettingsFreeze = true
+				}
+			}
+		} else if d.gpuUI.ensureExtraQuadsV2(d.dev) {
+			wantDrawerSnap := fmt.Sprintf("%s|%d|%d|%s|%x",
+				drawerStyleKey, s.drawerTab, s.drawerScroll, ukey, underHash)
+			wantDrawerPrefix := fmt.Sprintf("%s|%d|%d|%s|",
+				drawerStyleKey, s.drawerTab, s.drawerScroll, ukey)
+			untouchedMask := d.gpuUI.drawerLive.depsMask &^ (1 << fxSlotDrawerRow)
+			if d.gpuUI.drawerSnapKey != wantDrawerSnap &&
+				d.gpuUI.drawerLive.valid && d.gpuUI.drawerLive.gen == gen &&
+				len(d.gpuUI.drawerSnapKey) >= len(wantDrawerPrefix) &&
+				d.gpuUI.drawerSnapKey[:len(wantDrawerPrefix)] == wantDrawerPrefix &&
+				d.gpuUI.texOwner[fxSlotDrawer] == fxOwnerSlide &&
+				slotDepsMatch(d.dev, d.gpuUI.drawerLive.deps, untouchedMask) {
+				// Underlying Drawer rows changed between settled Drawer and opening picker (e.g.
+				// radio station list updated): pin all untouched Drawer dependencies (t8/t2/t4)
+				// across t5 reallocation, refresh t5 in place, and update ONLY t5's dependency
+				// revision so an evicted backdrop can never be legitimized.
+				unpin := d.gpuUI.pinSlots(d.gpuUI.drawerLive.depsMask | (1 << fxSlotDrawerRow))
+				dpanel := image.Rect(r.w-r.cardIn()-r.drawerW(), r.cardIn(), r.w-r.cardIn(), r.h-r.cardIn())
+				dlist := image.Rect(dpanel.Min.X, dpanel.Min.Y+r.headerH(), dpanel.Max.X, dpanel.Max.Y-r.s(8))
+				dscroll, _, _, _, _, ok := d.syncRowListRing(
+					&d.gpuUI.drawerList, gen, fxSlotDrawerRow, fxOwnerSlide,
+					drawerStyleKey, dpanel, dlist, drows, dnote, s.drawerScroll, surface(2), false, now,
+				)
+				unpin()
+				if ok && dscroll == s.drawerScroll && slotDepsMatch(d.dev, d.gpuUI.drawerLive.deps, untouchedMask) {
+					dl := &d.gpuUI.drawerList
+					d.gpuUI.drawerLive.frame.set1TexW = dl.ring.texW
+					d.gpuUI.drawerLive.frame.set1TexH = dl.ring.texH
+					d.gpuUI.drawerLive.frame.set1Quads = dl.ring.tileQuads(dlist, float64(dscroll), float64(dscroll), fxQuadFlagScroll|fxQuadFlagSlide)
+					d.gpuUI.drawerLive.frame.maxScroll = dl.maxScroll
+					d.gpuUI.drawerLive.frame.toScroll = dscroll
+					d.gpuUI.drawerLive.frame.fromScroll = float64(dscroll)
+					d.gpuUI.drawerLive.frame.sdfQuads = nil
+					d.gpuUI.drawerLive.frame.thumbH = 0
+					if dl.maxScroll > 0 {
+						th := max(float32(dlist.Dy())*float32(dlist.Dy())/float32(max(dl.totalH, 1)), float32(r.sf(30)))
+						tx0 := float32(dlist.Max.X - r.s(10))
+						d.gpuUI.drawerLive.frame.thumbH = th
+						d.gpuUI.drawerLive.frame.sdfQuads = [][12]float32{sdfThumbItem(tx0, tx0+float32(r.sk()*4), lerp(dim, cream, 0.2), fxSDFFlagSlide)}
+					}
+					d.gpuUI.lastLiveSeq++
+					d.gpuUI.drawerLive.seq = d.gpuUI.lastLiveSeq
+					if revs, hasRevs := slotRevsOf(d.dev); hasRevs {
+						d.gpuUI.drawerLive.deps[fxSlotDrawerRow] = revs[fxSlotDrawerRow]
+						d.gpuUI.drawerLive.depsMask |= 1 << fxSlotDrawerRow
+					}
+					d.gpuUI.drawerSnapKey = wantDrawerSnap
+				}
+			}
+			if d.gpuUI.drawerSnapKey == wantDrawerSnap {
+				if _, ok := d.snapshotDrawerToT3(gen); ok {
+					useDrawerFreeze = true
+				}
+			}
+		}
+	}
+	useFreeze := useSettingsFreeze || useDrawerFreeze
+
+	// For Drawer pickers without a GPU-frozen Drawer receipt, fall back to a warm CPU r.under backdrop.
+	if !isSheet && !useDrawerFreeze {
 		if r.under.gen == 0 || r.under.key != ukey || len(r.under.pix) != len(r.dst.Pix) ||
 			now.Before(r.under.at) || now.Sub(r.under.at) >= 5*time.Second {
 			return 0, false
 		}
 	}
 
-	sk := skin()
-	fk := r.faceKey()
-	pack := skinPackOf(sk)
-	styleKey := fmt.Sprintf("pick|%v|%v|%v|%v|%v|%v|%v|%dx%d|%v|%s|%s|%p",
-		isSheet, walnut, amber, cream, dim, ember, dark(), r.w, r.h, fk, screenLang(), sk, pack)
-	var (
-		svCard     cardView
-		drows      []settingRow
-		underHash  [32]byte
-		underExtra string
-	)
-	if isSheet {
-		svCard = categoryCard(sv)
-		underHash = hashRows(styleKey, image.Rectangle{}, image.Rectangle{}, surface(1), svCard.rows, svCard.note)
-		underExtra = fmt.Sprintf("%d|%s|%s|%v", svCard.scroll, svCard.title, svCard.blurb, svCard.actions)
-	} else {
-		var dnote string
-		drows, dnote = drawerRows(s)
-		underHash = hashRows(styleKey, image.Rectangle{}, image.Rectangle{}, surface(2), drows, dnote)
-		underExtra = fmt.Sprintf("%d", s.drawerScroll)
+	k := r.sk()
+	drawOption := func(i, x0, oy int) {
+		o := pv.opts[i]
+		b := image.Rect(x0, oy+r.s(3), x0+optW, oy+optH-r.s(3))
+		fg := cream
+		if i == pv.cur {
+			r.roundFill(b, r.sf(14), shift(amber, 12), shift(amber, -12))
+			r.roundHighlight(b, r.sf(14))
+			fg = onAccent()
+			cx, cy := float64(b.Max.X-r.s(26)), float64(b.Min.Y+b.Dy()/2)
+			r.aaLine(cx-k*8, cy, cx-k*3, cy+k*6, k*2.8, fg)
+			r.aaLine(cx-k*3, cy+k*6, cx+k*8, cy-k*6, k*2.8, fg)
+		} else {
+			r.roundFill(b, r.sf(14), surface(6), surface(5))
+		}
+		tx := b.Min.X + r.s(18)
+		if i < len(pv.swatches) {
+			sw := pv.swatches[i]
+			cx, cy := float64(b.Min.X+r.s(30)), float64(b.Min.Y+b.Dy()/2)
+			r.aaDisc(cx, cy, k*13, sw[0])
+			r.aaRing(cx, cy, k*13, k*1.4, 0, 2*math.Pi, lerp(sw[0], color.RGBA{255, 255, 255, 255}, 0.3))
+			r.aaDisc(cx, cy, k*6.5, sw[1])
+			tx = b.Min.X + r.s(54)
+		}
+		r.text(fc.value, r.fit(fc.value, o, b.Max.X-r.s(44)-tx), tx, b.Min.Y+b.Dy()/2+r.s(9), fg)
 	}
-	chromeKey := fmt.Sprintf("%s|%s|%s|%d|%d|%d|%v|%s|%v|%v|%v|%x|%s",
-		styleKey, pickID, pv.title, sv.st.cat, s.drawerTab, r.under.gen, s.muted, s.linkDown, s.addonListening, s.unlitMute, s.micOffSaid(), underHash, underExtra)
 
-	// Build dimmed backdrop + picker card chrome directly into memfd t0 (hole-punched).
+	skey := hashPickerOpts(styleKey, pv, card, list)
 	ps := &d.gpuUI.picker
-	if ps.chromeGen != gen || ps.chromeKey != chromeKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerPicker {
+	chromeSlot := uint32(fxSlotPage)
+	ringSlot := uint32(fxSlotStrip)
+	var cardBox image.Rectangle
+	var chromeKey string
+	if useFreeze {
+		if useSettingsFreeze {
+			chromeSlot = fxSlotDrawer
+			ringSlot = fxSlotDrawerRow
+		} else {
+			chromeSlot = fxSlotModal
+			ringSlot = fxSlotStrip
+		}
+		shadowPad := int(r.sf(26)) + r.s(10) + 4
+		if pack != nil && pack.Card.Shadow > 0 {
+			shadowPad = max(shadowPad, r.s(14))
+		}
+		cardBox = image.Rect(card.Min.X-shadowPad, card.Min.Y-shadowPad, card.Max.X+shadowPad, card.Max.Y+shadowPad).Intersect(r.dst.Rect)
+		if cardBox.Empty() {
+			cardBox = r.dst.Rect
+		}
+		chromeKey = fmt.Sprintf("tf|%d|%s|%s|%s|%v|%v|%x", chromeSlot, styleKey, pickID, pv.title, scrolls, cardBox, skey)
+		if scrolls {
+			chromeKey = fmt.Sprintf("tfs|%d|%s|%s|%s|%v|%v", chromeSlot, styleKey, pickID, pv.title, card, cardBox)
+		}
+	} else {
+		cardBox = r.dst.Rect
+		if scrolls {
+			chromeKey = fmt.Sprintf("t0s|%s|%s|%s|%d|%d|%d|%x|%s",
+				styleKey, pickID, pv.title, sv.st.cat, s.drawerTab, r.under.gen, underHash, underExtra)
+		} else {
+			chromeKey = fmt.Sprintf("t0|%s|%s|%s|%d|%d|%d|%x|%s|%x",
+				styleKey, pickID, pv.title, sv.st.cat, s.drawerTab, r.under.gen, underHash, underExtra, skey)
+		}
+	}
+
+	// If switching between freeze slots and full-backdrop slots, release old picker slots cleanly.
+	if ps.chromeSlot != 0 && ps.chromeSlot != chromeSlot {
+		d.gpuUI.releaseOwned(d.dev, ps.chromeSlot, fxOwnerPicker)
+		ps.ring.reset(&d.gpuUI, d.dev)
+		ps.chromeGen = 0
+	}
+	if !scrolls && ps.ring.gen != 0 {
+		ps.ring.reset(&d.gpuUI, d.dev)
+	}
+
+	if useSettingsFreeze {
+		// Pin frozen Settings t3 and live Settings t0/t1 while painting picker card t4/t5.
+		defer d.gpuUI.pinSlots((1 << fxSlotFrozen) | (1 << fxSlotPage) | (1 << fxSlotStrip))()
+	} else if useDrawerFreeze {
+		// Pin frozen Drawer t3 and live Drawer t4/t5/t8 while painting picker card t6 (+ optional t1).
+		defer d.gpuUI.pinSlots((1 << fxSlotFrozen) | (1 << fxSlotDrawer) | (1 << fxSlotDrawerRow) | (1 << fxSlotBlurB))()
+	}
+
+	// Paint picker chrome (+ all static options when !scrolls).
+	if ps.chromeGen != gen || ps.chromeKey != chromeKey || ps.chromeSlot != chromeSlot || d.gpuUI.texOwner[chromeSlot] != fxOwnerPicker {
 		var (
 			portal image.Rectangle
 			ctop   int
 		)
-		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerPicker, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
-			origDst := r.dst
-			origPress := r.press
-			r.dst = dst
-			r.press.on = false
-			r.marked = false
-			r.pending = r.pending[:0]
-
-			if isSheet {
-				v := svCard
-				r.settingsBase(sv.st.cat, v.title, v.blurb)
-				scard := r.nextCard(r.w, r.h)
-				slist := image.Rect(scard.Min.X, scard.Min.Y+r.headerH(), scard.Max.X, scard.Max.Y-r.s(8))
-				_ = r.rowList(scard, slist, v.rows, v.scroll, surface(1), r.base.Pix)
-				x := scard.Max.X - r.s(26)
-				for _, a := range v.actions {
-					left := r.pillButton(x, scard.Min.Y+r.headerH()/2-r.s(2), a.label, a.style)
-					x = left - r.s(12)
+		err := d.gpuUI.paintOwnedSurface(d.dev, chromeSlot, fxOwnerPicker, cardBox.Dx(), cardBox.Dy(), cardBox, false, true, func(dst *image.RGBA) (int, int, bool) {
+			r.paintInto(dst, pressView{}, true, func() {
+				r.marked = false
+				r.pending = r.pending[:0]
+				if useFreeze {
+					clear(dst.Pix)
+				} else {
+					if isSheet {
+						v := svCard
+						r.settingsBase(sv.st.cat, v.title, v.blurb)
+						scard := r.nextCard(r.w, r.h)
+						slist := image.Rect(scard.Min.X, scard.Min.Y+r.headerH(), scard.Max.X, scard.Max.Y-r.s(8))
+						_ = r.rowList(scard, slist, v.rows, v.scroll, surface(1), r.base.Pix)
+						x := scard.Max.X - r.s(26)
+						for _, a := range v.actions {
+							left := r.pillButton(x, scard.Min.Y+r.headerH()/2-r.s(2), a.label, a.style)
+							x = left - r.s(12)
+						}
+					} else {
+						copy(r.dst.Pix, r.under.pix)
+						panel, dlist, basePix := r.drawerChrome(s, true)
+						under := basePix
+						if under == nil {
+							under = append([]byte(nil), r.dst.Pix...)
+						}
+						_ = r.rowList(panel, dlist, drows, s.drawerScroll, surface(2), under)
+					}
+					r.dimAll(0.5)
 				}
-			} else {
-				copy(r.dst.Pix, r.under.pix)
-				panel, dlist, basePix := r.drawerChrome(s, true)
-				under := basePix
-				if under == nil {
-					under = append([]byte(nil), r.dst.Pix...)
+				crad := r.cardRadius(card, r.cardRad())
+				r.roundShadow(card, crad, r.sf(26), r.s(10), shadowAlpha()*1.2)
+				r.cardTwo(card, r.cardRad(), surface(4), surface(3))
+				r.roundHighlight(card, crad)
+				if !scrolls {
+					for i := range pv.opts {
+						col, row := i/per, i%per
+						drawOption(i, card.Min.X+pad+col*(optW+gap), card.Min.Y+titleH+row*optH)
+					}
 				}
-				_ = r.rowList(panel, dlist, drows, s.drawerScroll, surface(2), under)
-			}
-			r.dimAll(0.5)
-			crad := r.cardRadius(card, r.cardRad())
-			r.roundShadow(card, crad, r.sf(26), r.s(10), shadowAlpha()*1.2)
-			r.cardTwo(card, r.cardRad(), surface(4), surface(3))
-			r.roundHighlight(card, crad)
-			r.text(fc.header, pv.title, card.Min.X+pad+r.s(6), card.Min.Y+r.s(44), cream)
-			r.setPortalPill(image.Rectangle{})
-			r.header(s)
-			portal = r.portalPillAt()
-			ctop = brightestRGBAFast(dst)
-			r.dst = origDst
-			r.press = origPress
+				r.text(fc.header, pv.title, card.Min.X+pad+r.s(6), card.Min.Y+r.s(44), cream)
+				r.setPortalPill(image.Rectangle{})
+				portal = r.portalPillAt()
+				ctop = brightestRGBAFast(dst)
+			})
 			return 0, 0, true
 		})
 		if err != nil {
@@ -238,100 +438,110 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 		ps.chromeTop = ctop
 		ps.chromeGen = gen
 		ps.chromeKey = chromeKey
+		ps.chromeSlot = chromeSlot
+		ps.cardBox = cardBox
 	}
 
-	skey := hashPickerOpts(styleKey, pv, card, list)
-	scroll := min(max(rawScroll, 0), maxScroll)
-	// Pickers scroll by SwipeUp/Down notches while the finger is down; ease every notch over 140 ms.
-	fromScroll, scrollDur, everyMs, untilMs := ps.anim.step(skey, scroll, false, now, fxScrollAnimMs)
-
-	k := r.sk()
-	x0 := card.Min.X + pad
-
-	tileHash := func(tileK int) uint64 { return uint64(tileK) + 1 }
-	paintTile := func(tileDst *image.RGBA, tileK, cY0, cY1 int) {
-		r0 := max(0, cY0/optH)
-		r1 := min(n, (cY1+optH-1)/optH)
-		origDst := r.dst
-		origPress := r.press
-		r.dst = tileDst
-		r.press.on = false
-		for i := r0; i < r1; i++ {
-			o := pv.opts[i]
-			oy := i * optH
-			b := image.Rect(x0, oy+r.s(3), x0+optW, oy+optH-r.s(3))
-			fg := cream
-			if i == pv.cur {
-				r.roundFill(b, r.sf(14), shift(amber, 12), shift(amber, -12))
-				r.roundHighlight(b, r.sf(14))
-				fg = onAccent()
-				cx, cy := float64(b.Max.X-r.s(26)), float64(b.Min.Y+b.Dy()/2)
-				r.aaLine(cx-k*8, cy, cx-k*3, cy+k*6, k*2.8, fg)
-				r.aaLine(cx-k*3, cy+k*6, cx+k*8, cy-k*6, k*2.8, fg)
-			} else {
-				r.roundFill(b, r.sf(14), surface(6), surface(5))
-			}
-			tx := b.Min.X + r.s(18)
-			if i < len(pv.swatches) {
-				sw := pv.swatches[i]
-				cx, cy := float64(b.Min.X+r.s(30)), float64(b.Min.Y+b.Dy()/2)
-				r.aaDisc(cx, cy, k*13, sw[0])
-				r.aaRing(cx, cy, k*13, k*1.4, 0, 2*math.Pi, lerp(sw[0], color.RGBA{255, 255, 255, 255}, 0.3))
-				r.aaDisc(cx, cy, k*6.5, sw[1])
-				tx = b.Min.X + r.s(54)
-			}
-			r.text(fc.value, r.fit(fc.value, o, b.Max.X-r.s(44)-tx), tx, b.Min.Y+b.Dy()/2+r.s(9), fg)
-		}
-		r.dst = origDst
-		r.press = origPress
-	}
-
-	snapped, ok := ps.ring.sync(d, gen, fxSlotStrip, fxOwnerPicker, skey, list.Min.X, list.Dx(), list.Dy(), totalH, int(fromScroll), scroll, tileHash, paintTile)
-	if !ok {
-		return 0, false
-	}
-	if snapped {
-		ps.anim.snap(scroll)
-		fromScroll, scrollDur, everyMs, untilMs = float64(scroll), 0, 0, 0
-	}
-
-	// Publish dismiss zone + visible option zones cleanly from exact option geometry.
-	animAt := time.Now()
-	anim := newGPUAnimTouch(list, fromScroll, scroll, scrollDur, animAt, 0, 0, 0)
+	var (
+		scroll     int
+		fromScroll float64
+		scrollDur  float32
+		everyMs    uint32
+		untilMs    uint32
+		ringQuads  [][12]float32
+		sdfQuads   [][12]float32
+		pressQuads [][12]float32
+		pressWake  time.Duration
+		thumbH     float32
+		anim       gpuAnimTouch
+	)
 	r.pending = r.pending[:0]
 	r.pending = append(r.pending, zone{r: r.dst.Rect, kind: zoneDismiss})
-	dy := list.Min.Y - scroll
-	loY := scroll
-	hiY := scroll + list.Dy()
-	if anim.active {
-		loY = min(loY, max(0, int(fromScroll)))
-		hiY = max(hiY, int(fromScroll)+1+list.Dy())
-	}
-	visLo := max(0, loY/optH)
-	visHi := min(n, (hiY+optH-1)/optH)
-	for i := visLo; i < visHi; i++ {
-		oy := i * optH
-		zr := image.Rect(x0-gap/2, oy, x0+optW+gap/2, oy+optH).Add(image.Pt(0, dy))
-		if !anim.active {
-			zr = zr.Intersect(list)
-		}
-		if !zr.Empty() {
-			r.pending = append(r.pending, zone{r: zr, kind: zoneOption, opt: i, label: pv.title, value: pv.opts[i]})
-		}
-	}
 
-	var sdfQuads [][12]float32
-	var pressWake time.Duration
-	if s.press.on {
-		z, ok := zoneInAnimated(r.pending, anim, s.press.at, r.s(zoneSlop), animAt)
-		if ok && z.kind == zoneOption {
-			if s.press.down && !s.press.since.IsZero() && now.Sub(s.press.since) < fxRowPressDelay {
-				pressWake = fxRowPressDelay - now.Sub(s.press.since) + 5*time.Millisecond
-			} else {
-				sdfQuads = append(sdfQuads, sdfRectItem(z.r, cream, float32(pressTint), float32(r.sf(14)), 0))
+	if scrolls {
+		scroll = min(max(rawScroll, 0), maxScroll)
+		// Pickers scroll by SwipeUp/Down notches while the finger is down; ease every notch over 140 ms.
+		fromScroll, scrollDur, everyMs, untilMs = ps.anim.step(skey, scroll, false, now, fxScrollAnimMs)
+
+		x0 := card.Min.X + pad
+		tileHash := func(tileK int) uint64 { return uint64(tileK) + 1 }
+		paintTile := func(tileDst *image.RGBA, tileK, cY0, cY1 int) {
+			r0 := max(0, cY0/optH)
+			r1 := min(n, (cY1+optH-1)/optH)
+			origDst := r.dst
+			origPress := r.press
+			r.dst = tileDst
+			r.press.on = false
+			for i := r0; i < r1; i++ {
+				drawOption(i, x0, i*optH)
+			}
+			r.dst = origDst
+			r.press = origPress
+		}
+
+		unpinChrome := d.gpuUI.pinSlots(1 << chromeSlot)
+		snapped, ok := ps.ring.sync(d, gen, ringSlot, fxOwnerPicker, skey, list.Min.X, list.Dx(), list.Dy(), totalH, int(fromScroll), scroll, tileHash, paintTile)
+		unpinChrome()
+		if !ok {
+			return 0, false
+		}
+		if snapped {
+			ps.anim.snap(scroll)
+			fromScroll, scrollDur, everyMs, untilMs = float64(scroll), 0, 0, 0
+		}
+
+		animAt := time.Now()
+		anim = newGPUAnimTouch(list, fromScroll, scroll, scrollDur, animAt, 0, 0, 0)
+		dy := list.Min.Y - scroll
+		loY := scroll
+		hiY := scroll + list.Dy()
+		if anim.active {
+			loY = min(loY, max(0, int(fromScroll)))
+			hiY = max(hiY, int(fromScroll)+1+list.Dy())
+		}
+		visLo := max(0, loY/optH)
+		visHi := min(n, (hiY+optH-1)/optH)
+		for i := visLo; i < visHi; i++ {
+			oy := i * optH
+			zr := image.Rect(x0-gap/2, oy, x0+optW+gap/2, oy+optH).Add(image.Pt(0, dy))
+			if !anim.active {
+				zr = zr.Intersect(list)
+			}
+			if !zr.Empty() {
+				r.pending = append(r.pending, zone{r: zr, kind: zoneOption, opt: i, label: pv.title, value: pv.opts[i]})
+			}
+		}
+		if s.press.on {
+			z, ok := zoneInAnimated(r.pending, anim, s.press.at, r.s(zoneSlop), animAt)
+			if ok && z.kind == zoneOption {
+				if s.press.down && !s.press.since.IsZero() && now.Sub(s.press.since) < fxRowPressDelay {
+					pressWake = fxRowPressDelay - now.Sub(s.press.since) + 5*time.Millisecond
+				} else {
+					pressQuads = append(pressQuads, sdfRectItem(z.r, cream, float32(pressTint), float32(r.sf(10)), 0))
+				}
+			}
+		}
+		contentH := float32(totalH)
+		thumbH = max(float32(list.Dy())*float32(list.Dy())/contentH, float32(r.sf(30)))
+		thumbCol := lerp(dim, cream, 0.2)
+		tx0 := float32(list.Max.X - r.s(10))
+		sdfQuads = append(sdfQuads, sdfThumbItem(tx0, tx0+float32(r.sk()*4), thumbCol, 0))
+		ringQuads = ps.ring.tileQuads(list, fromScroll, float64(scroll), fxQuadFlagScroll)
+	} else {
+		for i, o := range pv.opts {
+			col, row := i/per, i%per
+			x0 := card.Min.X + pad + col*(optW+gap)
+			y0 := card.Min.Y + titleH + row*optH
+			zr := image.Rect(x0-gap/2, y0, x0+optW+gap/2, y0+optH)
+			r.pending = append(r.pending, zone{r: zr, kind: zoneOption, opt: i, label: pv.title, value: o})
+		}
+		if s.press.on {
+			if z, ok := zoneIn(r.pending, s.press.at, r.s(zoneSlop)); ok && z.kind == zoneOption {
+				pressQuads = append(pressQuads, sdfRectItem(z.r, cream, float32(pressTint), float32(r.sf(10)), 0))
 			}
 		}
 	}
+
 	r.zmu.Lock()
 	r.zones, r.pending = r.pending, r.zones
 	r.zoneAnim = anim
@@ -341,39 +551,77 @@ func (d *Display) tryGPUPicker(s scene, now time.Time, gen uint64, isSheet bool)
 	r.pickMax = maxScroll
 	r.zmu.Unlock()
 
-	contentH := float32(totalH)
-	thumbH := max(float32(list.Dy())*float32(list.Dy())/contentH, float32(r.sf(30)))
-	thumbCol := lerp(dim, cream, 0.2)
-	tx0 := float32(list.Max.X - r.s(10))
-	sdfQuads = append(sdfQuads, sdfThumbItem(tx0, tx0+float32(r.sk()*4), thumbCol, 0))
-
-	quads := ps.ring.tileQuads(list, fromScroll, float64(scroll), fxQuadFlagScroll)
-	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseMode:    fxBaseModeT0,
-		baseReads:   1 << fxSlotPage,
-		dim0:        1,
-		dim1:        1,
-		list:        list,
-		fromScroll:  fromScroll,
-		toScroll:    scroll,
-		scrollDur:   scrollDur,
-		maxScroll:   maxScroll,
-		fadePx:      float32(r.s(26)),
-		thumbH:      thumbH,
-		thumbPadY:   float32(r.s(4)),
-		set0Prog:    fxProgQuadT1,
-		set0Reads:   1 << fxSlotStrip,
-		set0TexW:    ps.ring.texW,
-		set0TexH:    ps.ring.texH,
-		set0Quads:   quads,
-		sdfQuads:    sdfQuads,
-		everyMs:     everyMs,
-		untilMs:     untilMs,
-		baseTop:     max(ps.chromeTop, ps.ring.top),
-		portalPill:  ps.chromePortal,
-		clearAlerts: true,
-		animTarget:  animTargetZone,
-	})
+	baseTop := ps.chromeTop
+	if scrolls {
+		baseTop = max(baseTop, ps.ring.top)
+	}
+	frame := gpuLayerFrame{
+		list:         list,
+		fromScroll:   fromScroll,
+		toScroll:     scroll,
+		scrollDur:    scrollDur,
+		maxScroll:    maxScroll,
+		fadePx:       float32(r.s(26)),
+		thumbH:       thumbH,
+		thumbPadY:    float32(r.s(4)),
+		sdfQuads:     sdfQuads,
+		pressQuads:   pressQuads,
+		everyMs:      everyMs,
+		untilMs:      untilMs,
+		baseTop:      baseTop,
+		portalPill:   ps.chromePortal,
+		clearAlerts:  true,
+		forceHeader:  s.headerShown(),
+		preserveLive: true,
+		animTarget:   animTargetZone,
+	}
+	if useFreeze {
+		frame.baseMode = fxBaseModeT3
+		frame.baseReads = 1 << fxSlotFrozen
+		frame.dim0 = 0.5
+		frame.dim1 = 0.5
+		frame.baseTop = max(baseTop, d.gpuUI.freeze.top/2)
+		if useSettingsFreeze {
+			frame.set0Prog = fxProgQuadT4
+			frame.set0Reads = 1 << fxSlotDrawer
+		} else {
+			frame.set0Prog = fxProgQuadT6
+			frame.set0Reads = 1 << fxSlotModal
+		}
+		frame.set0TexW = ps.cardBox.Dx()
+		frame.set0TexH = ps.cardBox.Dy()
+		frame.set0Quads = [][12]float32{{
+			float32(ps.cardBox.Min.X), float32(ps.cardBox.Min.Y),
+			float32(ps.cardBox.Max.X), float32(ps.cardBox.Max.Y),
+			0, 0, float32(ps.cardBox.Dx()), float32(ps.cardBox.Dy()),
+			0, 1, 0, 0,
+		}}
+		if scrolls {
+			if useSettingsFreeze {
+				frame.set1Prog = fxProgQuadT5
+				frame.set1Reads = 1 << fxSlotDrawerRow
+			} else {
+				frame.set1Prog = fxProgQuadT1
+				frame.set1Reads = 1 << fxSlotStrip
+			}
+			frame.set1TexW = ps.ring.texW
+			frame.set1TexH = ps.ring.texH
+			frame.set1Quads = ringQuads
+		}
+	} else {
+		frame.baseMode = fxBaseModeT0
+		frame.baseReads = 1 << fxSlotPage
+		frame.dim0 = 1
+		frame.dim1 = 1
+		if scrolls {
+			frame.set0Prog = fxProgQuadT1
+			frame.set0Reads = 1 << fxSlotStrip
+			frame.set0TexW = ps.ring.texW
+			frame.set0TexH = ps.ring.texH
+			frame.set0Quads = ringQuads
+		}
+	}
+	nextCap, ok := d.presentGPULayerFrame(s, gen, frame)
 	if !ok {
 		return 0, false
 	}
@@ -706,30 +954,31 @@ func (d *Display) tryGPULibraryScroll(s scene, now time.Time) (time.Duration, bo
 
 	quads := ls.ring.tileQuads(g.view, fromScroll, float64(scroll), fxQuadFlagScroll)
 	nextCap, ok := d.presentGPULayerFrame(s, gen, gpuLayerFrame{
-		baseMode:    fxBaseModeT0,
-		baseReads:   1 << fxSlotPage,
-		dim0:        1,
-		dim1:        1,
-		list:        g.view,
-		fromScroll:  fromScroll,
-		toScroll:    scroll,
-		scrollDur:   scrollDur,
-		maxScroll:   maxScroll,
-		fadePx:      float32(r.s(20)),
-		thumbH:      thumbH,
-		thumbPadY:   float32(r.s(4)),
-		set0Prog:    fxProgQuadT1,
-		set0Reads:   1 << fxSlotStrip,
-		set0TexW:    ls.ring.texW,
-		set0TexH:    ls.ring.texH,
-		set0Quads:   quads,
-		sdfQuads:    sdfQuads,
-		everyMs:     everyMs,
-		untilMs:     untilMs,
-		baseTop:     max(ls.chromeTop, ls.ring.top),
-		portalPill:  ls.chromePortal,
-		clearAlerts: true,
-		animTarget:  animTargetLib,
+		baseMode:     fxBaseModeT0,
+		baseReads:    1 << fxSlotPage,
+		dim0:         1,
+		dim1:         1,
+		list:         g.view,
+		fromScroll:   fromScroll,
+		toScroll:     scroll,
+		scrollDur:    scrollDur,
+		maxScroll:    maxScroll,
+		fadePx:       float32(r.s(20)),
+		thumbH:       thumbH,
+		thumbPadY:    float32(r.s(4)),
+		set0Prog:     fxProgQuadT1,
+		set0Reads:    1 << fxSlotStrip,
+		set0TexW:     ls.ring.texW,
+		set0TexH:     ls.ring.texH,
+		set0Quads:    quads,
+		sdfQuads:     sdfQuads,
+		everyMs:      everyMs,
+		untilMs:      untilMs,
+		baseTop:      max(ls.chromeTop, ls.ring.top),
+		portalPill:   ls.chromePortal,
+		clearAlerts:  true,
+		preserveLive: true,
+		animTarget:   animTargetLib,
 	})
 	if !ok {
 		return 0, false

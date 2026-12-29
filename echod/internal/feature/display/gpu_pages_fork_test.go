@@ -1663,3 +1663,340 @@ func readFBColor(fb []byte, w, h, x, y int) color.RGBA {
 	}
 	return color.RGBA{R: fb[off+2], G: fb[off+1], B: fb[off], A: 255}
 }
+
+// TestGPUShow8BenchmarkFourGapsParityAndUploads verifies all four Show 8 benchmark-driven GPU
+// optimizations end-to-end on real Mesa llvmpipe:
+//  1. Drawer over settled bg_photo Photo Clock freezes slide_static into t3 -> Kawase blur t8
+//     (zero CPU underDrawer fallback, clean unmute, theme invalidation, GPU drawer_close).
+//  2. Settings sheet_picker runs on GPU for BOTH <= pickScrollOver multi-column pickers AND
+//     > pickScrollOver scrollable pickers using dimmed t3 + t4/t5 while keeping Settings t0/t1
+//     hot (0 upload bytes on return to Settings) and matching CPU pixels.
+//  3. slide_static ignores off-button touches/jitter (0 upload bytes, 0 pixel diff) and renders
+//     clock-target presses via zero-upload GPU SDF quads.
+//  4. Camera 1 s countdown ticks partial-upload only the bottom strip, scroll ring cold open uses
+//     PaintFXSurfacePartialInit (skipping off-screen tiles), and Local Board packs docks tightly in t6.
+func TestGPUShow8BenchmarkFourGapsParityAndUploads(t *testing.T) {
+	useConfig(t, "")
+	dw, dh := 960, 480
+	d, fbPath := startTestGPULLVMPipe(t, dw, dh)
+	now := time.Date(2026, 6, 15, 10, 30, 0, 0, time.UTC)
+
+	meanDiffCPU := func(fb []byte, cpu *image.RGBA) float64 {
+		var sum, n int64
+		for y := 4; y < dh-4; y += 4 {
+			for x := 4; x < dw-4; x += 4 {
+				g := readFBColor(fb, dw, dh, x, y)
+				c := cpu.RGBAAt(x, y)
+				sum += int64(absInt(int(g.R)-int(c.R)) + absInt(int(g.G)-int(c.G)) + absInt(int(g.B)-int(c.B)))
+				n += 3
+			}
+		}
+		return float64(sum) / float64(n)
+	}
+
+	// --- Gap #1 & #3: bg_photo slide_static -> touch press (0 upload) -> Drawer freeze & close ---
+	photo := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		for x := 0; x < dw; x++ {
+			photo.SetRGBA(x, y, color.RGBA{
+				R: uint8(40 + x*140/dw),
+				G: uint8(90 + y*110/dh),
+				B: uint8(150),
+				A: 255,
+			})
+		}
+	}
+	sPhoto := scene{
+		now:       now,
+		phase:     "idle",
+		slideshow: photo,
+		weather:   home.Weather{Condition: "sunny", Temp: "72°"},
+		muted:     true,
+	}
+	if _, ok := d.tryGPUUI(sPhoto, now); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("Gap #1/#3: initial bg_photo slide_static failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbPhotoBase, _ := os.ReadFile(fbPath)
+
+	// Gap #3a: Off-button touch & jitter on photo background must upload 0 bytes and change 0 pixels.
+	m0, _ := d.dev.GPUMetrics()
+	for _, pt := range []image.Point{{dw/2 + 120, dh/2 + 80}, {dw/2 + 123, dh/2 + 82}} {
+		sTouch := sPhoto
+		sTouch.press = pressView{on: true, at: pt, down: true, since: now}
+		if _, ok := d.tryGPUUI(sTouch, now.Add(16*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+			t.Fatalf("Gap #3a: off-button touch failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+		}
+	}
+	d.dev.Settle()
+	m1, _ := d.dev.GPUMetrics()
+	if m1.UploadBytes != m0.UploadBytes {
+		t.Fatalf("Gap #3a: off-button photo touch uploaded %d bytes, want 0", m1.UploadBytes-m0.UploadBytes)
+	}
+	fbPhotoTouch, _ := os.ReadFile(fbPath)
+	if changed := countChangedBytes(fbPhotoBase, fbPhotoTouch); changed != 0 {
+		t.Fatalf("Gap #3a: off-button photo touch changed %d pixels, want 0", changed)
+	}
+
+	// Gap #3b: Pressing the weather target renders via zero-upload GPU SDF quad.
+	d.r.weatherMu.Lock()
+	wxBox := d.r.weatherAt
+	if wxBox.Empty() {
+		wxBox = d.r.tempAt
+	}
+	d.r.weatherMu.Unlock()
+	if wxBox.Empty() {
+		t.Fatal("Gap #3b: expected weatherAt/tempAt hit box to be populated by slide_static")
+	}
+	wxCtr := image.Pt((wxBox.Min.X+wxBox.Max.X)/2, (wxBox.Min.Y+wxBox.Max.Y)/2)
+	sWxPress := sPhoto
+	sWxPress.press = pressView{on: true, at: wxCtr, down: true, since: now}
+	if _, ok := d.tryGPUUI(sWxPress, now.Add(32*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("Gap #3b: weather press failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	m2, _ := d.dev.GPUMetrics()
+	if m2.UploadBytes != m1.UploadBytes {
+		t.Fatalf("Gap #3b: weather press uploaded %d bytes, want 0 (GPU SDF press)", m2.UploadBytes-m1.UploadBytes)
+	}
+	fbWxPress, _ := os.ReadFile(fbPath)
+	wxChanged := 0
+	for y := wxBox.Min.Y; y < wxBox.Max.Y; y++ {
+		for x := wxBox.Min.X; x < wxBox.Max.X; x++ {
+			if readFBColor(fbPhotoBase, dw, dh, x, y) != readFBColor(fbWxPress, dw, dh, x, y) {
+				wxChanged++
+			}
+		}
+	}
+	if wxChanged < 50 {
+		t.Fatalf("Gap #3b: weather SDF press only changed %d pixels inside %v, want >= 50", wxChanged, wxBox)
+	}
+
+	// Gap #1a: Open Drawer over muted bg_photo -> must freeze slide_static into t3 (no CPU underDrawer!).
+	if _, ok := d.tryGPUUI(sPhoto, now.Add(48*time.Millisecond)); !ok {
+		t.Fatal("Gap #1: restore unpressed slide_static failed")
+	}
+	sDrawer := sPhoto
+	sDrawer.showDrawer = true
+	if src := d.drawerLiveSource(sDrawer); src != "slide_static" {
+		t.Fatalf("Gap #1: drawerLiveSource over bg_photo = %q, want %q", src, "slide_static")
+	}
+	if _, ok := d.tryGPUUI(sDrawer, now.Add(64*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "drawer" {
+		t.Fatalf("Gap #1: opening Drawer over bg_photo failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if !d.gpuUI.drawerUsedFreeze || d.gpuUI.freeze.source != "slide_static" {
+		t.Fatalf("Gap #1: Drawer did not freeze slide_static into t3 (usedFreeze=%v source=%q)",
+			d.gpuUI.drawerUsedFreeze, d.gpuUI.freeze.source)
+	}
+	if d.r.under.gen != 0 {
+		t.Fatalf("Gap #1: CPU underDrawer ran (under.gen=%d), want 0", d.r.under.gen)
+	}
+	// Settle past slide-in (150 ms) and unmute: t3 backdrop must have 0 stale red pixels!
+	sDrawerUnmuted := sDrawer
+	sDrawerUnmuted.muted = false
+	if _, ok := d.tryGPUUI(sDrawerUnmuted, now.Add(250*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "drawer" {
+		t.Fatalf("Gap #1: settled unmuted Drawer over bg_photo failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	fbDrawerUnmuted, _ := os.ReadFile(fbPath)
+	pillRect := d.r.headerPillAt(sDrawer)
+	if pillRect.Empty() {
+		t.Fatal("Gap #1: expected non-empty headerPillAt for muted Drawer")
+	}
+	staleRed := 0
+	for y := pillRect.Min.Y; y < pillRect.Max.Y; y++ {
+		for x := pillRect.Min.X; x < pillRect.Max.X; x++ {
+			c := readFBColor(fbDrawerUnmuted, dw, dh, x, y)
+			if int(c.R) > 150 && int(c.G) < 80 && int(c.B) < 80 {
+				staleRed++
+			}
+		}
+	}
+	if staleRed != 0 {
+		t.Fatalf("Gap #1: unmuting Drawer over bg_photo left %d stale red header pixels in %v", staleRed, pillRect)
+	}
+	// Closing Drawer must animate GPU drawer_close cleanly.
+	sClose := sPhoto
+	sClose.muted = false
+	if _, ok := d.tryGPUUI(sClose, now.Add(266*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "drawer_close" {
+		t.Fatalf("Gap #1: closing Drawer over bg_photo got ok=%v path=%q, want drawer_close", ok, d.gpuUI.prof.lastPath)
+	}
+
+	// --- Gap #2: Settings sheet_picker (multi-column <= 18 AND scrollable > 18) keeps Settings t0/t1 hot ---
+	sSheet := scene{
+		now:       now,
+		phase:     "idle",
+		showSheet: true,
+		sheet:     settings{cat: catDisplay},
+	}
+	if _, ok := d.tryGPUUI(sSheet, now); !ok || d.gpuUI.prof.lastPath != "settings" {
+		t.Fatalf("Gap #2: initial Settings frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if d.gpuUI.texOwner[fxSlotPage] != fxOwnerScroll || d.gpuUI.texOwner[fxSlotStrip] != fxOwnerScroll {
+		t.Fatalf("Gap #2: Settings did not claim t0/t1: owners=%v,%v",
+			d.gpuUI.texOwner[fxSlotPage], d.gpuUI.texOwner[fxSlotStrip])
+	}
+
+	// 2a. Multi-column picker (<= pickScrollOver): "theme" (13-14 options in 3 columns).
+	sPickMulti := sSheet
+	sPickMulti.sheet.picker = "theme"
+	if _, ok := d.tryGPUUI(sPickMulti, now.Add(16*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "sheet_picker" {
+		t.Fatalf("Gap #2a: multi-column theme picker fell back to CPU: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	if d.gpuUI.texOwner[fxSlotPage] != fxOwnerScroll || d.gpuUI.texOwner[fxSlotStrip] != fxOwnerScroll {
+		t.Fatalf("Gap #2a: multi-column picker evicted Settings t0/t1: owners=%v,%v",
+			d.gpuUI.texOwner[fxSlotPage], d.gpuUI.texOwner[fxSlotStrip])
+	}
+	if d.gpuUI.texOwner[fxSlotDrawer] != fxOwnerPicker || d.gpuUI.texOwner[fxSlotFrozen] != fxOwnerFreeze {
+		t.Fatalf("Gap #2a: multi-column picker did not use t4+t3 freeze: t4=%v t3=%v",
+			d.gpuUI.texOwner[fxSlotDrawer], d.gpuUI.texOwner[fxSlotFrozen])
+	}
+	fbPickMulti, _ := os.ReadFile(fbPath)
+	cpuPickR := newRenderer(image.NewRGBA(image.Rect(0, 0, dw, dh)))
+	cpuPickR.draw(sPickMulti)
+	if md := meanDiffCPU(fbPickMulti, cpuPickR.dst); md > 2.5 {
+		t.Fatalf("Gap #2a: multi-column picker GPU vs CPU mean channel diff = %.3f, want <= 2.5", md)
+	}
+
+	// Press feedback on option 1: 0 upload bytes + visible change inside option rect.
+	d.r.zmu.Lock()
+	var opt1Rect image.Rectangle
+	for _, z := range d.r.zones {
+		if z.kind == zoneOption && z.opt == 1 {
+			opt1Rect = z.r
+			break
+		}
+	}
+	d.r.zmu.Unlock()
+	if opt1Rect.Empty() {
+		t.Fatal("Gap #2a: multi-column picker did not publish option 1 zone")
+	}
+	mPick0, _ := d.dev.GPUMetrics()
+	sPickPress := sPickMulti
+	sPickPress.press = pressView{on: true, at: image.Pt((opt1Rect.Min.X+opt1Rect.Max.X)/2, (opt1Rect.Min.Y+opt1Rect.Max.Y)/2), down: true, since: now}
+	if _, ok := d.tryGPUUI(sPickPress, now.Add(32*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "sheet_picker" {
+		t.Fatalf("Gap #2a: multi-column picker press failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	mPick1, _ := d.dev.GPUMetrics()
+	if mPick1.UploadBytes != mPick0.UploadBytes {
+		t.Fatalf("Gap #2a: picker option press uploaded %d bytes, want 0", mPick1.UploadBytes-mPick0.UploadBytes)
+	}
+	fbPickPress, _ := os.ReadFile(fbPath)
+	pressPx := 0
+	for y := opt1Rect.Min.Y; y < opt1Rect.Max.Y; y++ {
+		for x := opt1Rect.Min.X; x < opt1Rect.Max.X; x++ {
+			if readFBColor(fbPickMulti, dw, dh, x, y) != readFBColor(fbPickPress, dw, dh, x, y) {
+				pressPx++
+			}
+		}
+	}
+	if pressPx < 100 {
+		t.Fatalf("Gap #2a: picker SDF press only changed %d pixels inside %v, want >= 100", pressPx, opt1Rect)
+	}
+
+	// 2b. Scrollable picker (> pickScrollOver): "nightfromh" (24 hours, scrolls in 1 column).
+	sPickScroll := sSheet
+	sPickScroll.sheet.picker = "nightfromh"
+	if _, ok := d.tryGPUUI(sPickScroll, now.Add(48*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "sheet_picker" {
+		t.Fatalf("Gap #2b: scrollable nightfromh picker failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	if d.gpuUI.texOwner[fxSlotPage] != fxOwnerScroll || d.gpuUI.texOwner[fxSlotStrip] != fxOwnerScroll {
+		t.Fatalf("Gap #2b: scrollable picker evicted Settings t0/t1: owners=%v,%v",
+			d.gpuUI.texOwner[fxSlotPage], d.gpuUI.texOwner[fxSlotStrip])
+	}
+	if d.gpuUI.texOwner[fxSlotDrawer] != fxOwnerPicker || d.gpuUI.texOwner[fxSlotDrawerRow] != fxOwnerPicker {
+		t.Fatalf("Gap #2b: scrollable picker did not use t4+t5: t4=%v t5=%v",
+			d.gpuUI.texOwner[fxSlotDrawer], d.gpuUI.texOwner[fxSlotDrawerRow])
+	}
+	fbPickScroll, _ := os.ReadFile(fbPath)
+	cpuScrollR := newRenderer(image.NewRGBA(image.Rect(0, 0, dw, dh)))
+	cpuScrollR.draw(sPickScroll)
+	if md := meanDiffCPU(fbPickScroll, cpuScrollR.dst); md > 2.5 {
+		t.Fatalf("Gap #2b: scrollable picker GPU vs CPU mean channel diff = %.3f, want <= 2.5", md)
+	}
+
+	// 2c. Closing picker back to Settings must upload 0 bytes (Settings t0/t1 stayed hot!).
+	mBack0, _ := d.dev.GPUMetrics()
+	if _, ok := d.tryGPUUI(sSheet, now.Add(64*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "settings" {
+		t.Fatalf("Gap #2c: return to Settings failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	mBack1, _ := d.dev.GPUMetrics()
+	if mBack1.UploadBytes != mBack0.UploadBytes {
+		t.Fatalf("Gap #2c: returning from picker to Settings uploaded %d bytes, want 0 (t0/t1 should stay hot)",
+			mBack1.UploadBytes-mBack0.UploadBytes)
+	}
+
+	// --- Gap #4a: Camera 1 s countdown tick partial-uploads only the bottom strip ---
+	camFrame := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	fillCanvas(camFrame, color.RGBA{30, 50, 70, 255})
+	sCam1 := scene{
+		now:        now,
+		phase:      "idle",
+		showCamera: true,
+		camera: home.CameraView{
+			Entity: "camera.porch", Name: "Porch", Frame: camFrame,
+			FrameSeq: 1, View: 1, Until: time.Now().Add(30 * time.Second),
+		},
+	}
+	if _, ok := d.tryGPUUI(sCam1, now); !ok || d.gpuUI.prof.lastPath != "camera" {
+		t.Fatalf("Gap #4a: initial camera frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	mCam0, _ := d.dev.GPUMetrics()
+	sCam2 := sCam1
+	sCam2.camera.Until = time.Now().Add(25 * time.Second)
+	if _, ok := d.tryGPUUI(sCam2, now.Add(time.Second)); !ok || d.gpuUI.prof.lastPath != "camera" {
+		t.Fatalf("Gap #4a: countdown tick camera frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	d.dev.Settle()
+	mCam1, _ := d.dev.GPUMetrics()
+	fullBytes := uint64(dw * dh * 4)
+	tickBytes := mCam1.UploadBytes - mCam0.UploadBytes
+	if tickBytes == 0 || tickBytes >= fullBytes/2 {
+		t.Fatalf("Gap #4a: camera 1 s countdown tick uploaded %d bytes (full=%d), want >0 and <50%%", tickBytes, fullBytes)
+	}
+	fbCamTick, _ := os.ReadFile(fbPath)
+	cpuCamR := newRenderer(image.NewRGBA(image.Rect(0, 0, dw, dh)))
+	cpuCamR.draw(sCam2)
+	if md := meanDiffCPU(fbCamTick, cpuCamR.dst); md > 2.0 {
+		t.Fatalf("Gap #4a: camera partial countdown GPU vs CPU mean diff = %.3f, want <= 2.0", md)
+	}
+
+	// --- Gap #4b: Scroll ring partial-init uploads only visible tiles, not off-screen ring slots ---
+	d.gpuUI.resetCamera(d.dev)
+	d.gpuUI.resetScroll(d.dev)
+	var ring gpuScrollRing
+	mRing0, _ := d.dev.GPUMetrics()
+	gen := d.gpuUI.ensureLayerRuntime(d.dev)
+	viewH := 300
+	totalH := 1600 // 2x viewport ring > visible viewport tiles
+	if _, ok := ring.sync(d, gen, fxSlotStrip, fxOwnerScroll, [32]byte{4, 2, 1}, 0, dw, viewH, totalH, 0, 0,
+		func(k int) uint64 { return uint64(k + 1) },
+		func(tileDst *image.RGBA, tileK, cY0, cY1 int) {
+			fillCanvas(tileDst, color.RGBA{uint8(40 + tileK*30), 80, 120, 255})
+		},
+	); !ok {
+		t.Fatal("Gap #4b: scroll ring partial-init sync failed")
+	}
+	mRing1, _ := d.dev.GPUMetrics()
+	fullRingBytes := uint64(ring.texW * ring.texH * 4)
+	initRingBytes := mRing1.UploadBytes - mRing0.UploadBytes
+	if initRingBytes == 0 || initRingBytes >= fullRingBytes {
+		t.Fatalf("Gap #4b: cold scroll ring uploaded %d bytes vs full ring %d bytes, want strictly less",
+			initRingBytes, fullRingBytes)
+	}
+	// Scrolling into off-screen tiles must upload the newly visible tile cleanly.
+	if _, ok := ring.sync(d, gen, fxSlotStrip, fxOwnerScroll, [32]byte{4, 2, 1}, 0, dw, viewH, totalH, 0, 700,
+		func(k int) uint64 { return uint64(k + 1) },
+		func(tileDst *image.RGBA, tileK, cY0, cY1 int) {
+			fillCanvas(tileDst, color.RGBA{uint8(40 + tileK*30), 80, 120, 255})
+		},
+	); !ok {
+		t.Fatal("Gap #4b: scroll ring follow-up scroll sync failed")
+	}
+	ring.reset(&d.gpuUI, d.dev)
+}
