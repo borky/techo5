@@ -426,11 +426,13 @@ files it touches, so it can be carried across upstream updates.
     and Quick Apps sheets over Kawase-blurred `t8` backdrop), `gpu_pages_fork.go`,
     `gpu_pages_fork_test.go` (GPU Calendar, Alerts, Deck non-overlapping 60 fps push-reveal page
     switches, Now Playing steady playback with 0 `t0` repaints across 1 s ticks + live `MM:SS`
-    glyph atlas & SDF progress fill/knob, and GPU `fxCloudy` weather forecast with 0-upload
-    drifting cloud sprite + exact premultiplied foreground), plus hooks in `gpu_volume_fork.go`
+    glyph atlas & SDF progress fill/knob — yielding to CPU when long titles scroll via `#1313` —
+    and GPU `fxCloudy` weather forecast with 0-upload drifting cloud sprite + exact premultiplied
+    foreground), plus hooks in `gpu_volume_fork.go`
     (60 fps zero-repaint GPU Volume drag slider over live GPU & clean CPU pages),
     `gpu_dash_fork.go` (plus `gpu_spot_fork.go` & `drawn_elements.go` yielding cleanly to CPU on
-    explicit `techo5_fade` single/gallery picture cards), `gpu_controls_fork.go`, `gpu_blur_fork.go` (4-pass `t0→t7→t9→t7→t9`
+    explicit `techo5_fade` single/gallery picture cards), `gpu_controls_fork.go`,
+    `gpu_blur_fork.go` (4-pass `t0→t7→t9→t7→t9`
     Kawase Glass frost and slot-revision-verified `t3`/`t8` freeze/blur), `gpu_overlay_fork.go`,
     `gpu_media_fork.go` (100% weather FX + unified layer `slide_static` photo clock/screensaver
     with zero-upload clock-target SDF press, single-pass `copyWashBrightest` wash, `shapesFresh`

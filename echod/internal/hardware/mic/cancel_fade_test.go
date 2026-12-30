@@ -306,21 +306,22 @@ func TestLouderGuardRunsBeforeSuppressor(t *testing.T) {
 	r.c.adapting.Store(false)
 
 	const (
-		delay          = aec.SuppressorDelay // 640 samples (40 ms)
-		burstStart     = 10 * FrameSamples   // 320 ms into run (after louder guard has latched)
-		burstLen       = 6 * FrameSamples    // 192 ms tone burst (frames 10..15)
+		delay          = aec.SuppressorDelay // 640 samples (40 ms at 16 kHz)
+		burstStart     = 10 * FrameSamples   // 200 ms into run (after louder guard has latched; 20 ms/frame)
+		burstLen       = 6 * FrameSamples    // 120 ms tone burst (frames 10..15)
 		burstEnd       = burstStart + burstLen
 		stopBurstStart = 24 * FrameSamples // second burst after clean silent gap (frames 24..31)
 		stopFrame      = 28                // turn suppressor off inside steady second burst
-		totalN         = 32 * FrameSamples // 1024 ms total
+		totalN         = 32 * FrameSamples // 640 ms total
+		toneHz         = 312.5             // 12.5 cycles per 40 ms -> exact antiphase vs undelayed mic
 	)
 	far := speechLikeFarEnd(totalN, -15, totalN, 99)
 	allIn := make([]int16, totalN)
 	for i := burstStart; i < burstEnd; i++ {
-		allIn[i] = int16(300 * math.Sin(2*math.Pi*300*float64(i)/Rate))
+		allIn[i] = int16(300 * math.Sin(2*math.Pi*toneHz*float64(i)/Rate))
 	}
 	for i := stopBurstStart; i < totalN; i++ {
-		allIn[i] = int16(300 * math.Sin(2*math.Pi*300*float64(i)/Rate))
+		allIn[i] = int16(300 * math.Sin(2*math.Pi*toneHz*float64(i)/Rate))
 	}
 
 	frameBytes := Channels * Bits / 8
