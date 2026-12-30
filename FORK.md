@@ -8,7 +8,7 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` includes upstream through `13e345780` (`v1.6.92` at `dac91b89b` plus post-release commits including 1st-gen Show 5 & Show 8 Home Assistant unmute `#1395`, HA media-player reconnect fix `#1380`, Echo Plus 2nd gen `lidar`, Dot 4 simultaneous speaker+jack `#1397`, add-on home face timers `#1406`, and Lenovo Smart Clock video OOM fix `13e345780`).
+`develop` includes upstream through `13e345780` (`v1.6.92` at `dac91b89b`, including HA media-player reconnect fix `#1380` and Echo Plus 2nd gen `lidar`, plus post-release commits: 1st-gen Show 5 & Show 8 Home Assistant unmute `#1395`, Dot 4 simultaneous speaker+jack `#1397`, add-on home face timers `#1406`, and Lenovo Smart Clock video OOM fix `13e345780`).
 Stock volume curve, Residual echo suppressor and YouTube cast remain based on `243fb822` (with
 YouTube cast also updated on `develop`). Resources, the video stop fix and the Resources reconnect
 fix all come from upstream now.
@@ -366,7 +366,8 @@ files it touches, so it can be carried across upstream updates.
       external-service poll pacing with outage takeover in Now Playing (`feature/home/meta.go`).
     - When built-in pure-Go decoders return `unplayable`, screen devices carrying `techo5-ffmpeg`
       (excluded on `dot` and `panel`) fall back to a single-threaded, audio-only `techo5-ffmpeg`
-      helper (`-threads 1 -vn -sn -dn`, `nice -n 5`, `oom_score_adj = 1000`, `ulimit -v 196608`):
+      helper (`-threads 1 -vn -sn -dn`, `nice -n 5`, best-effort child `oom_score_adj = 1000` plus
+      parent `preferKill(pid)` matching upstream `proc.go`, `ulimit -v 196608`):
       zero-network `pipe:3` for AAC/HE-AAC/mislabelled ADTS reusing the already-open HTTP stream,
       and authenticated `publicGuardProxy` (refusing RFC1918, loopback, own IPs, link-local,
       multicast, and on-link LAN prefixes including global IPv6 `/64` subnets) + self-flushing

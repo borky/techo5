@@ -320,10 +320,11 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 	if s.saverCountdown {
 		fgCountdown = int(min(max(s.saverDone, 0), 1)*200 + 0.5)
 	}
-	fgKey := fmt.Sprintf("slfg|%p|%s|%v|%v|%v|%v|%s|%d|%v|%d|%v|%v|%s|%p|%p|%v|%v|%v|%dx%d",
+	fgKey := fmt.Sprintf("slfg|%p|%s|%v|%v|%v|%v|%s|%d|%v|%d|%v|%v|%s|%p|%p|%v|%v|%v|%v|%s|%v|%v|%v|%dx%d",
 		cur, clockFrameKey(s), s.slideshowOverlay, s.slideshowClockAt, s.saverWeather,
 		s.slideshowCaptions, s.slideshowCollageTitle, s.photoWordsShort, s.saverCountdown, fgCountdown,
-		s.appsPop, s.strip, stripMarqKey, s.radio.Thumb, s.radio.Art, s.spoken, walnut, cream, r.w, r.h)
+		s.appsPop, s.strip, stripMarqKey, s.radio.Thumb, s.radio.Art, s.spoken,
+		s.muted, s.unlitMute, s.micOffSaid(), s.linkDown, s.addonListening, walnut, cream, r.w, r.h)
 	if m.slideGen != gen || m.slideFGKey != fgKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia {
 		var fgTop int
 		var fgPort image.Rectangle

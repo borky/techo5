@@ -228,11 +228,11 @@ func (d *Display) tryGPUColorSheet(s scene) (time.Duration, bool) {
 	r.useFont()
 	pal := r.palette(s.drawn.Theme)
 	cs := &d.gpuUI.controls
-	key := fmt.Sprintf("col|%s|%s|%v|%v|%v|%.0f|%.0f|%d|%d|%s|%s|%p|%v|%v|%v|%v|%v|%.1f|%dx%d|%v|%s|%v|%s|%v|%v",
+	key := fmt.Sprintf("col|%s|%s|%v|%v|%v|%.0f|%.0f|%d|%d|%s|%s|%p|%v|%v|%v|%v|%v|%.1f|%dx%d|%v|%s|%v|%s|%v|%v|%v",
 		c.Entity, c.Name, c.Group, c.Kelvin, c.Colors, c.MinK, c.MaxK,
 		s.drawn.Version, s.dashScroll, s.dashTiles, s.dashLayout, s.slideshow,
 		pal.bg, pal.card, pal.text, pal.accent, pal.sub, pal.rad, r.w, r.h, r.faceKey(), screenLang(),
-		s.muted, s.linkDown, s.addonListening, s.unlitMute)
+		s.muted, s.linkDown, s.addonListening, s.unlitMute, s.micOffSaid())
 
 	if cs.gen != gen || cs.key != key || d.gpuUI.texOwner[fxTexChrome] != fxOwnerControls {
 		// Render static color sheet over the real drawn dashboard once without the 2 moving markers.
@@ -325,11 +325,11 @@ func (d *Display) tryGPUFanSheet(s scene) (time.Duration, bool) {
 	c := v.now
 	pctInt := int(c.Percentage + 0.5)
 	cs := &d.gpuUI.controls
-	key := fmt.Sprintf("fan|%s|%s|%v|%d|%s|%s|%v|%d|%d|%d|%s|%s|%p|%v|%v|%v|%v|%v|%.1f|%dx%d|%v|%s|%v|%s|%v|%v",
+	key := fmt.Sprintf("fan|%s|%s|%v|%d|%s|%s|%v|%d|%d|%d|%s|%s|%p|%v|%v|%v|%v|%v|%.1f|%dx%d|%v|%s|%v|%s|%v|%v|%v",
 		c.Entity, c.Name, c.On, pctInt, c.Preset, c.Direction, c.HasDirection, len(c.Presets),
 		s.drawn.Version, s.dashScroll, s.dashTiles, s.dashLayout, s.slideshow,
 		pal.bg, pal.card, pal.text, pal.accent, pal.sub, pal.rad, r.w, r.h, r.faceKey(), screenLang(),
-		s.muted, s.linkDown, s.addonListening, s.unlitMute)
+		s.muted, s.linkDown, s.addonListening, s.unlitMute, s.micOffSaid())
 
 	if cs.gen != gen || cs.key != key || d.gpuUI.texOwner[fxTexChrome] != fxOwnerControls {
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexChrome, fxOwnerControls, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
@@ -412,12 +412,12 @@ func (d *Display) tryGPUSeekbarDrag(s scene) (time.Duration, bool) {
 	}
 	toSec := int64(min(max(s.musicSeek.to, 0), s.musicSeek.dur) / time.Second)
 	cs := &d.gpuUI.controls
-	key := fmt.Sprintf("seek|%v|%v|%s|%s|%s|%v|%v|%s|%s|%d|%d|%dx%d|%v|%v|%s|%v|%s|%v|%v",
+	key := fmt.Sprintf("seek|%v|%v|%s|%s|%s|%v|%v|%s|%s|%d|%d|%dx%d|%v|%v|%s|%v|%s|%v|%v|%v",
 		s.modernMusic, s.faved, s.radio.Title, s.radio.Artist, s.radio.Now, s.radio.Logo,
 		s.hasLyric, s.lyric.Line, s.lyric.Next,
 		s.now.Truncate(time.Minute).Unix(), toSec,
 		r.w, r.h, s.paused, r.faceKey(), screenLang(),
-		s.muted, s.linkDown, s.addonListening, s.unlitMute)
+		s.muted, s.linkDown, s.addonListening, s.unlitMute, s.micOffSaid())
 
 	if cs.gen != gen || cs.seekBaseKey != key || d.gpuUI.texOwner[fxTexChrome] != fxOwnerControls {
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexChrome, fxOwnerControls, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {

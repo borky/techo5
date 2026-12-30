@@ -671,6 +671,7 @@ func nowPlayingPageKey(s scene, r *renderer, includePress bool) string {
 	// Footer inputs (render.go:1220 draws r.footer(s) after r.nowPlaying(s)).
 	h.bool(s.muted)
 	h.bool(s.unlitMute)
+	h.bool(s.micOffSaid())
 	h.bool(s.addonListening)
 	h.str(s.linkDown)
 	h.str(s.missed)

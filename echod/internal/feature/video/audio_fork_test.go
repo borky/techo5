@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -262,5 +263,43 @@ func TestPublicIPAllowedRefusesOnLinkIPv6(t *testing.T) {
 	}
 	if publicIPAllowed(net.ParseIP("192.168.1.5")) {
 		t.Fatal("publicIPAllowed accepted RFC1918 IPv4 address")
+	}
+}
+
+// A kernel that refuses the decoder user its own out-of-memory score (e.g. Smart Clock 4.4) must
+// not stop the audio fallback wrapper: wrapAudio ignores the child write failure without stderr
+// noise, and preferKill sets /proc/<pid>/oom_score_adj from the parent.
+func TestAudioFallbackStartsWithoutItsOwnOOMScore(t *testing.T) {
+	savedPath, savedCred, savedOOM := ffmpegPath, decoderCred, oomSelf
+	t.Cleanup(func() { ffmpegPath, decoderCred, oomSelf = savedPath, savedCred, savedOOM })
+
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "fake-ffmpeg")
+	script := "#!/bin/sh\ni=0\nwhile [ $i -lt 50 ] && [ \"$(cat /proc/self/oom_score_adj)\" != \"1000\" ]; do sleep 0.1; i=$((i+1)); done\ncat /proc/self/oom_score_adj >&3\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ffmpegPath = fake
+	oomSelf = filepath.Join(dir, "missing", "oom_score_adj")
+	decoderCred = func() (*syscall.Credential, error) { return nil, nil }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	rc, err := audioFallback{}.DecodePipe(ctx, bytes.NewReader(nil), "")
+	if err != nil {
+		t.Fatalf("DecodePipe: %v", err)
+	}
+	out, readErr := io.ReadAll(rc)
+	_ = rc.Close()
+	if readErr != nil {
+		t.Fatalf("ReadAll: %v", readErr)
+	}
+	if got := strings.TrimSpace(string(out)); got != "1000" {
+		t.Errorf("oom_score_adj = %q, want \"1000\"", got)
+	}
+	if as, ok := rc.(*audioStream); ok {
+		if se := strings.TrimSpace(as.d.stderr.all()); se != "" {
+			t.Errorf("unexpected stderr: %q", se)
+		}
 	}
 }
