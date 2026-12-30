@@ -67,9 +67,9 @@ type scene struct {
 	playing    bool
 	paused     bool
 	muted      bool
-	// unlitMute is a mute on that no mute light shows: the software mute on the 2nd gen Show 8 on
-	// TECHO5's mainline kernel, whose red light is the button's latch alone (mute.UnlitMute). Show
-	// Microphone off never takes the pill away for it (micOffSaid).
+	// unlitMute is a mute on that no mute light shows: the software mute on a Show whose red light is
+	// the button's latch alone (mute.UnlitMute). Show Microphone off never takes the pill away for it
+	// (micOffSaid).
 	unlitMute bool
 	// linkDown is what the device has lost, for the header to say: its Wi-Fi or Home Assistant
 	// (link_status.go). Empty while it has both.
@@ -1183,13 +1183,14 @@ func (r *renderer) draw(s scene) {
 					// What slides in over the page takes the fingers there: its bar is not one to seek on.
 					r.seekBars.begin()
 				}
-			} else if s.addonFace != nil && !(timerStyle() == timerBig && len(runningTimers(s)) > 0) {
+			} else if s.addonFace != nil && (addonFaceOwnTimers(s.addonFace.id) || !(timerStyle() == timerBig && len(runningTimers(s)) > 0)) {
 				r.addonFace(s)
 				faceDrawn = true
 				r.addonCard(s)
 				r.alertBadge(s)
-				r.timerCorner(s, timerStyle() == timerCorner)
-				if timersAtFoot(s) {
+				own := addonFaceOwnTimers(s.addonFace.id)
+				r.timerCorner(s, !own && timerStyle() == timerCorner)
+				if !own && timersAtFoot(s) {
 					bottom := r.h - r.s(50)
 					if s.strip {
 						bottom = r.stripRect().Min.Y - r.s(14)

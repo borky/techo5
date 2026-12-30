@@ -8,7 +8,7 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` includes upstream through `5cc27ade2` (`v1.6.91` at `63e8f8caf` plus post-release commits including Crown 6.18 DSI continuous-clock burst porches `#1344`, Crown 6.18 restart display patch `0141`, Mesa Panfrost linear-layout fix `#1364`, Lenovo Smart Display 8 `amber` `#1288`, add-on live voice `talk1` `#1276`, Now Playing marquee `#1313` & received-track starless `#1356`, slideshow caption fade-in, `apexcharts-card` & `techo5_fade`, custom Quiet Hours `#1379`, and ThinkSmart View ambient light `#1375`).
+`develop` includes upstream through `13e345780` (`v1.6.92` at `dac91b89b` plus post-release commits including 1st-gen Show 5 & Show 8 Home Assistant unmute `#1395`, HA media-player reconnect fix `#1380`, Echo Plus 2nd gen `lidar`, Dot 4 simultaneous speaker+jack `#1397`, add-on home face timers `#1406`, and Lenovo Smart Clock video OOM fix `13e345780`).
 Stock volume curve, Residual echo suppressor and YouTube cast remain based on `243fb822` (with
 YouTube cast also updated on `develop`). Resources, the video stop fix and the Resources reconnect
 fix all come from upstream now.

@@ -39,7 +39,7 @@ func audioLimitsFor(path string) []string {
 }
 
 func wrapAudio(path string, args []string) (string, []string) {
-	script := "echo 1000 > /proc/self/oom_score_adj && "
+	script := "{ echo 1000 > " + oomSelf + "; } 2>/dev/null; "
 	for _, l := range audioLimitsFor(path) {
 		script += "ulimit " + l + " && "
 	}
@@ -153,6 +153,7 @@ func (audioFallback) DecodePipe(ctx context.Context, r io.Reader, _ string) (io.
 	}
 	inR.Close()
 	outW.Close()
+	preferKill(cmd.Process.Pid)
 	d.cmd = cmd
 	go func() {
 		d.err = cmd.Wait()
@@ -224,6 +225,7 @@ func (audioFallback) DecodeHLS(ctx context.Context, rawURL string, allowHome, gu
 		return nil, err
 	}
 	outW.Close()
+	preferKill(cmd.Process.Pid)
 	d.cmd = cmd
 	go func() {
 		d.err = cmd.Wait()

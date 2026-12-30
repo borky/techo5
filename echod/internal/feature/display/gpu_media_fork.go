@@ -1022,10 +1022,10 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 	if s.saverCountdown {
 		countdownBucket = int(min(max(s.saverDone, 0), 1)*200 + 0.5)
 	}
-	saverKey := fmt.Sprintf("svwx|%p|%d|%v|%v|%v|%s|%v|%v|%v|%s|%v|%v|%v|%d|%v|%v|%v|%v|%v|%v|%p|%p|%s|%s|%s|%s|%s|%s|%p|%v|%s|%v|%v|%dx%d",
+	saverKey := fmt.Sprintf("svwx|%p|%d|%v|%v|%v|%s|%v|%v|%v|%s|%v|%v|%v|%v|%v|%d|%v|%v|%v|%v|%v|%v|%p|%p|%s|%s|%s|%s|%s|%s|%p|%v|%s|%v|%v|%dx%d",
 		s.slideshowScreensaver, artGen, keyScene.now.Unix(), s.slideshowOverlay, s.slideshowClockAt,
 		s.slideshowCollageTitle, s.saverWeather, s.weather.Temp, s.weather.Condition,
-		s.linkDown, s.muted, s.addonListening, s.saverCountdown, countdownBucket,
+		s.linkDown, s.muted, s.unlitMute, s.micOffSaid(), s.addonListening, s.saverCountdown, countdownBucket,
 		s.slideshowCaptions, s.strip, s.appsPop, s.playing, s.paused, s.spoken,
 		s.radio.Thumb, s.radio.Art,
 		s.radio.Title, s.radio.Artist, s.radio.Now, s.radio.Chosen, s.libraryWord,

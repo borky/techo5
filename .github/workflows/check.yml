@@ -27,16 +27,16 @@ jobs:
       - name: Build and vet
         working-directory: echod
         run: |
-          for tags in "" dot dot,donut dot,cannoli dot,cannoli,brownie dot,cannoli,brownie,laser dot,cannoli,churro spot panel; do
+          for tags in "" dot dot,donut dot,cannoli dot,cannoli,brownie dot,cannoli,brownie,laser dot,cannoli,churro dot,lidar spot panel; do
             echo "== tags: ${tags:-show}"
             go build -tags "$tags" ./...
             go vet -tags "$tags" ./...
             GOOS=linux GOARCH=arm GOARM=7 go build -tags "$tags" ./...
             GOOS=linux GOARCH=arm GOARM=7 go vet -tags "$tags" ./...
           done
-          # Shipped 64-bit targets (Dot 4 on Linux 6.18 and Echo Pop).
-          for tags in dot,cannoli,brownie dot,cannoli,churro; do
-            echo "== arm64 tags: $tags"
+          # The 64-bit devices: the Echo Dot 4th gen on Linux 6.18, the Echo Pop and the Echo Plus 2nd gen.
+          for tags in dot,cannoli,brownie dot,cannoli,churro dot,lidar; do
+            echo "== tags: $tags (arm64)"
             GOOS=linux GOARCH=arm64 go build -tags "$tags" ./...
             GOOS=linux GOARCH=arm64 go vet -tags "$tags" ./...
           done
@@ -61,7 +61,7 @@ jobs:
           - name: dot
             tags: "dot"
           - name: dot-boards
-            tags: "dot,donut dot,cannoli dot,cannoli,brownie dot,cannoli,brownie,laser dot,cannoli,churro"
+            tags: "dot,donut dot,cannoli dot,cannoli,brownie dot,cannoli,brownie,laser dot,cannoli,churro dot,lidar"
           - name: spot
             tags: "spot"
           - name: panel

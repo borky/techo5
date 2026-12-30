@@ -38,6 +38,17 @@ FAILED (remote: 'the command you input is restricted on locked hw')
 This is only for the Show 5 2nd gen. If you unlocked it with an older amonet-cronos, flash
 `amonet-cronos-v2.0.1.zip` in TWRP and run the installer again.
 
+If the Show already runs TECHO5, don't run `install-show.py` again. Flash `amonet-cronos-v2.0.1.zip` in TWRP, then put
+the Show in fastboot and write TECHO5's boot image back, from the release the Show runs:
+
+```
+fastboot flash boot techo5-boot-<version>.img
+fastboot continue
+```
+
+The Linux 6.18 installer needs this when it says the boot partition starts with a microloader. Nobody has told us yet
+that they tried it.
+
 You have the old unlock if TWRP is version 3.2.3, if `fastboot getvar product` says `CHECKERS`, or if
 `adb reboot recovery` from TWRP starts Android. After the update, TWRP is 3.7.0, and fastboot says
 `product: CRONOS` and `unlock_status: true`.
@@ -233,8 +244,9 @@ For a mute that nothing on the device can undo, use the button. The camera goes 
 **Echo 4th gen, Echo Dot 3rd to 5th gen, Echo Pop and Echo Input:** the same two mutes. The ring (the Echo Input's
 one light) shows either one.
 
-**Show 5 1st gen and Show 8 1st gen:** there's one mute, the hardware one. Home Assistant and the screen can turn
-it on, but only the button turns it off.
+**Show 5 1st gen and Show 8 1st gen:** the same two mutes. If only the software mute is on, a tap of the button
+turns it off, and the next tap is a hardware mute. Holding the button for half a second or more is a hardware mute
+right away.
 
 ## Updating the boot image
 

@@ -853,7 +853,7 @@ HTTP.
   the Dot is connected to a Bluetooth speaker. Tried on a Dot, a Show and a Spot.
   **Turn the Bluetooth proxy off** on a device a phone plays to: the proxy keeps scanning on the same
   radio, and the phone's sound stutters or drops while it does (#105).
-- **Bluetooth proxy connections.** On the Show, the Spot, the Echo Dot 5th gen and the Echo 2nd gen, the **Bluetooth proxy connections**
+- **Bluetooth proxy connections.** On the Show, the Spot, the Echo Dot 2nd and 5th gen and the Echo 2nd gen, the **Bluetooth proxy connections**
   switch in Home Assistant, off by default, lets Home Assistant connect to BLE devices through the
   device, up to three at a time, the way an ESP32 proxy does: an integration that controls a device (a
   humidifier, a lock, a light) can reach it, not only read what it advertises. It works only while the
@@ -869,8 +869,9 @@ HTTP.
   Scanning pauses for the second or two a connection takes. Devices that authenticate in their own protocol work. Tried on
   a Spot with a Boneco H400 through the Boneco integration; the Show has not made an LE connection yet.
   Tried on an Echo Dot 5th gen with a Xiaomi Flower Care plant sensor, whose battery Home Assistant
-  reads over a connection; the scan goes on during and after it, and Wi-Fi was unaffected. The older
-  Dots scan only, with no switch. The Echo 2nd gen makes connections but does not offer pairing. Pairing through the Dot 5th gen was tried with a Philips Hue
+  reads over a connection; the scan goes on during and after it, and Wi-Fi was unaffected. The Echo Dot
+  3rd gen scans only, with no switch. The Echo 2nd gen and the Echo Dot 2nd gen make connections but do not offer pairing.
+  Tried on an Echo Dot 2nd gen with an Oclean X toothbrush. Pairing through the Dot 5th gen was tried with a Philips Hue
   Bluetooth bulb through the Philips Hue BLE integration.
 - **Bluetooth, the rest of it.** A phone playing to the device has one volume, the device's: its
   volume slider moves the device's volume, and the device's buttons and Home Assistant move the
@@ -952,7 +953,9 @@ HTTP.
   and logbook like any sensor's.
 - **Now playing follows** (also the **Now Playing follows** select in Home Assistant): other Home
   Assistant media players, a Sonos in the same room for example. Tick as many as you like on the
-  screen; the select in Home Assistant picks one and shows the first one ticked. While this device
+  screen; the select in Home Assistant picks one and shows the first one ticked. A player added to
+  Home Assistant is on the screen's list within the hour, and in the select once the device next
+  connects to Home Assistant. While this device
   plays nothing of its own, Now Playing shows a followed player's song and cover, and its buttons
   control it. With several playing, it shows the one that started last, and when that one stops,
   another that is still playing. **Done** puts it away until the next song without stopping it (over
@@ -1381,8 +1384,8 @@ other Shows don't have the switches.
   microphones are muted, a red **Microphone off** pill sits at the top of a Show's screen and
   **MICROPHONE OFF** sits over the Spot's clock. Turn the switch off to leave that to the red light on a
   Show's mute button or to the Spot's red mute ring, which says it already; a lost Wi-Fi or Home
-  Assistant is still shown. The night clock never shows the pill either way. On the 2nd gen Show 5 and
-  on the 2nd gen Show 8 on TECHO5's kernel, a mute from Home Assistant or the screen doesn't light the
+  Assistant is still shown. The night clock never shows the pill either way. On the Show 5, the
+  1st gen Show 8 and the 2nd gen Show 8 on TECHO5's kernel, a mute from Home Assistant or the screen doesn't light the
   red light, so the pill always shows for it ([The microphone mute](install.md#the-microphone-mute)).
   The Panel app has no mute light, so it always shows it and doesn't have the switch.
 - **Camera dot** (Spot, in Home Assistant): **Whenever the camera runs** (the default) lights the green
