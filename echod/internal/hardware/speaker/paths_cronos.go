@@ -113,7 +113,10 @@ func boardInit() []kctl {
 	if layout.Sparrow() {
 		return sparrowOpen
 	}
-	if layout.ThinkSmart() {
+	if layout.Amber() {
+		return amberInit
+	}
+	if layout.ThinkSmartKernel() {
 		return thinkSmartInit
 	}
 	if layout.Skylight() {
@@ -248,7 +251,7 @@ var softRef = softRefHere()
 
 func softRefHere() bool {
 	return layout.AthenaMainline() || layout.Show5() || layout.Crown() || layout.ThinkSmart() || layout.Sparrow() ||
-		layout.Ivy()
+		layout.Ivy() || layout.Amber()
 }
 
 // onMainline picks the value for athena on TECHO5's mainline kernel over any other.
@@ -501,8 +504,9 @@ const OutputBoost = 1.0
 // unit's own vendor partition. Both generations of Show 5 declare the same four filters and the same
 // compressor in their AFE.cfg ("Cronos" and "Checkers"), which lib/asp knows as asp.Show; a unit
 // whose files are missing or are a set we do not know says so and plays untuned. A variable: a board of
-// this build with no vendor partition at all turns it off, and plays untuned without the error.
-var DriverTuning = true
+// this build with no vendor partition at all turns it off, and plays untuned without the error, as the
+// Skylight does here: it was never an Echo, and has no such files.
+var DriverTuning = !layout.Skylight()
 
 // tuningSet is the tuning to load by name, where the files cannot tell it: nil, the Shows' can.
 var tuningSet *asp.Set

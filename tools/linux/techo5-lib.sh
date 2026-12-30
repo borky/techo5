@@ -763,8 +763,11 @@ t5_wifi_reset() {
 
 # t5_wifi_guarded: whether the Wi-Fi guard runs here (boot.sh): the board's Wi-Fi can leave the kernel stuck
 # (the boards t5_wifi_reset runs on), and its kernel is one whose watchdog ends a restart that hangs
-# (WIFI_GUARD, device.conf). Without that, the forced restart could turn an offline unit into a dead one.
-t5_wifi_guarded() { [ "${WIFI_GUARD:-}" = 1 ] && [ -n "${WIFI_SDIO_HOST:-}" ] && [ -e "$WIFI_SDIO_HOST" ] && [ "${WIFI_MODULE:-}" != builtin ]; }
+# (WIFI_GUARD, device.conf). Without that, the forced restart could turn an offline unit into a dead one. So the
+# kernel that runs has to be the image's own (etc/techo5/kernel-build, the "#N" of uname -v): after an update an
+# older one runs until the new one is written, and for good where that one was given up.
+t5_own_kernel() { _t5_kb=$(cat "${T5_KERNEL_BUILD:-/etc/techo5/kernel-build}" 2>/dev/null) && [ -n "$_t5_kb" ] && case "$(uname -v)" in "#$_t5_kb "*) ;; *) false;; esac; }
+t5_wifi_guarded() { t5_own_kernel && [ "${WIFI_GUARD:-}" = 1 ] && [ -n "${WIFI_SDIO_HOST:-}" ] && [ -e "$WIFI_SDIO_HOST" ] && [ "${WIFI_MODULE:-}" != builtin ]; }
 
 # t5_ip: the current IPv4 address on wlan0, empty if none.
 t5_ip() { ip -4 addr show wlan0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1; }
@@ -1248,6 +1251,18 @@ t5_bt_up() {
 	t5_bt_stack "$logdir"
 }
 
+# t5_bt_early: t5_bt_up in the background, so the daemon starts meanwhile (BT_EARLY=1, device.conf: the
+# ThinkSmart View, whose Bluetooth has a UART of its own and holds the boot up about 5 s, #1348). Not for
+# the MediaTek boards, whose Bluetooth shares a chip with Wi-Fi. The marker is t5_bt_again's: until it is
+# gone the daemon keeps off the controller (lib/bluez starting.go), since a scan or a pairing started now
+# would be lost in t5_bt_stack's power off and on. It is there before this returns, so before the daemon.
+t5_bt_early() {
+	echo boot > /run/techo5-bt-again.busy
+	(t5_bt_up "$@"
+	[ "$(cat /run/techo5-bt-again.busy 2>/dev/null)" = boot ] && rm -f /run/techo5-bt-again.busy) &
+	return 0
+}
+
 # A guard for Bluetooth modules built for a stock kernel (BT_STACK=modules): one that takes the kernel down
 # as it loads would do it again at every start, with nobody able to reach the unit for long. So a marker goes
 # on userdata right before the first module (t5_bt_guard_set), and comes off once the daemon has run
@@ -1295,12 +1310,16 @@ t5_bt_guard_set() {
 	return 0
 }
 
-# t5_bt_guard_clear <marker>: takes it off once one daemon has run T5_BT_SETTLE seconds without a restart.
+# t5_bt_guard_clear <marker>: takes it off once one daemon has run T5_BT_SETTLE seconds without a restart. The
+# start logo's program is the same file, so pidof finds it too: it doesn't count (t5_daemon_pid, boot.sh).
 t5_bt_guard_clear() {
 	_t5_gp=; _t5_gn=0
 	while [ $_t5_gn -lt "${T5_BT_SETTLE:-300}" ]; do
 		sleep 10
-		_t5_gq=$(pidof techo5 | tr ' ' '\n' | sort -n | head -1)
+		_t5_gq=
+		for _t5_gc in $(pidof techo5 | tr ' ' '\n' | sort -n); do
+			[ "$(cat "/proc/$_t5_gc/comm" 2>/dev/null)" = boot-mark ] || { _t5_gq=$_t5_gc; break; }
+		done
 		if [ -n "$_t5_gq" ] && [ "$_t5_gq" = "$_t5_gp" ]; then _t5_gn=$((_t5_gn+10)); else _t5_gp=$_t5_gq; _t5_gn=0; fi
 	done
 	if rm -f "$1" 2>/dev/null && sync; then log "bt: start settled; Bluetooth loads at the next one too"
@@ -1412,6 +1431,11 @@ t5_bt_stack() {
 				sleep 1
 			fi
 		fi
+	fi
+	# Beside the daemon (t5_bt_early) the bus can be one it has only just started, and bluetoothd ends at
+	# once without its socket.
+	if [ "${BT_EARLY:-}" = 1 ]; then
+		n=0; while [ $n -lt 5 ] && [ ! -S /run/dbus/system_bus_socket ]; do sleep 1; n=$((n+1)); done
 	fi
 	# On the 4.9 Shows (Echo Show 5, Echo Show 8 1st gen) hid-core keeps a DualShock 4, and
 	# pads that say they are one (an 8BitDo Pro 2 in A mode), for the Sony driver, which first asks the

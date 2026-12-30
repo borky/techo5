@@ -329,6 +329,7 @@ func (d *Display) tryGPULoneWeatherPicture(s scene, now time.Time, gen uint64, v
 	r.picSky.moving = false
 	r.picSky.drawn = nil
 	r.picSky.scaled = nil
+	r.picSky.fades = nil
 	next := time.Second
 	if s.picFx == fxClearNight {
 		if mb := gpuClearNightNextBoundary(now); mb < next {
@@ -381,7 +382,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		return 0, false
 	}
 	if p, ok := lonePicture(v); ok {
-		if !p.Weather || !gpuWeatherSupported(s.picFx) {
+		if !p.Weather || p.Fade != 0 || !gpuWeatherSupported(s.picFx) {
 			return 0, false
 		}
 		gen := d.gpuUI.ensureLayerRuntime(d.dev)
@@ -391,6 +392,9 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 		r := d.r
 		r.useFont()
 		return d.tryGPULoneWeatherPicture(s, now, gen, v, p, r.palette(v.Theme), r.dst.Rect)
+	}
+	if dashHasFadePicture(v) {
+		return 0, false
 	}
 	if s.dashTiles == "fill" {
 		if _, ok := loneCard(v); ok {
@@ -821,6 +825,7 @@ func (d *Display) tryGPUDashboard(s scene, now time.Time, openingDash bool) (tim
 	r.picSky.moving = false
 	r.picSky.drawn = nil
 	r.picSky.scaled = nil
+	r.picSky.fades = nil
 	next := time.Second
 	if len(visWxPics) == 1 && s.picFx == fxClearNight {
 		if mb := gpuClearNightNextBoundary(now); mb < next {
@@ -959,6 +964,17 @@ func (f *fnv64) dashPicture(p dashboard.Picture) {
 		f.rgba(el.Color)
 		f.bool(el.Hidden)
 	}
+}
+
+func dashHasFadePicture(v dashboard.Drawn) bool {
+	for _, sec := range v.Sections {
+		for _, b := range sec.Blocks {
+			if b.Picture != nil && b.Picture.Fade != 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // hashDashTile hashes ONLY the dashboard sections whose vertical extent (plus shadow margin)

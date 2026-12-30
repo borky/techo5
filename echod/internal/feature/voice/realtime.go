@@ -65,6 +65,8 @@ type ToolGate interface {
 	Addon(call llm.ToolCall) (run func(ctx context.Context) (out string, failed bool), refused string, ok bool)
 	Allow(readOnly bool) (ok bool, refused string)
 	Saw(outside bool)
+	// LooksUp is whether one of the device's own tools only looks something up, or may: an add-on's command.
+	LooksUp(name string) bool
 	EndRound()
 }
 
@@ -212,6 +214,11 @@ type rtTurn struct {
 	// the pump touches them; nil between answers.
 	rater    *media.VoiceRater
 	from, to int
+	// repeat holds what may be the answer said again after a tool call (realtime_repeat.go); only the pump
+	// touches it.
+	repeat *repeat
+	// looked is whether a call of this answer looked something up or failed (called); the pump's too.
+	looked bool
 	// late is how calls answered as still running finished, under the backend's mu: told to the model
 	// with the next end of speech in this session (End).
 	late []string
@@ -668,18 +675,29 @@ func (r *rtBackend) pump(t *rtTurn) {
 			t.heard = true
 			r.postFor(t, event{kind: evHeard, text: strings.TrimSpace(e.Text)})
 		case realtime.Saying:
+			if r.holdWords(t, e.Text, false) {
+				continue
+			}
 			r.mu.Lock()
 			t.saying.WriteString(e.Text)
 			r.mu.Unlock()
 		case realtime.Said:
+			if r.holdWords(t, e.Text, true) {
+				continue
+			}
 			r.mu.Lock()
 			t.saying.Reset()
 			t.saying.WriteString(e.Text)
 			r.mu.Unlock()
 		case realtime.Audio:
+			if r.holdAudio(t, e.PCM, e.Rate) {
+				continue
+			}
 			r.speak(t, t.voice(e.PCM, e.Rate))
 		case realtime.Call:
+			r.calling(t)
 			out := r.call(t, e.Name, e.Args)
+			t.called(e.Name, out)
 			t.send.Lock()
 			_ = t.sess.ToolResult(e.CallID, e.Name, out)
 			t.send.Unlock()
@@ -693,6 +711,9 @@ func (r *rtBackend) pump(t *rtTurn) {
 			r.postFor(t, event{kind: evHeard, text: ""})
 			r.postFor(t, event{kind: evRunEnd})
 		case realtime.Done, realtime.Interrupt:
+			if e.Kind == realtime.Interrupt {
+				t.repeat = nil // the answer held was taken back
+			}
 			r.finish(t)
 		case realtime.Failed:
 			if r.instead(t, e.Err) {
@@ -713,6 +734,8 @@ func (r *rtBackend) pump(t *rtTurn) {
 // it.
 func (r *rtBackend) finish(t *rtTurn) {
 	t.again = false // what is heard from here on is a follow-up
+	r.settle(t)
+	t.looked = false
 	r.speak(t, t.voiceEnd())
 	r.mu.Lock()
 	said := strings.TrimSpace(t.saying.String())

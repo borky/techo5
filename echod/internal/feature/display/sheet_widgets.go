@@ -81,6 +81,8 @@ type paint struct {
 	glass []uint8
 	// picSky is the weather over the pictures of a drawn dashboard (picture_weather.go).
 	picSky picWeather
+	// wordsFade is the words over a slideshow photo fading in (words_fade.go).
+	wordsFade wordsFade
 	// gpuPictureBaseOnly paints only the plain scaled picture (omitting CPU weather, Elements,
 	// and Name) when the GPU composites animated weather + picture overlays in separate layers.
 	gpuPictureBaseOnly  bool

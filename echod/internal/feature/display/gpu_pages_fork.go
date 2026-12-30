@@ -48,21 +48,22 @@ type gpuPagesState struct {
 	deckPressActive bool
 
 	// Now Playing live progress bar + glyph atlas state.
-	npBarRect  image.Rectangle
-	npFillCol  color.RGBA
-	npTappable bool
-	npElapsedX int
-	npElapsedY int
-	npTextCol  color.RGBA
-	npTextFace font.Face
-	npModern   bool
-	npAtlas    *gpuGlyphAtlas
-	npAtlasGen uint64
-	npAtlasKey string
-	npAtlasW   int
-	npAtlasH   int
-	npSeekZone seekZone
-	npHasSeek  bool
+	npBarRect    image.Rectangle
+	npFillCol    color.RGBA
+	npTappable   bool
+	npElapsedX   int
+	npElapsedY   int
+	npTextCol    color.RGBA
+	npTextFace   font.Face
+	npModern     bool
+	npAtlas      *gpuGlyphAtlas
+	npAtlasGen   uint64
+	npAtlasKey   string
+	npAtlasW     int
+	npAtlasH     int
+	npSeekZone   seekZone
+	npHasSeek    bool
+	npMarqueeKey string
 
 	// Cloudy weather forecast (fxCloudy) cached background (t0), drifting cloud sprite (t4),
 	// and premultiplied foreground (t1).
@@ -87,7 +88,7 @@ func (g *gpuUIState) resetPages(dev interface{ ReleaseFXTexture(uint32) }) {
 	pg.deckZones, pg.deckClose, pg.deckPill = nil, image.Rectangle{}, image.Rectangle{}
 	pg.deckTransLive, pg.deckPressActive = false, false
 	pg.npBarRect, pg.npAtlas, pg.npAtlasGen, pg.npAtlasKey = image.Rectangle{}, nil, 0, ""
-	pg.npTextFace, pg.npAtlasW, pg.npAtlasH, pg.npHasSeek = nil, 0, 0, false
+	pg.npTextFace, pg.npAtlasW, pg.npAtlasH, pg.npHasSeek, pg.npMarqueeKey = nil, 0, 0, false, ""
 	pg.cloudyRect, pg.cloudyW, pg.cloudyH = image.Rectangle{}, 0, 0
 	if dev != nil {
 		g.releaseOwned(dev, fxSlotPage, fxOwnerPages)
@@ -611,6 +612,7 @@ func nowPlayingPageKey(s scene, r *renderer, includePress bool) string {
 	h.bool(s.playing)
 	h.bool(s.paused)
 	h.bool(s.faved)
+	h.bool(s.noStar)
 	h.bool(s.queue)
 	h.bool(s.spoken)
 	h.str(s.libraryWord)
@@ -627,6 +629,7 @@ func nowPlayingPageKey(s scene, r *renderer, includePress bool) string {
 	h.bool(rd.Music)
 	h.bool(rd.MA)
 	h.bool(rd.Followed)
+	h.bool(rd.Received)
 	if s.modernMusic {
 		h.str(fmt.Sprintf("%p", rd.Thumb))
 	} else {
@@ -684,8 +687,13 @@ func (d *Display) tryGPUNowPlaying(s scene, now time.Time) (time.Duration, bool)
 	key := nowPlayingPageKey(s, r, true)
 	keyNoPress := nowPlayingPageKey(s, r, false)
 	pg := &d.gpuUI.pages
+	if pg.npMarqueeKey == keyNoPress {
+		d.gpuUI.clearLastLive("nowplaying")
+		return 0, false
+	}
 	if pg.kind != "nowplaying" || pg.gen != gen || pg.key != key || d.gpuUI.texOwner[fxSlotPage] != fxOwnerPages {
 		var ptop int
+		var hasMarquee bool
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerPages, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			fillCanvas(dst, walnut)
 			origDst := r.dst
@@ -696,7 +704,9 @@ func (d *Display) tryGPUNowPlaying(s scene, now time.Time) (time.Duration, bool)
 			r.npBarRect = image.Rectangle{}
 			r.npTextFace = nil
 			r.seekBars.begin()
+			r.marq.begin()
 			r.nowPlaying(s)
+			hasMarquee = r.marq.next > 0
 			r.skipSeekLive = false
 			r.footer(s)
 			pg.npBarRect = r.npBarRect
@@ -727,6 +737,13 @@ func (d *Display) tryGPUNowPlaying(s scene, now time.Time) (time.Duration, bool)
 			slog.Warn("gpu pages: nowplaying upload failed", "err", err)
 			return 0, false
 		}
+		if hasMarquee {
+			pg.npMarqueeKey = keyNoPress
+			pg.kind = ""
+			d.gpuUI.clearLastLive("nowplaying")
+			return 0, false
+		}
+		pg.npMarqueeKey = ""
 		pg.kind, pg.gen, pg.key, pg.keyNoPress, pg.top = "nowplaying", gen, key, keyNoPress, ptop
 	}
 

@@ -234,6 +234,11 @@ type Player struct {
 	addonTone atomic.Value // [asp.MaxTonePeaks]asp.Peak
 	applied   asp.Tone
 
+	// plainTone is Bass and Treble where there is no tuning (ToneWithoutTuning), nil elsewhere; plainLane
+	// is its period and plainDry the same one with no tone. The write loop's alone.
+	plainTone           *asp.PlainTone
+	plainLane, plainDry []float32
+
 	// speaking is how many claims for words are playing (Driver.ClaimSpeech), and clearer the Clearer
 	// speech switch: with both, the write loop adds the speech shelf to the listener's own.
 	speaking atomic.Int32
@@ -277,6 +282,8 @@ type Player struct {
 	// underruns is the card running out while we were away. Write blocks against the whole ring, so
 	// each one means the loop was starved for as long as the ring is deep.
 	underruns atomic.Uint64
+	// dry says them in the log. The write loop's own.
+	dry dryLog
 	// storm watches them for a run that only opening the stream again may end. The write loop's own.
 	storm storm
 	// stormReset is whether such a run gets the stream opened again on this board (stormReset).
@@ -392,10 +399,11 @@ const OutputExtra = time.Millisecond
 // keeps it at, and the card after it; the tuning's and the upsampler's delay come on top.
 const DefaultLatency = time.Duration(period*periods)*time.Second/Rate + OutputExtra
 
-// LateBy is what the path adds after the ring now: OutputExtra, the tuning's delay while it plays (its
-// limiters' look-ahead, asp.Chain.Delay) and the upsampler's, where the card runs faster than Rate.
+// LateBy is what the path adds after the ring now: OutputExtra and the board's own (boardOutputLate),
+// the tuning's delay while it plays (its limiters' look-ahead, asp.Chain.Delay) and the upsampler's,
+// where the card runs faster than Rate.
 func (p *Player) LateBy() time.Duration {
-	return OutputExtra + time.Duration(p.tuneLate.Load()+p.upLate.Load())
+	return OutputExtra + boardOutputLate + time.Duration(p.tuneLate.Load()+p.upLate.Load())
 }
 
 // Latency is how long a frame rendered now waits before it is heard: the frames the card still had
@@ -462,6 +470,9 @@ func New() *Player {
 	p.SetVolume(VolumeSteps)
 	p.on.Store(config.DefaultASP)
 
+	if ToneWithoutTuning {
+		p.plainTone = newPlainTone()
+	}
 	if !DriverTuning {
 		slog.Info("this board plays without the driver tuning for now", "board", layout.Board)
 		return p
@@ -1298,7 +1309,8 @@ func (p *Player) Run(ctx context.Context) error {
 				// sent is post-tuning: only the upsampler, the ring ahead of it, and OutputExtra sit
 				// between sent and the speaker, but for a split board's crossover and limiters
 				// (spreadDrivers), which come after it.
-				echoref.Push(sent, Rate, at.Add(time.Duration(d)*time.Second/Rate+OutputExtra+time.Duration(p.upLate.Load())))
+				echoref.Push(sent, Rate, at.Add(time.Duration(d)*time.Second/Rate+OutputExtra+boardOutputLate+
+					time.Duration(p.upLate.Load())))
 			}
 		} else {
 			p.ring.Store(nil)
@@ -1400,8 +1412,10 @@ func (p *Player) send(ctx context.Context, to io.Writer, buf []byte) error {
 		if err != alsa.ErrUnderrun {
 			return err
 		}
-		if n := p.underruns.Add(1); n == 1 || n%100 == 0 {
-			slog.Warn("playback underrun", "times", n)
+		times := p.underruns.Add(1)
+		if since, longest, ok := p.dry.underrun(time.Now()); ok {
+			slog.Warn("playback underrun", "times", times, "since_last_line", since,
+				"longest_render_ms", longest.Milliseconds())
 		}
 		if p.stormReset && p.storm.underrun(time.Now()) {
 			return errStorm
@@ -1608,6 +1622,22 @@ func (p *Player) fill(buf []byte) {
 		}
 	}
 
+	// Without a tuning, Bass and Treble are a stage of their own over the same samples. Flat, it is not
+	// there: the loop below writes the period, and nothing touches it afterwards.
+	var plainWant asp.Tone
+	shaped := false
+	if p.plainTone != nil {
+		plainWant = p.plainToneFor()
+		if mono && !tuned && drain {
+			shaped = p.plainTone.Active(plainWant)
+		} else {
+			p.plainTone.Settle(plainWant)
+		}
+	}
+	if shaped && p.plainLane == nil {
+		p.plainLane, p.plainDry = make([]float32, period), make([]float32, period)
+	}
+
 	minStep := topLimitStep()
 	topLimit := speaker && minStep > 0 && step >= minStep
 	if !speaker {
@@ -1678,8 +1708,21 @@ func (p *Player) fill(buf []byte) {
 			continue
 		}
 		k := ramped(from.gain, gain, j)
+		if shaped {
+			v := float32(l) * OutputBoost * k
+			p.plainLane[j], p.plainDry[j] = v/full, float32(limit(v))/full
+			continue
+		}
 		binary.LittleEndian.PutUint16(buf[i*2:], uint16(limit(float32(l)*OutputBoost*k)))
 		binary.LittleEndian.PutUint16(buf[(i+1)*2:], uint16(limit(float32(r)*OutputBoost*k)))
+	}
+	if shaped {
+		p.plainTone.Process(p.plainLane, p.plainDry, plainWant)
+		for j, v := range p.plainLane {
+			s := uint16(clamp16(v * full))
+			binary.LittleEndian.PutUint16(buf[j*Channels*2:], s)
+			binary.LittleEndian.PutUint16(buf[(j*Channels+1)*2:], s)
+		}
 	}
 	if !tuned {
 		if (topLimit && drain) || !p.topLim.idle() {
@@ -1805,7 +1848,10 @@ func (p *Player) render() []int16 {
 	p.srcBuf = p.srcBuf[:period*Channels]
 	clear(p.srcBuf)
 
+	began := time.Now()
 	src.Render(p.written.Load(), p.srcBuf)
+	done := time.Now()
+	p.dry.rendered(done, done.Sub(began))
 	if slices.ContainsFunc(p.srcBuf, func(s int16) bool { return s != 0 }) {
 		p.srcQuiet.Store(0)
 	} else if q := p.srcQuiet.Load(); q < srcQuietAfter {
@@ -1950,8 +1996,9 @@ func (p *Player) SetASP(on bool) bool {
 	return on
 }
 
-// SetTone hands the write loop the listener's own shelves. It is the tuning's own stage, so it does
-// nothing on a device playing untuned — there is no chain to put it in.
+// SetTone hands the write loop the listener's own shelves. They are the tuning's own stage, or one by
+// itself on a board without a tuning that has one (ToneWithoutTuning); a device that is neither plays on
+// as it was.
 func (p *Player) SetTone(t asp.Tone) { p.tone.Store(t) }
 
 // SetAddonTone hands the write loop an add-on's peaking filters (sound.tone, #927), applied in the

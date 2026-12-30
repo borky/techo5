@@ -206,10 +206,11 @@ type canceller struct {
 	// who names a canceller that is not the main one, for the log.
 	who string
 
-	// filter is swapped by fitTaps from the capture loop while SetAdapting reaches it from elsewhere.
+	// filter is swapped by fitTaps. Only the capture loop does that, or sets whether the filter learns
+	// (apply): two at once could leave the cascade's halves apart, one learning and one not.
 	filter atomic.Pointer[filterSlot]
 
-	// adapting is what SetAdapting last asked for, so a filter built by fitTaps starts the same way.
+	// adapting is what SetAdapting last asked for; apply hands it to the filter with the next frame.
 	adapting atomic.Bool
 
 	// ext is WebRTC's canceller in a helper process (webrtc.go), used instead of filter while it is
@@ -263,6 +264,11 @@ type canceller struct {
 	// frame without heap allocation.
 	diagMu sync.Mutex
 	diag   nearDiag
+
+	// chime is what lets a filter new to the room learn from a wake sound (chime_learn.go), and louder
+	// is what hands on the microphone while the filter makes things worse (louder.go).
+	chime  chimeLearn
+	louder louder
 
 	// hold counts down the samples still to filter after the loopback went quiet. Reader-only.
 	hold int
@@ -550,7 +556,7 @@ func (c *canceller) fitTaps(taps int) {
 	}
 	f.SetAdapting(c.adapting.Load())
 	c.filter.Store(&filterSlot{f})
-	f.SetAdapting(c.adapting.Load()) // a SetAdapting between the two lines above reached the old filter
+	c.chime.forget()
 	// What the suppressor learned of the leak was the old filter's: a new one leaves another amount
 	// behind, so a leak learned on a worse filter would take a voice down for the two seconds it
 	// takes to learn the new one.
@@ -579,6 +585,7 @@ func (c *canceller) resetStats() {
 	c.winCount = 0
 	c.leak = 0
 	c.leakSet = false
+	c.louder = louder{}
 	floor := max(c.roomFloor, c.levels().minFloorMS)
 	c.diagMu.Lock()
 	c.diag = nearDiag{roomFloor: floor, failed: "idle"}
@@ -656,6 +663,9 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 		c.updateFloor(meanSquare(mic))
 		if c.active.Swap(false) {
 			attrs := []any{"best_db", float64(c.best.Load()) / 1000, "last_db", float64(c.erle.Load()) / 1000}
+			if c.louder.frames > 0 { // how long the microphone was handed on in the filter's place
+				attrs = append(attrs, "passed_ms", int64(c.louder.frames)*FrameSamples*1000/Rate)
+			}
 			if c.who != "" {
 				attrs = append(attrs, "for", c.who)
 			}
@@ -686,6 +696,10 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 		slog.Info("echo cancellation running", attrs...)
 	}
 
+	// The only place a running filter is told whether to learn: SetAdapting only says what is wanted.
+	if f, on := c.filter.Load(), c.adapting.Load() || c.chime.now(monoNS(c.clock())); f.Adapting() != on {
+		f.SetAdapting(on)
+	}
 	out, erleDB, err := c.process(mic, c.ref)
 	if err != nil {
 		slog.Error("echo cancellation failed", "err", err)
@@ -702,26 +716,6 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 		c.noteNear(mic, out, c.ref, erleDB)
 	}
 
-	if c.ext == nil && c.stopping {
-		c.stopping = false
-		fade(out, c.sup.InFlight(), out)
-		c.restartSup()
-	}
-	if c.ext == nil && c.suppressing {
-		filtered := out
-		out = c.sup.Process(mic, filtered)
-		if c.starting {
-			// The suppressor's first block is silence: fade into it from what the block before carries
-			// on into, the microphone as it is now at a run's start (the plain path), or the filter's
-			// output when the suppressor came in during the run.
-			from := mic
-			if c.fromFilter {
-				from = filtered
-			}
-			c.starting, c.fromFilter = false, false
-			fade(out, from, out)
-		}
-	}
 	// The engines hand back a buffer of their own that the next block overwrites, and the caller runs
 	// the denoiser and the leveler over what this returns, so the block is moved somewhere they may
 	// write on. This buffer is reused as well: what apply returns is only good until the next call,
@@ -731,6 +725,33 @@ func (c *canceller) apply(raw []byte, mic []int16) []int16 {
 	}
 	c.mono = c.mono[:len(out)]
 	copy(c.mono, out)
+	// Run chime tracking and louder-than-mic guard on the filter output before any residual
+	// suppressor delay (40 ms overlap-add), so louder.fix compares time-aligned blocks and never
+	// feeds an unstable amplified filter output into the suppressor.
+	if c.ext == nil {
+		c.chime.note(monoNS(c.clock()), c.ref, erleDB)
+		c.louder.fix(mic, c.mono)
+	}
+	if c.ext == nil && c.stopping {
+		c.stopping = false
+		fade(c.mono, c.sup.InFlight(), c.mono)
+		c.restartSup()
+	}
+	if c.ext == nil && c.suppressing {
+		supOut := c.sup.Process(mic, c.mono)
+		if c.starting {
+			// The suppressor's first block is silence: fade into it from what the block before carries
+			// on into, the microphone as it is now at a run's start (the plain path), or the filter's
+			// output when the suppressor came in during the run.
+			from := mic
+			if c.fromFilter {
+				from = c.mono
+			}
+			c.starting, c.fromFilter = false, false
+			fade(supOut, from, supOut)
+		}
+		c.mono = append(c.mono[:0], supOut...)
+	}
 	return c.mono
 }
 
@@ -1265,13 +1286,13 @@ func (s *Source) CancelEngine() string {
 // reference for from an echo it predicted badly, so it treats the voice as its own error and fits itself
 // to it — at exactly the moment canceling matters. What it already learned stays correct: the room did
 // not change because somebody spoke.
+//
+// It takes hold with the next frame that has something playing (apply).
 func (s *Source) SetAdapting(on bool) {
 	if s.cancel != nil {
 		s.cancel.adapting.Store(on)
-		s.cancel.filter.Load().SetAdapting(on)
 	}
 	if s.command != nil {
 		s.command.cancel.adapting.Store(on)
-		s.command.cancel.filter.Load().SetAdapting(on)
 	}
 }

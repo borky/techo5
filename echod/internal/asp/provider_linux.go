@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/HuskerMinion/techo5/echod/internal/lib/helperlog"
 )
 
 // A capture provider is a helper that takes the place of the board's capture device, for a front end
@@ -95,7 +97,7 @@ func providerCommand(args ...string) (*exec.Cmd, *pinnedLaunch, error) {
 	}
 	cmd := exec.Command("/proc/self/fd/3", args...)
 	cmd.ExtraFiles = []*os.File{p.executable, p.assets}
-	cmd.Stderr = os.Stderr
+	helperlog.Attach(cmd)
 	cmd.Env = []string{"LANG=C", "LC_ALL=C"}
 	return cmd, p, nil
 }
@@ -144,7 +146,7 @@ func startProvider(ctx context.Context, cmd *exec.Cmd) (*Provider, error) {
 	if _, err = io.ReadFull(outR, ready[:]); err == nil && ready[0] != ReadyCaptureByte {
 		err = fmt.Errorf("byte %#x", ready[0])
 	}
-	if !cancel() && err == nil { // it is being closed already
+	if !cancel() { // it is being closed already, and the read may have failed only because of that
 		err = context.Cause(ctx)
 	}
 	if err != nil {

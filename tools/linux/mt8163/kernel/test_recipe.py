@@ -238,13 +238,13 @@ def parse_patch_targets(patch_text: str) -> tuple[list[str], list[str]]:
 
 def test_patches(ktree: Path) -> Path:
     patches = sorted((HERE / "patches").glob("*.patch"))
-    assert len(patches) == 101, (
-        "Expected 101 MT8163 patches (80 shared, 0110..0118 for rook, 0120 for checkers trials and the Spot's "
-        f"diagnostic build, 0130..0135 for checkers, 0136..0139 for crown, 0140 with 0133..0135 for the Spot's screen trial), found {len(patches)}"
+    assert len(patches) == 102, (
+        "Expected 102 MT8163 patches (80 shared, 0110..0118 for rook, 0120 for checkers trials and the Spot's "
+        f"diagnostic build, 0130..0135 for checkers, 0136..0139 and 0141 for crown, 0140 with 0133..0135 for the Spot's screen trial), found {len(patches)}"
     )
     nums = [p.name[:4] for p in patches]
     shared = [f"{n:04}" for n in range(1, 81) if n != 42] + ["0100"]
-    assert nums == shared + [f"{n:04}" for n in range(110, 119)] + ["0120", "0130", "0131", "0132", "0133", "0134", "0135", "0136", "0137", "0138", "0139", "0140"], f"unexpected patch numbering: {nums}"
+    assert nums == shared + [f"{n:04}" for n in range(110, 119)] + ["0120", "0130", "0131", "0132", "0133", "0134", "0135", "0136", "0137", "0138", "0139", "0140", "0141"], f"unexpected patch numbering: {nums}"
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="techo5-mt8163-stage-"))
     try:
@@ -3600,6 +3600,19 @@ def test_crown_lcd_power(ktree: Path, patched: Path) -> None:
     print("PASS: crown panel supply (no voltage set, 0x43 to 0x03 at each power-on)")
 
 
+def test_crown_restart(ktree: Path, patched: Path) -> None:
+    """crown: a restart leaves the display on (its switch-off hangs there until the watchdog). Only a restart, and only
+    on crown, whatever the board revision."""
+    fn = c_function((patched / "drivers/gpu/drm/mediatek/mtk_drm_drv.c").read_text(), "mtk_drm_shutdown")
+    test = 'if (system_state == SYSTEM_RESTART &&\n\t    of_machine_is_compatible("amazon,crown")) {'
+    assert fn.index(test) < fn.index("return;") < fn.index("drm_atomic_helper_shutdown("), fn
+    boards = sorted((HERE / "dts").glob("mt8163-amazon-*.dts"))
+    assert sum("crown" in d.name for d in boards) == 5, boards
+    for dts in boards:
+        assert ('"amazon,crown",' in dts.read_text()) == ("crown" in dts.name), dts.name
+    print("PASS: crown restart (the display is left on, crown only)")
+
+
 DSI_BURST_PORCH_HARNESS = r"""
 #include <stdbool.h>
 #include <stdint.h>
@@ -3690,7 +3703,8 @@ def test_crown_dsi_burst_porches(ktree: Path, patched: Path) -> None:
         BURST = 1 << 1
         SYNC_PULSE = 1 << 2
         NON_CONT = 1 << 10
-        # crown st_inx (20/20/20, continuous clock burst): exact 4.9 DSI_Config_VDO_Timing values 52/112/48
+        # crown st_inx (20/20/20, continuous clock burst): HBP and HFP as Amazon's 4.9 sets them (112/48).
+        # 4.9 leaves HSA at 0 in burst mode; it is not used there, so 52 does no harm
         assert run(1, BURST, 20, 20, 20) == "52 112 48"
         # crown st_boe (20/20/32, continuous clock burst): 52/112/84
         assert run(1, BURST, 20, 20, 32) == "52 112 84"
@@ -3715,8 +3729,9 @@ def test_checkers_lineout(ktree: Path, patched: Path) -> None:
         for num in ("0130-", "0131-", "0133-", "0134-"):
             want = has or (board == "crown" and num != "0130-")
             assert any(n.startswith(num) for n in got.stdout.split()) == want, (num, board, diag, got.stdout)
-        # the touch axes, the codec's GPIO1, the panel supply's tablet mode and the continuous-clock burst porches are crown's alone
-        for num in ("0136-", "0137-", "0138-", "0139-"):
+        # the touch axes, the codec's GPIO1, the panel supply's tablet mode, the continuous-clock burst porches and the
+        # display at a restart are crown's alone
+        for num in ("0136-", "0137-", "0138-", "0139-", "0141-"):
             assert any(n.startswith(num) for n in got.stdout.split()) == (board == "crown"), (num, board, diag, got.stdout)
 
     src = (patched / "sound/soc/codecs/rt5616.c").read_text()
@@ -3957,7 +3972,7 @@ def test_pin_report(patched: Path) -> None:
             assert ("mt8163-trial-%s.config" % b in got) == (board == b), (board, got)
         want13 = {"checkers": {"0130", "0131", "0133", "0134"}, "crown": {"0131", "0133", "0134", "0136", "0137", "0138", "0139"}}.get(board, set())
         assert {n[:4] for n in got if n.startswith("013")} == want13, (board, got)
-        assert not any(n.startswith("014") for n in got), (board, got)
+        assert {n[:4] for n in got if n.startswith("014")} == ({"0141"} if board == "crown" else set()), (board, got)
     # the screen trial's patches (recorder, DSI reset, late mutex) are in the Spot's SCREEN_TRIAL=1 build only
     for board, screen, want in (("rook", "1", ["0120", "0133", "0134", "0135", "0140"]), ("rook", "0", []),
                                 ("cronos", "1", [])):
@@ -4028,6 +4043,7 @@ def main() -> int:
         test_crown_patches(ktree)
         test_crown_touch_axes(ktree, patched)
         test_crown_lcd_power(ktree, patched)
+        test_crown_restart(ktree, patched)
         test_crown_dsi_burst_porches(ktree, patched)
         test_checkers_trial_patches(ktree)
         test_checkers_mute_latch(ktree, patched)

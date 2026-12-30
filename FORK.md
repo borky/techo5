@@ -8,7 +8,7 @@ This file lives on `develop` only. It is never part of a branch proposed upstrea
 
 ## Branches
 
-`develop` includes upstream through `17f9b6d2c` (`v1.6.90` at `6da9b78e6` plus post-release commits including crown 6.18 TPS65132 5.2 V/tablet-mode panel supply `7216bbac9`, Smart Display 7 `ivy` installer, Smart Clock Bluetooth updates, and HA 2026.12 realtime tool names).
+`develop` includes upstream through `5cc27ade2` (`v1.6.91` at `63e8f8caf` plus post-release commits including Crown 6.18 DSI continuous-clock burst porches `#1344`, Crown 6.18 restart display patch `0141`, Mesa Panfrost linear-layout fix `#1364`, Lenovo Smart Display 8 `amber` `#1288`, add-on live voice `talk1` `#1276`, Now Playing marquee `#1313` & received-track starless `#1356`, slideshow caption fade-in, `apexcharts-card` & `techo5_fade`, custom Quiet Hours `#1379`, and ThinkSmart View ambient light `#1375`).
 Stock volume curve, Residual echo suppressor and YouTube cast remain based on `243fb822` (with
 YouTube cast also updated on `develop`). Resources, the video stop fix and the Resources reconnect
 fix all come from upstream now.
@@ -30,15 +30,6 @@ Once upstream merges a pull request, `main` is fast-forwarded, the branch is del
 moves from "Waiting to go upstream" to "Merged upstream".
 
 ## Waiting to go upstream
-
-- **Crown 6.18 DSI continuous-clock burst porches** (`fix/crown-618-dsi-burst-porches`, ready for PR).
-  Adds crown-scoped kernel patch `0139` in `tools/linux/mt8163/kernel/patches/` so MT8163 burst-mode
-  panels running with continuous HS clock (`clk_lp_per_line_enable = 0`, such as
-  `jd936x_wxga_dsi_vdo_crown_st_inx`) preserve Amazon 4.9's full 4-byte-aligned `DSI_HSA_WC` /
-  `DSI_HBP_WC` / `DSI_HFP_WC` (`52/112/48` instead of `50/28/15` after per-line LP subtraction),
-  eliminating fast horizontal screen jitter. A/B tested on real Echo Show 8 1st gen (`pvt`,
-  `jd936x_wxga_dsi_vdo_crown_st_inx`) on Linux 6.18.56; verified with `test_recipe.py` C harness
-  against pristine `linux-6.18.56`.
 
 - **Remove unused `viper` dependency** (`fix/remove-viper`, not yet proposed). Removes `spf13/viper`,
   the unused `--config` flag, `initConfig()` in `echod/internal/cli/echod/root.go`, and nine
@@ -470,6 +461,12 @@ files it touches, so it can be carried across upstream updates.
   curve, above: the Show's AFE.cfg bypasses AVL, so that stage was never the difference.)
 
 ## Merged upstream
+
+- **Crown 6.18 DSI continuous-clock burst porches** (`fix/crown-618-dsi-burst-porches`, upstream
+  #1344, in v1.6.91). Adds crown-scoped kernel patch `0139` in `tools/linux/mt8163/kernel/patches/`
+  so MT8163 burst-mode panels running with continuous HS clock keep full 4-byte-aligned porch word
+  counts. Upstream refined the patch comments and added `0141` for Crown restart stability. The
+  branch can be deleted.
 
 - **Resources reconnects** (`fix/resources-refresh`, upstream #1004, in v1.6.77). The Status card
   keeps its readings through a connection loss and tries again up to 30 seconds apart. The branch

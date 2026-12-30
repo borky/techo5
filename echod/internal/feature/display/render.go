@@ -295,6 +295,9 @@ type scene struct {
 	slideshowCaptions []home.PhotoCaption
 	// slideshowCollageTitle is the "On this day · 2018 · 2015" strip for a memories collage.
 	slideshowCollageTitle string
+	// photoWordsShort is how far short of there slideshowCaptions and slideshowCollageTitle are, in 256ths,
+	// while they fade in (words_fade.go); 0 when they are there.
+	photoWordsShort int
 	// photoHide is the long-press hide sheet over a slideshow photo (photo_hide.go).
 	photoHide *photoHideView
 	// saverWeather puts the weather with the screensaver's clock (#502).
@@ -316,6 +319,8 @@ type scene struct {
 	// is the star having been pressed for what is playing.
 	strip bool
 	faved bool
+	// noStar leaves the star off Now Playing (starless).
+	noStar bool
 	// musicAway is the music's page put away, so that the footer's word for it is the way back to it
 	// (Display.gesture): a press shows on the word only then.
 	musicAway bool
@@ -445,6 +450,9 @@ type renderer struct {
 	fanParts                 // the fan sheet's, where it was last drawn (fan_sheet.go)
 	alarmParts               // the alarm sheet's, where it was last drawn (alarm_sheet.go)
 	vacuumParts              // the vacuum sheet's, where it was last drawn (vacuum_sheet.go)
+
+	// marq is the playing page's lines too long for their room, sliding (marquee.go).
+	marq marquees
 
 	// portalPill is where the header's pill said the network wants a sign-in, in the last frame that drew
 	// it (portal_page.go): a tap there brings the notice back.
@@ -676,6 +684,11 @@ type renderer struct {
 	// the slideshow's.
 	show8Corner bool
 
+	// playArt is the now-playing page's drawn picture, kept between frames (standIn), and playCover the
+	// cover behind it with its wash on (background).
+	playArt   playArt
+	playCover playCover
+
 	// base keeps the settings screen's unchanging part.
 	base    *image.RGBA
 	baseKey baseKey
@@ -823,6 +836,7 @@ func (r *renderer) draw(s scene) {
 	r.callBarNext, r.hangNext = image.Rectangle{}, image.Rectangle{}
 	defer r.publishCallBar()
 	r.customKept = r.keptCustom(s)
+	r.wordsFade.begin()
 	r.picSky.begin(s.picFx, s.now)
 	defer r.picturesEnd()
 	defer r.streamingDot(s)  // over everything, the update overlay included: deferred first, drawn last
@@ -886,6 +900,7 @@ func (r *renderer) draw(s scene) {
 		}
 	}()
 	r.artDrawn, r.c64Drawn = false, false
+	r.marq.begin()
 	r.weatherRight, r.weatherDrawn = false, false
 	r.setWeatherAt(image.Rectangle{})
 	r.setTempAt(image.Rectangle{})
@@ -1190,8 +1205,12 @@ func (r *renderer) draw(s scene) {
 				if s.slideshow != nil {
 					behind = s.slideshow
 					onPhoto(func() {
-						r.slideshowBackground(s.slideshow)
-						r.collageTitleStrip(s)
+						r.fadeWords(s.photoWordsShort, s.slideshow, s.now.Unix(), func(words bool) {
+							r.slideshowBackground(s.slideshow)
+							if words {
+								r.collageTitleStrip(s)
+							}
+						})
 						// Rain or snow goes over the page, as it is done (skyOver); the rest of the art's
 						// weather under it, as it always was; a calm sky or a photo has nothing moving,
 						// and nothing to keep the frame for.

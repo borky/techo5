@@ -13,12 +13,13 @@ across the screen.
 
 Amazon's 4.9 DSI_Config_VDO_Timing() keeps the full 4-byte-aligned porch
 word counts without per-line LP subtraction when clk_lp_per_line_enable is 0:
-  DSI_HSA_WC = round_up(hsa * bpp - 10, 4)
   DSI_HBP_WC = round_up((hbp + hsa) * bpp - 10, 4)
   DSI_HFP_WC = round_up(hfp * bpp - 12, 4)
 
-Preserve those exact values on MT8163 (bypass_rack) burst-mode panels running
-with continuous HS clock (!(mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)).
+Set those values on MT8163 (bypass_rack) burst-mode panels running with
+continuous HS clock (!(mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS)): st_inx,
+st_proto_inx and st_boe. Only st_inx has run on hardware. DSI_HSA_WC becomes
+52; Amazon's code leaves it at 0 in burst mode, where it is not used.
 Non-continuous-clock panels (such as st_kd_inx), sync-pulse panels (Echo Spot)
 and non-MT8163 SoCs are unchanged.
 
@@ -43,10 +44,10 @@ Signed-off-by: TECHO5 contributor <contributor@example.com>
 +	    vm->hfront_porch * dsi_tmp_buf_bpp > 12) {
 +		/*
 +		 * Match MT8163 4.9 DSI_Config_VDO_Timing() for continuous-clock
-+		 * burst panels (clk_lp_per_line_enable = 0): keep full
-+		 * 4-byte-aligned HSA/HBP/HFP instead of subtracting per-line LP
-+		 * transition cycles, which starves short porches (e.g. crown
-+		 * st_inx 20/20/20 shrinks to 50/28/15 vs 52/112/48).
++		 * burst panels (clk_lp_per_line_enable = 0): keep the full
++		 * 4-byte-aligned HBP/HFP instead of subtracting per-line LP
++		 * transition cycles, which starves short porches (crown st_inx
++		 * 20/20/20: HBP/HFP 28/15 vs 112/48). HSA is unused in burst mode.
 +		 */
 +		horizontal_sync_active_byte =
 +			round_up(vm->hsync_len * dsi_tmp_buf_bpp - 10, 4);

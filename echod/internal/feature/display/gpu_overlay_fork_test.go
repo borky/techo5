@@ -532,13 +532,14 @@ func TestModeBLongerSignAddonCameraAndDashPictureWeatherHash(t *testing.T) {
 	// 6. M2: failed/oversized weather picture with gpuPictureBaseOnly=true MUST still draw Elements & Name.
 	clear(img.Pix)
 	r.gpuPictureBaseOnly = true
-	r.pictureFace(image.Rect(40, 40, 440, 280), dashboard.Picture{
+	picRect := image.Rect(40, 40, 440, 280)
+	r.pictureFace(picRect, picRect, dashboard.Picture{
 		Name:     "Broken",
 		Weather:  true,
 		Failed:   true,
 		Shape:    image.Pt(400, 240),
 		Elements: []dashboard.Element{{X: 0.5, Y: 0.5, Label: "Lamp"}},
-	}, r.palette(dashboard.Theme{}))
+	}, r.palette(dashboard.Theme{}), nil)
 	r.gpuPictureBaseOnly = false
 	if bands, _, _ := scanOverlayBands(img, nil); len(bands) == 0 {
 		t.Fatal("M2 regression: failed weather picture with gpuPictureBaseOnly=true lost its elements and name")

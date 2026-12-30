@@ -312,9 +312,10 @@ type addon struct {
 	skin           skinStore  // under mu
 	face           faceState  // under mu
 
-	ha  haWatch      // ha.state events waiting their turn, and calls waiting for Home Assistant; under mu
-	lib libraryState // open library handles and data socket; under mu
-	mic micState     // room audio socket, ring and state (mic1); under mu
+	ha   haWatch      // ha.state events waiting their turn, and calls waiting for Home Assistant; under mu
+	lib  libraryState // open library handles and data socket; under mu
+	mic  micState     // room audio socket, ring and state (mic1); under mu
+	talk talkState    // live voice (talk1); under mu
 
 	audioMu   sync.Mutex // keeps audio.state events in order; taken before Server.mu
 	audioHeld bool       // the last audio.state; under audioMu
@@ -576,6 +577,7 @@ func (s *Server) closeAddon(a *addon) {
 	s.radioClose()
 	s.wakeDrop(a, true)
 	s.micClose(a)
+	s.talkDrop(a)
 	if a.dir != "" { // a stream-served add-on (ServePipe) has no folder of its own
 		s.mu.Lock()
 		// A newer socket start of the same id owns this very folder now — its sockets are in it,
@@ -760,11 +762,14 @@ func (c *conn) close() {
 		last := len(c.a.conns) == 0
 		var micConn net.Conn
 		var micRing *micRing
+		var talk *TalkTurn
 		if last {
 			micConn, micRing = c.s.micClearLocked(c.a)
 			// Under the lock that takes the connection out, not with the drops below: by then the add-on
 			// may be back on a new connection, with claims of its own.
 			c.a.claims = nil
+			c.a.talk.ready, c.a.talk.reason = false, ""
+			talk = c.a.talk.turn // the same: not one the add-on takes on a new connection
 		}
 		c.s.mu.Unlock()
 		if micRing != nil {
@@ -784,6 +789,9 @@ func (c *conn) close() {
 			c.s.libraryDrop(c.a)
 			c.s.wakeDrop(c.a, false)
 			c.s.micDrop(c.a)
+			if talk != nil {
+				talk.fail("the add-on went away")
+			}
 			c.s.nowPlayingDrop(c.a)
 			c.s.volumeDrop()
 		}

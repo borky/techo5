@@ -115,6 +115,7 @@ Assistant. [Setting it up](docs/setup.md) covers all of it.
 | <img src="docs/images/badges/ganache.png" alt="" width="36" align="absmiddle"> **Echo Dot, 4th gen with clock** (2020, `ganache`) | B7W644 | [install-ganache.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-ganache.md) | Working on several units; optional Linux 6.18 ([guide](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-ganache.md#linux-618)) |
 | <img src="docs/images/badges/laser.png" alt="" width="36" align="absmiddle"> **Echo, 4th gen** (2020, `laser`) | L4S3RE | [install-laser.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-laser.md) | Working on three units; new [Zigbee and Thread radio](docs/zigbee-thread.md) for Home Assistant |
 | <img src="docs/images/badges/cannoli.png" alt="" width="36" align="absmiddle"> **Echo Dot, 5th gen** (2022, `cannoli`) | C2N6L4 | [install-cannoli.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-cannoli.md) | In daily use on several units |
+| <img src="docs/images/badges/cannoli.png" alt="" width="36" align="absmiddle"> **Echo Dot, 5th gen with clock** (2022, `cheesecake`) | AEOCZ | [install-cannoli.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-cannoli.md) | New, run on very few units |
 | <img src="docs/images/badges/churro.png" alt="" width="36" align="absmiddle"> **Echo Pop, 1st gen** (2023, `churro`) | C2H4R9 | [install-churro.md](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-churro.md) | Working on a few units. One that Fire OS has updated needs an extra option, and some can't be installed yet ([check yours](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-churro.md#which-units-can-be-installed)) |
 | **Lenovo ThinkSmart View**, no unlock | CD-18781Y | [install-thinksmart.md](docs/install-thinksmart.md) | Working on several units (ported by [@tfitts](https://github.com/tfitts)) |
 | **Lenovo Smart Clock, 1st gen** (`sparrow`) | CD-24501F | [install-sparrow.md](docs/install-sparrow.md) | Working on two units; the installer builds the image on your computer (ported by [@SwayneManor](https://github.com/SwayneManor)) |
@@ -122,7 +123,7 @@ Assistant. [Setting it up](docs/setup.md) covers all of it.
 | **Meta Portal**, no unlock | Portal (2nd gen) | [TECHO5 Panel](https://github.com/HuskerMinion/techo5-panel) | Tested on one |
 | **Android tablets**, no unlock | Android 7.1 or later, ARM | [TECHO5 Panel](https://github.com/HuskerMinion/techo5-panel) | Tested on a Fire HD 8, a Galaxy Tab S6 Lite and a wall panel |
 
-The Echo Dot 3rd gen and 5th gen with a clock are different boards and aren't supported.
+The Echo Dot 3rd gen with a clock is a different board and isn't supported.
 
 On the 2019 Dot 3rd gen, the Dot 4th and 5th gen, the Echo 4th gen and the Echo Pop, Fire OS stays on the
 device in its own slot. On the Dot 4th and 5th gen you can remove it.
@@ -156,15 +157,16 @@ To ask for music by voice, see [Playing music by voice with Music Assistant](doc
 
 ## What's new
 
-**v1.6.90** (with spot-v1.4.90 and dot-v1.0.118):
+**v1.6.91** (with spot-v1.4.91 and dot-v1.0.119):
 
-- A new start logo on the Echo Shows and the Spot. It's small and sharp, and its waves move until the clock is up.
-- The 1st gen Echo Show 8 can move to TECHO5's own Linux 6.18, and you can go back.
-  ([guide](docs/install.md#the-1st-gen-show-8-on-linux-618))
-- Bass, Treble and Speaker EQ are on the setup page's Sound tab.
-- The first requests after an unmute are loud enough again.
-- A tap soon after an answer starts listening again.
-- The Echo 2nd gen can lend Home Assistant its Bluetooth connections. It's off until you turn it on.
+- The Echo Dot 5th gen with clock is supported, with its display.
+  ([guide](https://github.com/HuskerMinion/techo5-dot/blob/main/docs/install-cannoli.md))
+- A picture card on a drawn dashboard can fade to its new picture. ([guide](docs/dashboards.md))
+- An add-on can hold a live voice conversation, on a wake word you give it.
+- The 1st gen Echo Show 8's camera works on units where the picture stayed black.
+- The Echo Show 5 on Linux 6.18 restarts on its own when Wi-Fi gets stuck.
+- The Echo Pop's light bar fills from left to right.
+- Lenovo's displays have their own repository, [techo5-lenovo](https://github.com/HuskerMinion/techo5-lenovo).
 
 Older changes are in [docs/whats-new.md](docs/whats-new.md). Every
 [release](https://github.com/HuskerMinion/techo5/releases) has the full list.

@@ -229,17 +229,20 @@ class Tree:
         (self.td / "goroot/lib/wasm").mkdir(parents=True)
         (self.td / "goroot/lib/wasm/wasm_exec.js").write_text("js")
         self.modules(MODS)
-        k = gzip.compress(b"\0" * 9 + b"Linux version %s (a@b) (clang) #4242 SMP PREEMPT 2026\n" % KREL.encode()) + b"DTB"
-        hdr = bytearray(2048)
-        hdr[0:8] = b"ANDROID!"
-        struct.pack_into("<I", hdr, 8, len(k))
-        struct.pack_into("<I", hdr, 36, 2048)
         self.img = self.td / "boot.img"
-        self.img.write_bytes(bytes(hdr) + k)
+        self.boot_image(b"watchdog armed for the restart (%u s)\n")
         self.out = self.td / "out.tar.gz"
         kid = self.td / "kid.tgz"
         write_tar(kid, {"etc/techo5/kernel-release": (KREL + "\n").encode(), "etc/techo5/kernel-build": b"4242\n"})
         self.kid = kid
+
+    def boot_image(self, more):
+        k = gzip.compress(b"\0" * 9 + b"Linux version %s (a@b) (clang) #4242 SMP PREEMPT 2026\n" % KREL.encode() + more) + b"DTB"
+        hdr = bytearray(2048)
+        hdr[0:8] = b"ANDROID!"
+        struct.pack_into("<I", hdr, 8, len(k))
+        struct.pack_into("<I", hdr, 36, 2048)
+        self.img.write_bytes(bytes(hdr) + k)
 
     def modules(self, mods, build=True):
         files = {"lib/modules/%s/extra/%s" % (KREL, m): b"ko" for m in mods}
@@ -284,6 +287,16 @@ class CheckersBuild(unittest.TestCase):
         self.assertIn(text, r.stderr)
         self.assertFalse(self.t.out.exists(), "an image was left behind")
         return r
+
+    def test_the_wifi_guard_needs_a_kernel_with_the_watchdog_patch(self):
+        self.t.boot_image(b"")
+        for board in ("checkers618", "crown618", "cronos618"):
+            self.stops("KERNEL_IMAGE lacks patch 0080", board=board)
+        self.assertEqual(self.t.run("rook618").returncode, 0)  # no guard there
+        conf = self.t.root / "tools/linux/checkers618/overlay/etc/techo5/device.conf"
+        conf.write_text(conf.read_text().replace("\nWIFI_GUARD=1\n", "\n"))
+        r = self.t.run("checkers618")
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_the_whole_image(self):
         r = self.t.run("checkers618")
@@ -656,8 +669,7 @@ class Crown(CheckersBuild):
             mine, theirs = ((LINUX / b / f).read_text() for b in ("crown618", "checkers618"))
             self.assertNotIn("checkers", mine)
             code = lambda s: [ln for ln in s.splitlines() if ln and not ln.startswith("#")]
-            # The Wi-Fi guard is the Show 8's alone: its kernel has patch 0080 (test_boot_layer.py, WifiGuard).
-            self.assertEqual([ln for ln in code(mine) if ln != "WIFI_GUARD=1"], [ln.replace("checkers", "crown").replace("Show 5 1st gen", "Show 8 1st gen")
+            self.assertEqual(code(mine), [ln.replace("checkers", "crown").replace("Show 5 1st gen", "Show 8 1st gen")
                                           for ln in code(theirs)])
         self.assertTrue(os.access(LINUX / "crown618/build-rootfs.sh", os.X_OK))
         self.assertIn("SL_ROOTFS_KEY=arm-crown618", (LINUX / "mt8163/kernel/sysinit/sysinit-lib.sh").read_text())

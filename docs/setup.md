@@ -6,7 +6,8 @@ later, and most of it is optional.
 
 Photos, weather, cameras, the screen and the settings lock are for devices with a screen: the Show
 and the Spot. On a Dot, steps 1, 5, 7, 10, 11 and 13 apply, and so does **Wi-Fi quiet hours**, under [Night](#night).
-An Echo Dot 4th gen with clock also has [its clock display](#the-clock-on-an-echo-dot-4th-gen-with-clock).
+The Echo Dots with a clock also have their clock display ([4th gen](#the-clock-on-an-echo-dot-4th-gen-with-clock),
+[5th gen](#the-clock-on-an-echo-dot-5th-gen-with-clock)).
 
 In the examples the device is named `office`. Use your own device's name: the actions are
 `esphome.<node>_...` and the entities `switch.<node>_...` and so on.
@@ -990,7 +991,10 @@ HTTP.
   **Speaker gain** for louder replies without the bass distorting.
 - **Bass and treble** (Settings → Sound, or **Bass** and **Treble** in Home Assistant): -6 to +6 dB
   each. They change the speaker's own tuning, so they need **Speaker EQ** on, a switch in Home
-  Assistant that is on unless you turn it off.
+  Assistant that is on unless you turn it off. The Lenovo Smart Clock and Smart Display 7 have no such
+  tuning: there the two work by themselves, whatever **Speaker EQ** says, and a boost is held under the
+  loudest the speaker plays without one. The Echo Pop, the Echo Input, the ThinkSmart View, the Skylight
+  and the Panel don't have them yet, and don't show them.
 - **LED ring** (Echo Dot 2nd, 3rd and 5th generation and Echo 2nd generation): a light in Home Assistant,
   under the device's configuration. Assist leaves it alone unless you expose it (**Settings → Voice
   assistants → Expose**), so "lights on" in its room doesn't light the ring too. A Home Assistant that
@@ -1678,6 +1682,8 @@ Under Settings → **Sound**, or on the device's Assist satellite in Home Assist
   Assistant) run on openWakeWord, which takes about seven times the processor time: around three
   quarters of a core on an Echo Dot, Echo 2nd gen or Spot, against about a tenth. They work, with less
   headroom for everything else, so on those devices pick one of the first four if any of them suits.
+  Does **Hey Jarvis** miss a high voice? See
+  [Hey Jarvis and high voices](#hey-jarvis-and-high-voices).
 - **Wake word threshold** (0.5 to 0.99): the score the wake word has to reach. Higher wakes by
   mistake less often; lower hears you more easily. If it wakes by mistake, raise it a step at a time
   (0.90, 0.93, 0.95) and watch **Last wake score** on the device in Home Assistant: a false wake that
@@ -1701,7 +1707,10 @@ Under Settings → **Sound**, or on the device's Assist satellite in Home Assist
   Assistant, on the Dot: what the ring shows while the device listens, waits on an answer and
   replies. An automation can show another for the step a request is in, without changing these, with
   [`voice_effect`](actions.md#show-an-effect-on-the-ring-during-a-request).
-- **Quiet hours** and **Do not disturb**.
+- **Quiet hours** and **Do not disturb**. Pick one of the listed quiet hours, or **Custom** for your own start
+  and end: on the screen, on the setup page (Sound), or with **Quiet hours start** and **Quiet hours end** in
+  Home Assistant, to the quarter hour. On a Dot, use the setup page or Home Assistant. Setting a start or an
+  end turns quiet hours on; **Off** turns them off.
 
 **End of speech pause** (0.6 to 2 seconds, 0.6 by default; the device's microphone settings in Home
 Assistant, beside **End of speech on the device**) is how long you have to stay quiet before the
@@ -1901,7 +1910,8 @@ gen uses the beam for both.
 **Toward Talker** is a ring effect: a blue ring with a cyan arc pointing at whoever is talking, which
 eases round as they move. Choose it as a **Wake word effect** (or Thinking or Replying effect) in Home
 Assistant, as with any other effect. It points over music too, since the direction is found with the
-device's own speaker taken out. Where the device cannot tell, it glows evenly. On a ring set to another
+device's own speaker taken out. Where the device cannot tell, it glows evenly. The Echo Pop never can, so
+there it always does. On a ring set to another
 color, the ring and the arc follow that color.
 
 **Reactor** plays a whole request as one light. A spark runs from the front round both sides and closes
@@ -1934,7 +1944,8 @@ On the device's page in Home Assistant, the Assist satellite has an **Assistant*
 for each of the two. Pick the first pair, then the second. A wake word left empty is off. The screen
 and the setup page choose the first wake word; the second is chosen in Home Assistant. If you choose
 the second one's word on the screen or the setup page, the two words change places; the settings
-below stay with the place. If the second is set to call a contact, the first word is dropped instead.
+below stay with the place. If the second calls a contact, or is
+answered by realtime voice or an add-on, the first word is dropped instead.
 
 Each wake word's own settings are on a sub-device of its own in Home Assistant, **<name> assistant
 1** and **<name> assistant 2**:
@@ -2769,6 +2780,23 @@ What to know before turning them on:
   error for it and answers no to every check. Pick the wake word again from the list. After 10 checks
   in a row that Home Assistant didn't hear, the device's log says so.
 
+#### Hey Jarvis and high voices
+
+The **Hey Jarvis** that comes with TECHO5 misses high voices more than low ones
+([#1325](https://github.com/HuskerMinion/techo5/issues/1325)). openWakeWord has a Hey Jarvis of its own that
+hears them much better: about 97% of women's voices in our test on a computer, against 68%. It isn't part
+of TECHO5, and the setup page can't add it, but Home Assistant can listen with it:
+
+1. Add the openWakeWord add-on to Home Assistant.
+2. Go to **Settings → Voice assistants**, open the assistant your device uses, and pick openWakeWord and
+   **Hey Jarvis** as its wake word.
+3. On the device's page in Home Assistant, turn on **Wake word on Home Assistant**.
+
+While it's idle, the device then sends its microphone sound to your Home Assistant all the time. If you don't
+want that, **Okay Nabu** hears high voices better than the Hey Jarvis on the device. openWakeWord's models are
+free for personal use, not for commercial use
+([license](https://github.com/dscripka/openWakeWord#license)).
+
 ### The nearest device answers
 
 **Nearest device answers** is a switch of the device's in Home Assistant, under its configuration, on
@@ -3387,6 +3415,21 @@ chip than the TI LP5036 measured on one unit (2026-12-21): its clock stays dark.
 readout itself, with SSH on, `echod tools clock show 12:34` writes it (`--timer` and `--alarm` light
 the dots), `echod tools clock walk` lights one LED at a time, and `echod tools clock off` darkens it.
 The daemon writes over it at its next change, within a minute while **Clock display** is on.
+
+### The clock on an Echo Dot 5th gen with clock
+
+This Dot has a dot display, so it shows more than the Dot 4's clock. Everything above works here too: the time,
+timer countdowns, the temperature after a weather question, dimming, and the same four settings. These are extra:
+
+| What | How it works |
+| --- | --- |
+| Volume | Change the volume and the display shows it for a couple of seconds, such as `50%`. |
+| Your own words | Send text from Home Assistant with [`display_text`](actions.md#show-words-on-the-clock-display). Long text scrolls. |
+| Alarm dot | The lower dot lights when an alarm is due in the next 24 hours. Turn it off with **Clock alarm dot**. |
+
+**Clock display** off keeps all of it dark, even while an alarm rings.
+
+Of the SSH commands above, `echod tools clock show` and `off` work on this display, and `walk` doesn't.
 
 ### Another Wi-Fi on an Echo Dot
 
@@ -4031,6 +4074,13 @@ shows the add-on's name and the time left. Say "stop" or tap that sign to end it
 direct voice it goes on for as long as you keep asking. Realtime voice needs the wake word again after 5
 minutes, and counts its minutes while it waits. Nothing is sent until somebody speaks, but then anybody
 talking near the device is heard, not only you. It doesn't work with Home Assistant's own voice assistant.
+
+Some add-ons can answer a wake word themselves, with a voice service of their own. Tick the wake word under
+**Wake words it answers** on the add-on's card. Everything said near the device then goes to the add-on, from
+the wake word until the conversation ends. The consent screen says where it sends the sound. You can talk
+over its answers. Say "stop" to end it, or press the action button on a Dot. A conversation lasts 5 minutes at most and
+counts toward the minutes a day under [Realtime voice](#realtime-voice), 30 unless you changed them. To give
+the wake word back to your assistant, untick it. Removing the add-on does that too.
 
 An add-on is a program on the device, so TECHO5 trusts it as it trusts itself: a video it sends to the
 device's own DLNA renderer plays without the question on the screen, for example. That is what "access

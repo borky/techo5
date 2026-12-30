@@ -74,6 +74,7 @@ type gpuMediaState struct {
 	slideCurArt          uint64
 	slideFGKey           string
 	slideFGKeyBase       string
+	slideFGMarqueeKey    string
 	slideFGArtGen        uint64
 	slideFGUsedOver      bool
 	slideFGRev           uint64
@@ -165,7 +166,7 @@ func (g *gpuUIState) ensureRadarProgram(dev interface {
 }
 
 func (m *gpuMediaState) clearSlideFG() {
-	m.slideFGKey, m.slideFGKeyBase, m.slideFGArtGen, m.slideFGUsedOver, m.slideFGRev = "", "", 0, false, 0
+	m.slideFGKey, m.slideFGKeyBase, m.slideFGMarqueeKey, m.slideFGArtGen, m.slideFGUsedOver, m.slideFGRev = "", "", "", 0, false, 0
 	m.slideFGHits = clockPageHits{}
 	m.slideFGPort = image.Rectangle{}
 	m.slideFGTop = 0
@@ -285,9 +286,9 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 	if s.saverCountdown {
 		fgCountdown = int(min(max(s.saverDone, 0), 1)*200 + 0.5)
 	}
-	fgKey := fmt.Sprintf("slfg|%p|%s|%v|%v|%v|%v|%s|%v|%d|%v|%v|%dx%d",
+	fgKey := fmt.Sprintf("slfg|%p|%s|%v|%v|%v|%v|%s|%d|%v|%d|%v|%v|%dx%d",
 		cur, clockFrameKey(s), s.slideshowOverlay, s.slideshowClockAt, s.saverWeather,
-		s.slideshowCaptions, s.slideshowCollageTitle, s.saverCountdown, fgCountdown, walnut, cream, r.w, r.h)
+		s.slideshowCaptions, s.slideshowCollageTitle, s.photoWordsShort, s.saverCountdown, fgCountdown, walnut, cream, r.w, r.h)
 	if m.slideGen != gen || m.slideFGKey != fgKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia {
 		var fgTop int
 		var fgPort image.Rectangle
@@ -499,7 +500,7 @@ func slideStaticFGPressSig(s scene, r *renderer) string {
 		return "|P:call"
 	}
 	if s.strip && at.In(r.stripRect()) {
-		back, play, next, closeX := r.stripButtons()
+		back, play, next, closeX := r.stripButtons(s.libraryWord != "")
 		reach := -r.s(pressReach)
 		switch {
 		case at.In(back.Inset(reach)):
@@ -510,7 +511,7 @@ func slideStaticFGPressSig(s scene, r *renderer) string {
 			return "|P:st:next"
 		case s.libraryWord != "" && at.In(r.stripLibrary().Inset(reach)):
 			return "|P:st:lib"
-		case at.In(r.stripVolume(s.libraryWord != "").Inset(reach)):
+		case at.In(r.stripVolume().Inset(reach)):
 			return "|P:st:vol"
 		case at.In(closeX.Inset(reach)):
 			return "|P:st:close"
@@ -571,6 +572,10 @@ func slideStaticClockPressRect(s scene, r *renderer) image.Rectangle {
 // opening the Drawer freezes t0+(weather)+t1 directly into t3 -> Kawase blur (<1 ms) and clock
 // taps highlight via zero-upload GPU SDF quads.
 func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, bool) {
+	if s.photoWordsShort > 0 {
+		d.gpuUI.clearLastLive("slide_static")
+		return 0, false
+	}
 	if (s.slideshow == nil && s.slideshowScreensaver == nil) || s.phase != "idle" ||
 		s.nowPlaying || s.photoHide != nil || s.showDrawer || s.showSheet || s.showDash ||
 		s.showWeather || s.showCalendar || s.showDeck || s.showCamera || s.showAlert ||
@@ -658,6 +663,10 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 	fgKey := fmt.Sprintf("%s|art:%d", fgKeyBase, artGen)
 
 	m := &d.gpuUI.media
+	if s.strip && m.slideFGMarqueeKey == fgKeyBase {
+		d.gpuUI.clearLastLive("slide_static")
+		return 0, false
+	}
 	if d.gpuUI.texOwner[fxTexOverlay] == fxOwnerMedia {
 		// Release the 4 MB crossfade t2 slot once settled onto t0/t1.
 		d.gpuUI.releaseOwned(d.dev, fxTexOverlay, fxOwnerMedia)
@@ -722,6 +731,7 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 	}
 	if !fgHot {
 		var fgTop int
+		var hasMarquee bool
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotStrip, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			clear(dst.Pix)
 			fgScene := s
@@ -734,6 +744,7 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 				r.transparentGround = true
 				r.skipArtWeather = artBehind
 				r.draw(fgScene)
+				hasMarquee = r.marq.next > 0
 				m.slideFGHits = r.captureClockHits()
 				m.slideFGPort = m.slideFGHits.portalPill
 				fgTop = brightestRGBAFast(dst)
@@ -745,6 +756,15 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 			slog.Warn("gpu ui: static slideshow fg upload failed", "err", err)
 			return 0, false
 		}
+		if hasMarquee {
+			unpinBG()
+			m.slideFGMarqueeKey = fgKeyBase
+			m.slideFGKey = ""
+			m.slideFGRev = 0
+			d.gpuUI.clearLastLive("slide_static")
+			return 0, false
+		}
+		m.slideFGMarqueeKey = ""
 		m.slideFGKey = fgKey
 		m.slideFGKeyBase = fgKeyBase
 		m.slideFGUsedOver = r.over.shaped == cur
