@@ -63,6 +63,7 @@ type gpuPagesState struct {
 	npAtlasH     int
 	npSeekZone   seekZone
 	npHasSeek    bool
+	npMarqueeGen uint64
 	npMarqueeKey string
 
 	// Cloudy weather forecast (fxCloudy) cached background (t0), drifting cloud sprite (t4),
@@ -88,7 +89,7 @@ func (g *gpuUIState) resetPages(dev interface{ ReleaseFXTexture(uint32) }) {
 	pg.deckZones, pg.deckClose, pg.deckPill = nil, image.Rectangle{}, image.Rectangle{}
 	pg.deckTransLive, pg.deckPressActive = false, false
 	pg.npBarRect, pg.npAtlas, pg.npAtlasGen, pg.npAtlasKey = image.Rectangle{}, nil, 0, ""
-	pg.npTextFace, pg.npAtlasW, pg.npAtlasH, pg.npHasSeek, pg.npMarqueeKey = nil, 0, 0, false, ""
+	pg.npTextFace, pg.npAtlasW, pg.npAtlasH, pg.npHasSeek = nil, 0, 0, false
 	pg.cloudyRect, pg.cloudyW, pg.cloudyH = image.Rectangle{}, 0, 0
 	if dev != nil {
 		g.releaseOwned(dev, fxSlotPage, fxOwnerPages)
@@ -613,6 +614,7 @@ func nowPlayingPageKey(s scene, r *renderer, includePress bool) string {
 	h.bool(s.paused)
 	h.bool(s.faved)
 	h.bool(s.noStar)
+	h.bool(s.appsPop)
 	h.bool(s.queue)
 	h.bool(s.spoken)
 	h.str(s.libraryWord)
@@ -687,7 +689,7 @@ func (d *Display) tryGPUNowPlaying(s scene, now time.Time) (time.Duration, bool)
 	key := nowPlayingPageKey(s, r, true)
 	keyNoPress := nowPlayingPageKey(s, r, false)
 	pg := &d.gpuUI.pages
-	if pg.npMarqueeKey == keyNoPress {
+	if pg.npMarqueeGen == gen && pg.npMarqueeKey == keyNoPress {
 		d.gpuUI.clearLastLive("nowplaying")
 		return 0, false
 	}
@@ -738,12 +740,14 @@ func (d *Display) tryGPUNowPlaying(s scene, now time.Time) (time.Duration, bool)
 			return 0, false
 		}
 		if hasMarquee {
-			pg.npMarqueeKey = keyNoPress
+			pg.npMarqueeGen, pg.npMarqueeKey = gen, keyNoPress
 			pg.kind = ""
+			r.marq.next = 0
 			d.gpuUI.clearLastLive("nowplaying")
 			return 0, false
 		}
-		pg.npMarqueeKey = ""
+		pg.npMarqueeGen, pg.npMarqueeKey = 0, ""
+		r.marq.next = 0
 		pg.kind, pg.gen, pg.key, pg.keyNoPress, pg.top = "nowplaying", gen, key, keyNoPress, ptop
 	}
 

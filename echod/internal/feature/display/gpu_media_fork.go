@@ -74,6 +74,7 @@ type gpuMediaState struct {
 	slideCurArt          uint64
 	slideFGKey           string
 	slideFGKeyBase       string
+	slideFGMarqueeGen    uint64
 	slideFGMarqueeKey    string
 	slideFGArtGen        uint64
 	slideFGUsedOver      bool
@@ -93,11 +94,13 @@ type gpuMediaState struct {
 	slideStaticPerMinute bool
 
 	// Screensaver weather-art cache
-	saverGen       uint64
-	saverKey       string
-	saverBaseOK    bool
-	saverCanvasSeq uint64
-	saverTop       int
+	saverGen        uint64
+	saverKey        string
+	saverMarqueeGen uint64
+	saverMarqueeKey string
+	saverBaseOK     bool
+	saverCanvasSeq  uint64
+	saverTop        int
 
 	// Radar loop cache (overlays & scaled frames painted directly into hole-punched/warm memfds)
 	radarProgTried uint64
@@ -166,7 +169,7 @@ func (g *gpuUIState) ensureRadarProgram(dev interface {
 }
 
 func (m *gpuMediaState) clearSlideFG() {
-	m.slideFGKey, m.slideFGKeyBase, m.slideFGMarqueeKey, m.slideFGArtGen, m.slideFGUsedOver, m.slideFGRev = "", "", "", 0, false, 0
+	m.slideFGKey, m.slideFGKeyBase, m.slideFGArtGen, m.slideFGUsedOver, m.slideFGRev = "", "", 0, false, 0
 	m.slideFGHits = clockPageHits{}
 	m.slideFGPort = image.Rectangle{}
 	m.slideFGTop = 0
@@ -303,7 +306,10 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 			origDst := r.dst
 			r.dst = dst
 			r.transparentGround = true
+			r.wordsFade = wordsFade{}
 			r.draw(fgScene)
+			r.wordsFade = wordsFade{}
+			r.marq.next = 0
 			r.transparentGround = false
 			fgPort = r.portalPillAt()
 			fgTop = brightestRGBAFast(dst)
@@ -656,14 +662,14 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 		fgCountdown = int(min(max(s.saverDone, 0), 1)*200 + 0.5)
 	}
 	fgPressSig := slideStaticFGPressSig(s, r)
-	fgKeyBase := fmt.Sprintf("slst|%v|%p|%s|%v|%v|%v|%v|%s|%v|%d|%v|%v|%v%s",
+	fgKeyBase := fmt.Sprintf("slst|%v|%p|%s|%v|%v|%v|%v|%s|%v|%d|%v|%v|%v|%v%s",
 		artBehind, cur, ckeyNoArt, s.slideshowOverlay, s.slideshowClockAt, s.saverWeather,
 		s.slideshowCaptions, s.slideshowCollageTitle, s.saverCountdown, fgCountdown,
-		s.callButton, s.strip, r.lookKey(), fgPressSig)
+		s.callButton, s.strip, s.appsPop, r.lookKey(), fgPressSig)
 	fgKey := fmt.Sprintf("%s|art:%d", fgKeyBase, artGen)
 
 	m := &d.gpuUI.media
-	if s.strip && m.slideFGMarqueeKey == fgKeyBase {
+	if s.strip && m.slideFGMarqueeGen == gen && m.slideFGMarqueeKey == fgKeyBase {
 		d.gpuUI.clearLastLive("slide_static")
 		return 0, false
 	}
@@ -743,8 +749,11 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 			r.paintInto(dst, fgScene.press, true, func() {
 				r.transparentGround = true
 				r.skipArtWeather = artBehind
+				r.wordsFade = wordsFade{}
 				r.draw(fgScene)
+				r.wordsFade = wordsFade{}
 				hasMarquee = r.marq.next > 0
+				r.marq.next = 0
 				m.slideFGHits = r.captureClockHits()
 				m.slideFGPort = m.slideFGHits.portalPill
 				fgTop = brightestRGBAFast(dst)
@@ -758,13 +767,13 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 		}
 		if hasMarquee {
 			unpinBG()
-			m.slideFGMarqueeKey = fgKeyBase
+			m.slideFGMarqueeGen, m.slideFGMarqueeKey = gen, fgKeyBase
 			m.slideFGKey = ""
 			m.slideFGRev = 0
 			d.gpuUI.clearLastLive("slide_static")
 			return 0, false
 		}
-		m.slideFGMarqueeKey = ""
+		m.slideFGMarqueeGen, m.slideFGMarqueeKey = 0, ""
 		m.slideFGKey = fgKey
 		m.slideFGKeyBase = fgKeyBase
 		m.slideFGUsedOver = r.over.shaped == cur
@@ -929,7 +938,7 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 // tryGPUScreensaverWeatherFX runs 30 fps GPU rain/snow/storm/glass-droplets over the weather-art
 // screensaver using the existing fxProgPassthrough + fxProgWeatherItems shaders.
 func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Duration, bool) {
-	if s.slideshowScreensaver == nil || !gpuWeatherForecastSupported(s.artFx) || s.press.on ||
+	if s.slideshowScreensaver == nil || s.photoWordsShort > 0 || !gpuWeatherForecastSupported(s.artFx) || s.press.on ||
 		s.showDrawer || s.showSheet || s.showDash || s.showWeather || s.showCalendar ||
 		s.showDeck || s.showCamera || s.showAlert || s.showCast || s.showRadar || s.eq != nil ||
 		s.addonPage != nil || s.custom.name != "" || gpuBaseBlocked(s) {
@@ -951,11 +960,17 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 	if s.saverCountdown {
 		countdownBucket = int(min(max(s.saverDone, 0), 1)*200 + 0.5)
 	}
-	saverKey := fmt.Sprintf("svwx|%p|%d|%v|%v|%v|%s|%v|%v|%v|%s|%v|%v|%v|%d|%v|%s|%p|%v|%s|%v|%v|%dx%d",
+	saverKey := fmt.Sprintf("svwx|%p|%d|%v|%v|%v|%s|%v|%v|%v|%s|%v|%v|%v|%d|%v|%v|%v|%v|%v|%s|%s|%s|%s|%s|%s|%p|%v|%s|%v|%v|%dx%d",
 		s.slideshowScreensaver, artGen, keyScene.now.Unix(), s.slideshowOverlay, s.slideshowClockAt,
 		s.slideshowCollageTitle, s.saverWeather, s.weather.Temp, s.weather.Condition,
 		s.linkDown, s.muted, s.addonListening, s.saverCountdown, countdownBucket,
-		s.slideshowCaptions, sk, skinPackOf(sk), r.faceKey(), screenLang(), walnut, cream, r.w, r.h)
+		s.slideshowCaptions, s.strip, s.appsPop, s.playing, s.paused,
+		s.radio.Title, s.radio.Artist, s.radio.Now, s.radio.Chosen, s.libraryWord,
+		sk, skinPackOf(sk), r.faceKey(), screenLang(), walnut, cream, r.w, r.h)
+	if s.strip && m.saverMarqueeGen == gen && m.saverMarqueeKey == saverKey {
+		m.saverBaseOK = false
+		return 0, false
+	}
 
 	skipCanvas := m.saverGen == gen && m.saverBaseOK && m.saverKey == saverKey &&
 		d.dev.CanvasSeq() == m.saverCanvasSeq
@@ -963,6 +978,14 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 		r.skipArtWeather = true
 		r.draw(s)
 		r.skipArtWeather = false
+		hasMarquee := r.marq.next > 0
+		r.marq.next = 0
+		if hasMarquee {
+			m.saverMarqueeGen, m.saverMarqueeKey = gen, saverKey
+			m.saverBaseOK = false
+			return 0, false
+		}
+		m.saverMarqueeGen, m.saverMarqueeKey = 0, ""
 		m.saverTop = max(brightestRGBAFast(r.dst), weatherParticleTop(s.artFx))
 	}
 

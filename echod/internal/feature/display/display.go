@@ -4303,6 +4303,8 @@ func (d *Display) frame() (next time.Duration) {
 		}
 	}
 	if next, ok := d.tryGPUUI(s, now); ok {
+		d.picWholeAt, d.wordsWholeAt = 0, 0
+		d.r.marq.next = 0
 		d.gpuUI.profRecordGPU(now, time.Since(began), "", s, d.dev)
 		return next
 	}

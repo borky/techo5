@@ -727,6 +727,7 @@ func gpuSpotSheetBlocked(s roundScene) bool {
 func gpuSpotDashBlocked(s roundScene) bool {
 	return !s.showDash || s.dashMode != config.DashboardDrawn || len(s.drawn.Rooms) > 0 ||
 		(s.drawn.Weather() && s.picFx != fxNone) ||
+		dashHasFadePicture(s.drawn) ||
 		s.dashAdjust.entity != "" ||
 		s.sheetOpen || s.menuOpen || s.press.on || s.phase != "idle" || s.cue != "" || s.longer.up() ||
 		s.muted || s.cameraLive || s.listening || s.addonListening || s.showCamera ||

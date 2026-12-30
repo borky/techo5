@@ -88,8 +88,10 @@ moves from "Waiting to go upstream" to "Merged upstream".
   back on fades from nothing stale. Run-ending and engine-change callers restart the suppressor
   alongside `resetStats`. Upstream's new near-voice levels for the Echo Dot 2 (#948) apply to the
   call's voice check. The check measures the filter's output before suppression or a fade, so it
-  stays in time with the microphone and reference. When a call uses WebRTC the suppressor is
-  bypassed.
+  stays in time with the microphone and reference. Upstream's `louder` guard (`louder.fix`) also
+  runs on the filter output before the suppressor's 40 ms overlap-add delay so it compares
+  time-aligned frames and lets pass-through audio survive with unity gain. When a call uses WebRTC
+  the suppressor is bypassed.
 
 ## Fork-only features
 
@@ -431,7 +433,9 @@ files it touches, so it can be carried across upstream updates.
     Kawase Glass frost and slot-revision-verified `t3`/`t8` freeze/blur), `gpu_overlay_fork.go`,
     `gpu_media_fork.go` (100% weather FX + unified layer `slide_static` photo clock/screensaver
     with zero-upload clock-target SDF press, single-pass `copyWashBrightest` wash, `shapesFresh`
-    Weather Art `t1` reuse with `FXTexRevs` guards, and `slideStaticDrawerKey` Drawer stability),
+    Weather Art `t1` reuse with `FXTexRevs` guards, and `slideStaticDrawerKey` Drawer stability,
+    yielding cleanly to CPU when upstream's marquee (`#1313`), slideshow caption fade-in, or
+    explicit `techo5_fade` picture crossfade is active),
     `gpu_picker_fork.go` (100% GPU
     Settings & Drawer pickers for both `<= 18` multi-column and `> 18` scrollable lists over
     dimmed `t3` freeze keeping Settings `t0`/`t1` and Drawer `t4`/`t5`/`t8` hot), `gpu_camera_fork.go`

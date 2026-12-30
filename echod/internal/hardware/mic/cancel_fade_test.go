@@ -287,3 +287,70 @@ func TestSuppressorTurnedOnAndOffAsARunEndsDoesNotFadeFromZeros(t *testing.T) {
 		t.Errorf("the run's last block starts at %d and the microphone at %d: faded from nothing", out[0], mic[0])
 	}
 }
+
+// When the filter makes audio louder than the microphone while the residual suppressor is on,
+// louder.fix runs on the time-aligned filter output before the suppressor: the pass-through mic
+// signal survives at near-unity gain (40 ms late) without amplification or false attenuation, and
+// turning the suppressor off mid-run still fades cleanly.
+func TestLouderGuardRunsBeforeSuppressor(t *testing.T) {
+	r := newChimeRoom(t, false, 6)
+	src := &Source{cancel: r.c}
+	src.SetSuppressing(true)
+	// Converge on a loud echo path, then shrink the path by 30 dB and freeze adaptation so the
+	// filter's wrong prediction makes its raw output much louder than the microphone.
+	r.play(speechLikeFarEnd(6*Rate, -25, 6*Rate, 11), nil)
+	r.quiet(time.Second)
+	for k := range r.path {
+		r.path[k] *= 0.03
+	}
+	r.c.adapting.Store(false)
+
+	// Feed a quiet steady 300 Hz mic tone over loud far-end playback so the mismatched filter's
+	// wrong echo prediction is much louder than the microphone (triggering louder.fix), and let
+	// the suppressor settle past its 40 ms overlap-add delay to measure steady-state RMS.
+	far := speechLikeFarEnd(2*Rate, -15, 2*Rate, 99)
+	mic := make([]int16, FrameSamples)
+	for i := range mic {
+		mic[i] = int16(300 * math.Sin(2*math.Pi*300*float64(i)/Rate))
+	}
+	micRMS := math.Sqrt(meanSquare(mic))
+	frameBytes := Channels * Bits / 8
+	raw := make([]byte, FrameSamples*frameBytes)
+	var tailSum float64
+	var tailN int
+	totalFrames := len(far) / FrameSamples
+	for f := 0; f < totalFrames; f++ {
+		seg := far[f*FrameSamples : (f+1)*FrameSamples]
+		clear(raw)
+		for i := range FrameSamples {
+			putS24LE3(raw[i*frameBytes+RefFirst*3:], int32(seg[i])<<8)
+		}
+		in := make([]int16, FrameSamples)
+		copy(in, mic)
+		out := r.c.apply(raw, in)
+		if out == nil {
+			t.Fatalf("frame %d: expected canceled output while far-end plays", f)
+		}
+		if f >= totalFrames-10 && f < totalFrames-1 {
+			tailSum += math.Sqrt(meanSquare(out))
+			tailN++
+		}
+		if f == totalFrames-2 {
+			src.SetSuppressing(false)
+			if !r.c.stopping {
+				t.Fatal("turning suppressor off during louder pass-through did not arm stopping fade")
+			}
+		}
+	}
+	if r.c.louder.frames == 0 {
+		t.Fatal("louder guard did not trigger on degraded filter")
+	}
+	if r.c.stopping {
+		t.Fatal("stopping fade did not complete on the next frame")
+	}
+	gotRMS := tailSum / float64(tailN)
+	ratio := gotRMS / micRMS
+	if ratio < 0.75 || ratio > 1.25 {
+		t.Errorf("steady-state RMS ratio = %.2f (got %.1f, mic %.1f), want near unity (~1.0)", ratio, gotRMS, micRMS)
+	}
+}

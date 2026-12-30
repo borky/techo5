@@ -966,17 +966,6 @@ func (f *fnv64) dashPicture(p dashboard.Picture) {
 	}
 }
 
-func dashHasFadePicture(v dashboard.Drawn) bool {
-	for _, sec := range v.Sections {
-		for _, b := range sec.Blocks {
-			if b.Picture != nil && b.Picture.Fade != 0 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // hashDashTile hashes ONLY the dashboard sections whose vertical extent (plus shadow margin)
 // intersects tile tileK, so a sensor update or slider drag in one room never dirties unrelated ring tiles.
 func hashDashTile(sections []dashboard.Section, secTops, secBottoms, secCols []int, tileK, tileH, shadowMargin int, adj dashAdjusting) uint64 {

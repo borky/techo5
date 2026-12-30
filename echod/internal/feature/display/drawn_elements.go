@@ -129,6 +129,23 @@ func (r *paint) wholePicture(frame image.Rectangle, p dashboard.Picture, pal das
 	r.zone(tiles, pic, dashboard.Tile{Tap: p.Tap})
 }
 
+// dashHasFadePicture reports whether any single or gallery picture card on v asks for techo5_fade.
+func dashHasFadePicture(v dashboard.Drawn) bool {
+	for _, sec := range v.Sections {
+		for _, b := range sec.Blocks {
+			if b.Picture != nil && b.Picture.Fade != 0 {
+				return true
+			}
+			for _, p := range b.Pictures {
+				if p.Fade != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // gpuWeatherPic records a weather-enabled picture's content-space box during dashVisMode=1
 // measurement so the GPU dashboard compositor can clip weather particles and overlays to it.
 type gpuWeatherPic struct {
