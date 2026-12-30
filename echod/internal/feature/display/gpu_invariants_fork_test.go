@@ -3,6 +3,7 @@
 package display
 
 import (
+	"fmt"
 	"image"
 	"image/color"
 	"os"
@@ -12,10 +13,14 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/boards"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/ytapp"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/dashdoc"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
 
 // TestRendererHitFieldsClassified is a merge tripwire: every image.Rectangle or zone slice field
@@ -855,5 +860,369 @@ func runGPUWarmEqualsColdInvariants(t *testing.T, dw, dh int) {
 	}
 	if sumRev == 0 {
 		t.Fatal("expected non-zero FXTexRevs after GPU presentations")
+	}
+}
+
+// TestCopyWashBrightestParity verifies that the 1-pass streaming copyWashBrightest helper is
+// bit-for-bit identical to copyRectRows + washOver + brightestRGBAFast across all wash alpha modes
+// and non-zero source rect origins.
+func TestCopyWashBrightestParity(t *testing.T) {
+	const w, h = 64, 48
+	full := image.NewRGBA(image.Rect(0, 0, w+8, h+8))
+	for y := 0; y < h+8; y++ {
+		for x := 0; x < w+8; x++ {
+			full.SetRGBA(x, y, color.RGBA{
+				R: uint8((x*17 + y*3) & 0xff),
+				G: uint8((x*5 + y*29) & 0xff),
+				B: uint8((x*11 + y*13) & 0xff),
+				A: 255,
+			})
+		}
+	}
+	subSrc := full.SubImage(image.Rect(4, 3, 4+w, 3+h)).(*image.RGBA)
+	cases := []struct {
+		name string
+		src  *image.RGBA
+		wash color.Color
+	}{
+		{"nil_wash", full.SubImage(image.Rect(0, 0, w, h)).(*image.RGBA), nil},
+		{"zero_alpha", full.SubImage(image.Rect(0, 0, w, h)).(*image.RGBA), color.NRGBA{20, 30, 40, 0}},
+		{"walnut_slideshow_wash", full.SubImage(image.Rect(0, 0, w, h)).(*image.RGBA), washOf(walnut, slideshowWash)},
+		{"cream_slideshow_wash", full.SubImage(image.Rect(0, 0, w, h)).(*image.RGBA), washOf(cream, slideshowWash)},
+		{"opaque_wash", full.SubImage(image.Rect(0, 0, w, h)).(*image.RGBA), color.NRGBA{12, 34, 56, 255}},
+		{"nonzero_origin_wash", subSrc, washOf(walnut, slideshowWash)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := image.NewRGBA(image.Rect(0, 0, w, h))
+			for y := 0; y < h; y++ {
+				for x := 0; x < w; x++ {
+					ref.SetRGBA(x, y, tc.src.RGBAAt(tc.src.Rect.Min.X+x, tc.src.Rect.Min.Y+y))
+				}
+			}
+			if tc.wash != nil {
+				washOver(ref, ref.Rect, tc.wash)
+			}
+			refTop := brightestRGBAFast(ref)
+
+			got := image.NewRGBA(image.Rect(0, 0, w, h))
+			gotTop := copyWashBrightest(got, tc.src, tc.wash)
+			if gotTop != refTop {
+				t.Fatalf("brightest = %d, want %d", gotTop, refTop)
+			}
+			for i := range ref.Pix {
+				if got.Pix[i] != ref.Pix[i] {
+					t.Fatalf("pixel byte %d = %d, want %d", i, got.Pix[i], ref.Pix[i])
+				}
+			}
+		})
+	}
+}
+
+// TestGPUShow8PostBenchmarkThreeFixes verifies the 3 follow-up fixes from the live Show 8 GPU
+// benchmark on real Mesa llvmpipe at both Show 5 (960x480) and Show 8 (1280x800):
+//  1. Local Board tile tap pulse keeps a pulse-free lastLive receipt so immediately opening
+//     climate_sheet or Drawer stays 100% GPU (0 CPU fallbacks, 0 baked pulse pixels in t3/t8).
+//  2. Drawer open over Weather Art stays 100% GPU across 10 s artGen cloud ticks (invalidating
+//     cleanly when weather.Condition changes).
+//  3. Weather Art 10 s ticks skip bit-for-bit identical t1 clock repaints during readable.go's
+//     shapesFresh window (0 bytes uploaded for t1 on ticks +1/+2, refreshing on +3) and recover
+//     cleanly from direct t0/t1 eviction.
+func TestGPUShow8PostBenchmarkThreeFixes(t *testing.T) {
+	for _, panel := range []struct {
+		name   string
+		dw, dh int
+	}{
+		{"show5", 960, 480},
+		{"show8", 1280, 800},
+	} {
+		t.Run(panel.name, func(t *testing.T) {
+			runGPUShow8PostBenchmarkThreeFixes(t, panel.dw, panel.dh)
+		})
+	}
+}
+
+func runGPUShow8PostBenchmarkThreeFixes(t *testing.T, dw, dh int) {
+	useConfig(t, "")
+	d, fbPath := startTestGPULLVMPipe(t, dw, dh)
+	now := time.Date(2026, 6, 15, 11, 15, 0, 0, time.UTC)
+
+	readFB := func() []byte {
+		d.dev.Settle()
+		b, err := os.ReadFile(fbPath)
+		if err != nil {
+			t.Fatalf("read fb: %v", err)
+		}
+		return b
+	}
+
+	// --- Fix #1: Local Board tap pulse keeps pulse-free lastLive -> climate_sheet & Drawer 100% GPU ---
+	catalog := []dashdoc.CatalogEntity{
+		{EntityID: "weather.home", Domain: "weather", State: "sunny", FriendlyName: "Home", Attributes: map[string]any{"temperature": 21.0}},
+		{EntityID: "light.kitchen", Domain: "light", State: "on", FriendlyName: "Kitchen", AreaName: "Kitchen", Attributes: map[string]any{"brightness": 200.0}},
+		{EntityID: "climate.living", Domain: "climate", State: "heat", FriendlyName: "Living", AreaName: "Living", Attributes: map[string]any{"current_temperature": 20.0, "temperature": 22.0}},
+	}
+	boards.Get().EntitiesStore().Update(hass.LiveEntity{ID: "light.kitchen", State: "on", Attrs: map[string]any{"brightness": 200.0}})
+	doc, err := dashdoc.FillTemplate(dashdoc.BuiltinTemplates()[1], catalog, dashdoc.FillOptions{Title: "Pulse Test", Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scBoard := scene{
+		now:      now,
+		phase:    "idle",
+		showDash: true,
+		dashMode: config.DashboardDrawn,
+		drawn: dashboard.Drawn{
+			Local:   &dashboard.LocalBoard{Doc: doc, ViewPath: "overview"},
+			Version: 1,
+		},
+	}
+	if _, ok := d.tryGPUUI(scBoard, now); !ok || d.gpuUI.prof.lastPath != "dash" {
+		t.Fatalf("Fix #1: cold Local Board failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	calmSet0Len := len(d.gpuUI.lastLive.frame.set0Quads)
+	// Capture calm climate_sheet reference over settled Local Board.
+	scClim := scBoard
+	scClim.dashClimate = &climateView{
+		now: dashboard.ClimateNow{
+			Entity: "climate.living", Name: "Living", State: "heat",
+			HasCurrent: true, Current: 20, HasTarget: true, Target: 22,
+			Modes: []string{"off", "heat"},
+		},
+	}
+	if _, ok := d.tryGPUUI(scClim, now.Add(16*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "controls" {
+		t.Fatalf("Fix #1: calm climate_sheet failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	fbCalmClim := readFB()
+
+	// Find a tappable board tile and trigger a live Set 0 tap pulse on the Local Board.
+	d.r.zmu.Lock()
+	var tapPt image.Point
+	for _, tile := range d.r.dashTiles {
+		if !tile.r.Empty() {
+			tapPt = image.Pt((tile.r.Min.X+tile.r.Max.X)/2, (tile.r.Min.Y+tile.r.Max.Y)/2)
+			break
+		}
+	}
+	d.r.zmu.Unlock()
+	if tapPt == (image.Point{}) {
+		t.Fatal("Fix #1: no tappable board tile found")
+	}
+	scBoardPress := scBoard
+	scBoardPress.press = pressView{on: true, at: tapPt}
+	if _, ok := d.tryGPUUI(scBoardPress, now.Add(40*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "dash" {
+		t.Fatalf("Fix #1: pressed Local Board failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if !d.gpuUI.lastLive.valid || d.gpuUI.lastLive.source != "board" {
+		t.Fatalf("Fix #1: tap pulse cleared board lastLive (valid=%v source=%q)", d.gpuUI.lastLive.valid, d.gpuUI.lastLive.source)
+	}
+	if len(d.gpuUI.lastLive.frame.set0Quads) != calmSet0Len {
+		t.Fatalf("Fix #1: board lastLive baked tap pulse quad (len=%d, want calm=%d)", len(d.gpuUI.lastLive.frame.set0Quads), calmSet0Len)
+	}
+	// Immediately open climate_sheet while pulse was just active: MUST stay GPU and match calm control!
+	if _, ok := d.tryGPUUI(scClim, now.Add(56*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "controls" {
+		t.Fatalf("Fix #1: climate_sheet after Local Board tap pulse fell back to CPU: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if diff := countChangedBytes(fbCalmClim, readFB()); diff != 0 {
+		t.Fatalf("Fix #1: climate_sheet after tap pulse differed by %d pixels from calm reference (baked pulse?)", diff)
+	}
+	// Immediately open Drawer after a Local Board tap pulse: MUST stay GPU with t3 freeze (0 r.under)!
+	d.r.under.gen, d.r.under.pix = 0, nil
+	if _, ok := d.tryGPUUI(scBoardPress, now.Add(80*time.Millisecond)); !ok {
+		t.Fatal("Fix #1: second pressed Local Board frame failed")
+	}
+	scBoardDrw := scBoard
+	scBoardDrw.showDrawer = true
+	if _, ok := d.tryGPUUI(scBoardDrw, now.Add(96*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "drawer" {
+		t.Fatalf("Fix #1: Drawer after Local Board tap pulse fell back to CPU: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if !d.gpuUI.drawerUsedFreeze || d.r.under.gen != 0 {
+		t.Fatalf("Fix #1: Drawer after board tap pulse did not use GPU freeze (usedFreeze=%v underGen=%d)", d.gpuUI.drawerUsedFreeze, d.r.under.gen)
+	}
+	d.gpuUI.resetDrawer(d.dev)
+	d.gpuUI.drawerWasOpen = false
+
+	// --- Fix #2 & #3: Weather Art 10 s artGen ticks (Drawer stability + t1 shapesFresh skip) ---
+	artImg := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	paintArt := func(shift uint8) {
+		for y := 0; y < dh; y++ {
+			for x := 0; x < dw; x++ {
+				artImg.SetRGBA(x, y, color.RGBA{
+					R: uint8(45 + (x*90/dw+int(shift))%120),
+					G: uint8(95 + (y*90/dh)%100),
+					B: uint8(175),
+					A: 255,
+				})
+			}
+		}
+	}
+	paintArt(0)
+	arts.mu.Lock()
+	origArtFrame, origArtGen := arts.frame, arts.gen
+	arts.frame, arts.gen = artImg, 200
+	arts.mu.Unlock()
+	t.Cleanup(func() {
+		arts.mu.Lock()
+		arts.frame, arts.gen = origArtFrame, origArtGen
+		arts.mu.Unlock()
+	})
+
+	tArt := now.Add(2 * time.Minute)
+	sArt := scene{
+		now:       tArt,
+		phase:     "idle",
+		slideshow: artImg,
+		weather:   home.Weather{Condition: "sunny", Temp: "72°"},
+	}
+	// Cold Weather Art frame at artGen=200 (uploads t0 + t1).
+	if _, ok := d.tryGPUUI(sArt, tArt); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("Fix #3: cold Weather Art frame failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	panelBytes := uint64(dw * dh * 4)
+
+	// Tick artGen 200 -> 201 (< shapesFresh): ONLY t0 uploads (~1x panel), t1 skips repaint (0 B)!
+	paintArt(2)
+	arts.mu.Lock()
+	arts.gen = 201
+	arts.mu.Unlock()
+	sArt1 := sArt
+	sArt1.now = tArt.Add(10 * time.Second)
+	m0, _ := d.dev.GPUMetrics()
+	if _, ok := d.tryGPUUI(sArt1, sArt1.now); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("Fix #3: Weather Art tick +1 failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	m1, _ := d.dev.GPUMetrics()
+	upTick1 := m1.UploadBytes - m0.UploadBytes
+	if upTick1 == 0 || upTick1 > panelBytes+65536 {
+		t.Fatalf("Fix #3: Weather Art tick +1 uploaded %d bytes, want ~1x panel (%d B, t0 only, 0 B for t1)", upTick1, panelBytes)
+	}
+
+	// Tick artGen 201 -> 202 (< shapesFresh): still t0 only!
+	paintArt(4)
+	arts.mu.Lock()
+	arts.gen = 202
+	arts.mu.Unlock()
+	sArt2 := sArt
+	sArt2.now = tArt.Add(20 * time.Second)
+	m2, _ := d.dev.GPUMetrics()
+	if _, ok := d.tryGPUUI(sArt2, sArt2.now); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("Fix #3: Weather Art tick +2 failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	m3, _ := d.dev.GPUMetrics()
+	upTick2 := m3.UploadBytes - m2.UploadBytes
+	if upTick2 == 0 || upTick2 > panelBytes+65536 {
+		t.Fatalf("Fix #3: Weather Art tick +2 uploaded %d bytes, want ~1x panel (%d B, t0 only)", upTick2, panelBytes)
+	}
+
+	// Tick artGen 202 -> 203 (== 200 + shapesFresh): t1 refreshes cleanly (~2x panel)!
+	paintArt(6)
+	arts.mu.Lock()
+	arts.gen = 203
+	arts.mu.Unlock()
+	sArt3 := sArt
+	sArt3.now = tArt.Add(30 * time.Second)
+	m4, _ := d.dev.GPUMetrics()
+	if _, ok := d.tryGPUUI(sArt3, sArt3.now); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("Fix #3: Weather Art tick +3 failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	m5, _ := d.dev.GPUMetrics()
+	upTick3 := m5.UploadBytes - m4.UploadBytes
+	if upTick3 < 2*panelBytes {
+		t.Fatalf("Fix #3: Weather Art tick +3 (shapesFresh boundary) uploaded %d bytes, want >= 2x panel (%d B)", upTick3, 2*panelBytes)
+	}
+
+	// Astra MF1: When r.over.shapes is full (len == shapesKept), readable.go would reset its shape
+	// cache on the next artGen tick; GPU MUST repaint t1 rather than skipping it!
+	for i := len(d.r.over.shapes); i < shapesKept; i++ {
+		d.r.over.shapes[fmt.Sprintf("synthetic-fill-%d", i)] = &patchShape{}
+	}
+	paintArt(7)
+	arts.mu.Lock()
+	arts.gen = 204
+	arts.mu.Unlock()
+	sArt4 := sArt
+	sArt4.now = tArt.Add(40 * time.Second)
+	mFull0, _ := d.dev.GPUMetrics()
+	if _, ok := d.tryGPUUI(sArt4, sArt4.now); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("Astra MF1: full-shapes Weather Art tick failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	mFull1, _ := d.dev.GPUMetrics()
+	if upFull := mFull1.UploadBytes - mFull0.UploadBytes; upFull < 2*panelBytes {
+		t.Fatalf("Astra MF1: full shape cache skipped t1 repaint (uploaded %d B, want >= %d B)", upFull, 2*panelBytes)
+	}
+
+	// Direct t0 + t1 eviction recovery on slide_static: 0 pixel diff!
+	fbArtRef := readFB()
+	d.dev.ReleaseFXTexture(fxSlotPage)
+	d.dev.ReleaseFXTexture(fxSlotStrip)
+	if _, ok := d.tryGPUUI(sArt4, tArt.Add(41*time.Second)); !ok || d.gpuUI.prof.lastPath != "slide_static" {
+		t.Fatalf("Fix #3: slide_static recovery after direct t0+t1 eviction failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if diff := countChangedBytes(fbArtRef, readFB()); diff != 0 {
+		t.Fatalf("Fix #3: slide_static recovery after direct t0+t1 eviction differed by %d pixels, want 0", diff)
+	}
+
+	// Fix #2: Open Drawer over Weather Art -> artGen ticks 204 -> 205 while Drawer is open ->
+	// Drawer stays 100% GPU with 0 pixel drift, Drawer picker stays GPU, closing rejects stale
+	// drawer_close (Astra MF2), and minute rollover invalidates the open Drawer (Astra MF3)!
+	d.r.under.gen, d.r.under.pix = 0, nil
+	sArtDrw := sArt4
+	sArtDrw.now = tArt.Add(42 * time.Second)
+	sArtDrw.showDrawer = true
+	if _, ok := d.tryGPUUI(sArtDrw, sArtDrw.now); !ok || d.gpuUI.prof.lastPath != "drawer" {
+		t.Fatalf("Fix #2: open Drawer over Weather Art failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if _, ok := d.tryGPUUI(sArtDrw, sArtDrw.now.Add(240*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "drawer" {
+		t.Fatalf("Fix #2: settle Drawer over Weather Art failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	fbArtDrw := readFB()
+	paintArt(8)
+	arts.mu.Lock()
+	arts.gen = 205
+	arts.mu.Unlock()
+	sArtDrwTick := sArtDrw
+	sArtDrwTick.now = tArt.Add(52 * time.Second)
+	if _, ok := d.tryGPUUI(sArtDrwTick, sArtDrwTick.now); !ok || d.gpuUI.prof.lastPath != "drawer" {
+		t.Fatalf("Fix #2: Drawer fell back to CPU on Weather Art 10 s artGen tick: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if d.r.under.gen != 0 {
+		t.Fatalf("Fix #2: Drawer triggered CPU r.under on Weather Art artGen tick (underGen=%d)", d.r.under.gen)
+	}
+	if diff := countChangedBytes(fbArtDrw, readFB()); diff != 0 {
+		t.Fatalf("Fix #2: Drawer pixel drift on Weather Art artGen tick = %d, want 0", diff)
+	}
+	// Drawer picker ("skin") after Weather Art +1 tick stays 100% GPU!
+	sArtDrwPick := sArtDrwTick
+	sArtDrwPick.drawerPick = "skin"
+	if _, ok := d.tryGPUUI(sArtDrwPick, sArtDrwTick.now.Add(16*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "drawer_picker" {
+		t.Fatalf("Fix #2: Drawer picker after Weather Art tick failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	if _, ok := d.tryGPUUI(sArtDrwTick, sArtDrwTick.now.Add(32*time.Millisecond)); !ok || d.gpuUI.prof.lastPath != "drawer" {
+		t.Fatalf("Fix #2: return from Drawer picker after Weather Art tick failed: ok=%v path=%q", ok, d.gpuUI.prof.lastPath)
+	}
+	// Astra MF2: Closing Drawer after Weather Art drifted MUST reject stale drawer_close animation!
+	sArtClose := sArtDrwTick
+	sArtClose.showDrawer = false
+	if d.canStartDrawerClose(sArtClose, sArtDrwTick.now.Add(48*time.Millisecond)) {
+		t.Fatal("Astra MF2: canStartDrawerClose accepted stale Weather Art t3 after artGen drifted")
+	}
+	// Astra MF3: Minute rollover while Drawer is open over Weather Art MUST invalidate both
+	// drawerLiveSource and drawerLiveContentKey (rejecting stale frozen backdrop).
+	sArtDrwNextMin := sArtDrwTick
+	sArtDrwNextMin.now = tArt.Add(65 * time.Second)
+	if src := d.drawerLiveSource(sArtDrwNextMin); src != "" {
+		t.Fatalf("Astra MF3: drawerLiveSource across minute rollover = %q, want empty", src)
+	}
+	if drawerLiveContentKey(sArtDrwTick, d.r) == drawerLiveContentKey(sArtDrwNextMin, d.r) {
+		t.Fatal("Astra MF3: drawerLiveContentKey did not change across minute rollover")
+	}
+	if _, ok := d.tryGPUUI(sArtDrwNextMin, sArtDrwNextMin.now); ok {
+		t.Fatal("Astra MF3: open Drawer over Weather Art kept stale frozen backdrop across minute rollover")
+	}
+	// Weather condition change (sunny -> rainy) while Drawer is open MUST invalidate drawerLiveContentKey!
+	sArtDrwRain := sArtDrwTick
+	sArtDrwRain.weather.Condition = "rainy"
+	if drawerLiveContentKey(sArtDrwTick, d.r) == drawerLiveContentKey(sArtDrwRain, d.r) {
+		t.Fatal("Fix #2: weather.Condition change did not invalidate Weather Art drawerLiveContentKey")
 	}
 }

@@ -627,6 +627,7 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 		}
 	}
 	var modeBPulseR image.Rectangle
+	pulseQuadCount := 0
 	if !pulseR.Empty() && pulseAlpha > 0.005 {
 		if lb.Editing {
 			modeBPulseR = pulseR
@@ -649,6 +650,7 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 					float32(pulseCol.R) / 255, float32(pulseCol.G) / 255, float32(pulseCol.B) / 255, float32(pulseAlpha),
 					float32(pulseRad), 0, 0, -1.0,
 				})
+				pulseQuadCount = 1
 			}
 		}
 	}
@@ -938,7 +940,7 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 	}
 
 	snapSrc := "board"
-	if bs.transLive || lb.Editing || liveAdj || !pulseR.Empty() {
+	if bs.transLive || lb.Editing || liveAdj {
 		snapSrc = ""
 	}
 	toastMsg, toastRem := boardEditToastRemaining(now)
@@ -955,42 +957,43 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 		boardTextScale:   th.TextScale,
 	}
 	layerFrame := gpuLayerFrame{
-		baseMode:       fxBaseModeT0,
-		baseReads:      1 << fxSlotPage,
-		dim0:           1,
-		dim1:           1,
-		list:           plan.ContentRect,
-		fromScroll:     fromScroll,
-		toScroll:       scroll,
-		scrollDur:      scrollDur,
-		maxScroll:      maxScroll,
-		slideDistX:     slideDistX,
-		slideDur:       slideDur,
-		slideElapsed:   slideElapsed,
-		set0Prog:       fxProgBoardSurface,
-		set0Reads:      surfReads,
-		set0Params:     set0Params,
-		set0Quads:      set0Quads,
-		set1Prog:       fxProgQuadT1,
-		set1Reads:      1 << fxSlotStrip,
-		set1TexW:       bs.ring.texW,
-		set1TexH:       bs.ring.texH,
-		set1Quads:      ringQuads,
-		set2Prog:       set2Prog,
-		set2Reads:      set2Reads,
-		set2TexW:       set2TexW,
-		set2TexH:       set2TexH,
-		set2Params:     set2Params,
-		set2Quads:      set2Quads,
-		everyMs:        everyMs,
-		untilMs:        untilMs,
-		baseTop:        max(bs.bgTop, max(bs.ring.top, bs.dockTop)),
-		portalPill:     image.Rectangle{},
-		clearAlerts:    true,
-		forceHeader:    s.headerShown(),
-		extraModeB:     extraModeB,
-		snapshotSource: snapSrc,
-		animTarget:     animTargetDash,
+		baseMode:             fxBaseModeT0,
+		baseReads:            1 << fxSlotPage,
+		dim0:                 1,
+		dim1:                 1,
+		list:                 plan.ContentRect,
+		fromScroll:           fromScroll,
+		toScroll:             scroll,
+		scrollDur:            scrollDur,
+		maxScroll:            maxScroll,
+		slideDistX:           slideDistX,
+		slideDur:             slideDur,
+		slideElapsed:         slideElapsed,
+		set0Prog:             fxProgBoardSurface,
+		set0Reads:            surfReads,
+		set0Params:           set0Params,
+		set0Quads:            set0Quads,
+		set1Prog:             fxProgQuadT1,
+		set1Reads:            1 << fxSlotStrip,
+		set1TexW:             bs.ring.texW,
+		set1TexH:             bs.ring.texH,
+		set1Quads:            ringQuads,
+		set2Prog:             set2Prog,
+		set2Reads:            set2Reads,
+		set2TexW:             set2TexW,
+		set2TexH:             set2TexH,
+		set2Params:           set2Params,
+		set2Quads:            set2Quads,
+		everyMs:              everyMs,
+		untilMs:              untilMs,
+		baseTop:              max(bs.bgTop, max(bs.ring.top, bs.dockTop)),
+		portalPill:           image.Rectangle{},
+		clearAlerts:          true,
+		forceHeader:          s.headerShown(),
+		extraModeB:           extraModeB,
+		snapshotSource:       snapSrc,
+		snapshotDropSet0Tail: pulseQuadCount,
+		animTarget:           animTargetDash,
 	}
 	if popupRefresh {
 		snap := layerFrame
@@ -1003,7 +1006,12 @@ func (d *Display) tryGPUBoard(s scene, now time.Time, openingDash bool) (time.Du
 		snap.dim1 = 1
 		snap.dimDur = 0
 		snap.set0Params = append([][4]float32(nil), layerFrame.set0Params...)
-		snap.set0Quads = append([][12]float32(nil), layerFrame.set0Quads...)
+		keepSet0 := len(layerFrame.set0Quads) - pulseQuadCount
+		if keepSet0 > 0 {
+			snap.set0Quads = append([][12]float32(nil), layerFrame.set0Quads[:keepSet0]...)
+		} else {
+			snap.set0Quads = nil
+		}
 		snap.set1Quads = append([][12]float32(nil), layerFrame.set1Quads...)
 		snap.set2Params = append([][4]float32(nil), layerFrame.set2Params...)
 		snap.set2Quads = append([][12]float32(nil), layerFrame.set2Quads...)

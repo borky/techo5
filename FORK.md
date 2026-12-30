@@ -439,13 +439,15 @@ files it touches, so it can be carried across upstream updates.
     `gpu_dash_fork.go`, `gpu_controls_fork.go`, `gpu_blur_fork.go` (4-pass `t0→t7→t9→t7→t9`
     Kawase Glass frost and slot-revision-verified `t3`/`t8` freeze/blur), `gpu_overlay_fork.go`,
     `gpu_media_fork.go` (100% weather FX + unified layer `slide_static` photo clock/screensaver
-    with zero-upload clock-target SDF press and direct memfd wash), `gpu_picker_fork.go` (100% GPU
+    with zero-upload clock-target SDF press, single-pass `copyWashBrightest` wash, `shapesFresh`
+    Weather Art `t1` reuse with `FXTexRevs` guards, and `slideStaticDrawerKey` Drawer stability),
+    `gpu_picker_fork.go` (100% GPU
     Settings & Drawer pickers for both `<= 18` multi-column and `> 18` scrollable lists over
     dimmed `t3` freeze keeping Settings `t0`/`t1` and Drawer `t4`/`t5`/`t8` hot), `gpu_camera_fork.go`
     (partial bottom-strip 1 s countdown overlay updates), `gpu_clock_fork.go`, `gpu_face_fork.go`,
     `gpu_slots_fork.go`, `gpu_turn_fork.go`,
     `gpu_runtime_fork.go` (visible-tiles-only cold scroll-ring init via `PaintFXSurfacePartialInit`,
-    `pressQuads` separation), `gpu_arch_fork.go` (`gpuPageID`, monotonic `FXTexRevs` dependency
+    `pressQuads` and `snapshotDropSet0Tail` separation keeping pulse-free Local Board receipts), `gpu_arch_fork.go` (`gpuPageID`, monotonic `FXTexRevs` dependency
     receipts, `fxProgSpecs` + unified `resolveLayerSetParams`, `clockPageHits` capture/publish,
     `gpuLookKey`, `paintInto`, unified `gpuLivePageForScene`), `gpu_invariants_fork_test.go`
     (`TestRendererHitFieldsClassified` reflection tripwire + `TestGPUWarmEqualsColdInvariants`

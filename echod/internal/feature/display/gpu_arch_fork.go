@@ -319,7 +319,7 @@ func drawerLiveContentKey(s scene, r *renderer) string {
 	case s.nowPlaying:
 		return "np:" + nowPlayingPageKey(s, r, false)
 	case s.slideshow != nil || s.slideshowScreensaver != nil:
-		return "sl:" + slideStaticBackdropKey(s, r)
+		return fmt.Sprintf("sl:%s|m:%d", slideStaticDrawerKey(s, r), s.now.Truncate(time.Minute).Unix())
 	default:
 		return ""
 	}
@@ -401,20 +401,26 @@ func (d *Display) gpuLivePageForScene(s scene, forDrawer bool) gpuPageID {
 		!s.showCast && !s.showRadar && s.eq == nil && s.addonPage == nil && s.addonFace == nil &&
 		s.custom.name == "" && s.phase == "idle" && s.photoHide == nil && s.sunrise == 0 && d.dev != nil:
 		ll := d.gpuUI.lastLive
-		if ll.valid && ll.page == gpuPageSlideStatic &&
-			d.gpuUI.media.slideStaticKey == slideStaticBackdropKey(s, d.r) {
+		keyOK := d.gpuUI.media.slideStaticKey == slideStaticBackdropKey(s, d.r)
+		if forDrawer {
+			keyOK = d.gpuUI.media.slideStaticDrawerKey == slideStaticDrawerKey(s, d.r)
+		}
+		if ll.valid && ll.page == gpuPageSlideStatic && keyOK {
 			sameMin := d.gpuUI.media.slideStaticMin.Equal(s.now.Truncate(time.Minute))
+			if !sameMin {
+				return gpuPageNone
+			}
 			if !forDrawer {
 				// Overlays like Volume Slider show live clock/countdown behind them: refuse freezing
 				// when seconds/timers are ticking or the minute has rolled over.
-				if !d.gpuUI.media.slideStaticPerMinute || !slideStaticScenePerMinute(s) || !sameMin {
+				if !d.gpuUI.media.slideStaticPerMinute || !slideStaticScenePerMinute(s) {
 					return gpuPageNone
 				}
 			}
 			alreadyFrozen := d.gpuUI.freeze.page == gpuPageSlideStatic &&
 				d.gpuUI.freeze.liveSeq == ll.seq &&
 				d.gpuUI.freezeSlotLive(d.dev, d.gpuUI.progGen, d.r.w, d.r.h)
-			if (forDrawer && alreadyFrozen) || (d.gpuUI.media.slideStaticSeq == d.dev.CanvasSeq() && sameMin) {
+			if (forDrawer && alreadyFrozen) || d.gpuUI.media.slideStaticSeq == d.dev.CanvasSeq() {
 				return gpuPageSlideStatic
 			}
 		}

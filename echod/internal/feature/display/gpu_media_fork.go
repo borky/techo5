@@ -15,6 +15,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/fonts"
 	xdraw "golang.org/x/image/draw"
 )
 
@@ -72,12 +73,20 @@ type gpuMediaState struct {
 	slideCurPtr          *image.RGBA
 	slideCurArt          uint64
 	slideFGKey           string
+	slideFGKeyBase       string
+	slideFGArtGen        uint64
+	slideFGUsedOver      bool
+	slideFGRev           uint64
 	slideFGPort          image.Rectangle
 	slideFGHits          clockPageHits
+	slideBGTop           int
+	slideFGTop           int
 	slideTop             int
 	slideArtKey          string
 	slideArtGen          uint64
+	slideArtRev          uint64
 	slideStaticKey       string
+	slideStaticDrawerKey string
 	slideStaticSeq       uint64
 	slideStaticMin       time.Time
 	slideStaticPerMinute bool
@@ -155,6 +164,18 @@ func (g *gpuUIState) ensureRadarProgram(dev interface {
 	return gen
 }
 
+func (m *gpuMediaState) clearSlideFG() {
+	m.slideFGKey, m.slideFGKeyBase, m.slideFGArtGen, m.slideFGUsedOver, m.slideFGRev = "", "", 0, false, 0
+	m.slideFGHits = clockPageHits{}
+	m.slideFGPort = image.Rectangle{}
+	m.slideFGTop = 0
+}
+
+func (m *gpuMediaState) clearSlideStatic() {
+	m.slideStaticKey, m.slideStaticDrawerKey = "", ""
+	m.slideStaticSeq, m.slideStaticMin, m.slideStaticPerMinute = 0, time.Time{}, false
+}
+
 func (g *gpuUIState) resetMedia(dev interface{ ReleaseFXTexture(uint32) }) {
 	m := &g.media
 	m.saverBaseOK = false
@@ -165,10 +186,11 @@ func (g *gpuUIState) resetMedia(dev interface{ ReleaseFXTexture(uint32) }) {
 		g.texOwner[fxTexOverlay] != fxOwnerMedia {
 		return
 	}
-	m.slideGen, m.slidePrevPtr, m.slidePrevArt, m.slideCurPtr, m.slideCurArt, m.slideFGKey = 0, nil, 0, nil, 0, ""
-	m.slideFGHits = clockPageHits{}
-	m.slideArtKey, m.slideArtGen = "", 0
-	m.slideStaticKey, m.slideStaticSeq, m.slideStaticMin, m.slideStaticPerMinute = "", 0, time.Time{}, false
+	m.slideGen, m.slidePrevPtr, m.slidePrevArt, m.slideCurPtr, m.slideCurArt = 0, nil, 0, nil, 0
+	m.clearSlideFG()
+	m.slideBGTop, m.slideTop = 0, 0
+	m.slideArtKey, m.slideArtGen, m.slideArtRev = "", 0, 0
+	m.clearSlideStatic()
 	g.clearLastLive("slide_static")
 	m.radarGen, m.radarOvSurfGen, m.radarMapKey, m.radarPressBtn, m.radarHasFrame = 0, 0, "", false, false
 	m.radarGroundPtr, m.radarLayered = nil, false
@@ -268,6 +290,7 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 		s.slideshowCaptions, s.slideshowCollageTitle, s.saverCountdown, fgCountdown, walnut, cream, r.w, r.h)
 	if m.slideGen != gen || m.slideFGKey != fgKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia {
 		var fgTop int
+		var fgPort image.Rectangle
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			clear(dst.Pix)
 			fgScene := s
@@ -281,7 +304,7 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 			r.transparentGround = true
 			r.draw(fgScene)
 			r.transparentGround = false
-			m.slideFGPort = r.portalPillAt()
+			fgPort = r.portalPillAt()
 			fgTop = brightestRGBAFast(dst)
 			r.dst = origDst
 			return 0, 0, true
@@ -290,11 +313,14 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 			slog.Warn("gpu ui: slideshow overlay upload failed", "err", err)
 			return 0, false
 		}
+		m.clearSlideFG()
 		m.slideFGKey = fgKey
+		m.slideFGPort = fgPort
 		m.slideTop = max(brightestRGBAFast(prev), brightestRGBAFast(cur), fgTop)
 	}
 	m.slideGen = gen
-	m.slideStaticKey, m.slideStaticSeq, m.slideStaticMin, m.slideStaticPerMinute = "", 0, time.Time{}, false
+	m.slideArtKey, m.slideArtGen, m.slideArtRev = "", 0, 0
+	m.clearSlideStatic()
 	d.gpuUI.clearLastLive("slide_static")
 
 	rem := dur - elapsed
@@ -342,17 +368,123 @@ const photoIdleStep = 4 * time.Second
 
 // slideStaticBackdropKey uniquely identifies the settled photo/weather/clock backdrop behind
 // an opening Drawer so theme, art version, weather FX, caption, or bar changes never freeze a stale frame.
+func slideStaticKeyCore(s scene, r *renderer, cur *image.RGBA, artPart string) string {
+	return fmt.Sprintf("%s|%p|%s|%d|%v|%v|%v|%v|%s|%v|%v|%v",
+		underKey(s, r.dst.Rect), cur, artPart, s.artFx,
+		s.slideshowOverlay, s.slideshowClockAt, s.saverWeather,
+		s.slideshowCaptions, s.slideshowCollageTitle,
+		s.callButton, s.strip, r.lookKey())
+}
+
 func slideStaticBackdropKey(s scene, r *renderer) string {
 	cur := s.slideshow
 	if s.slideshowScreensaver != nil {
 		cur = s.slideshowScreensaver
 	}
 	artGen, _ := artVersion(cur)
-	return fmt.Sprintf("%s|%p|%d|%d|%v|%v|%v|%v|%s|%v|%v|%v",
-		underKey(s, r.dst.Rect), cur, artGen, s.artFx,
-		s.slideshowOverlay, s.slideshowClockAt, s.saverWeather,
-		s.slideshowCaptions, s.slideshowCollageTitle,
-		s.callButton, s.strip, r.lookKey())
+	return slideStaticKeyCore(s, r, cur, fmt.Sprintf("%d", artGen))
+}
+
+// slideStaticDrawerKey identifies the photo/weather-art backdrop behind an open Drawer: for
+// Weather Art (isArt) it keys on weather.Condition + artFx instead of every 10 s artGen cloud
+// drift so an open blurred/dimmed Drawer stays 100% GPU without 380 ms CPU fallbacks mid-tap.
+func slideStaticDrawerKey(s scene, r *renderer) string {
+	cur := s.slideshow
+	if s.slideshowScreensaver != nil {
+		cur = s.slideshowScreensaver
+	}
+	if _, isArt := artVersion(cur); isArt {
+		return slideStaticKeyCore(s, r, cur, "art:"+s.weather.Condition)
+	}
+	return slideStaticBackdropKey(s, r)
+}
+
+// copyWashBrightest copies src into dst in a single streaming pass, optionally applying the exact
+// 256-entry LUT wash of washOver(dst, dst.Rect, wash), and returns the brightest RGB channel.
+// Cuts full-panel 1280x800 memory traffic from 3 passes (20 MB) to 1 pass (8 MB) with exact parity.
+func copyWashBrightest(dst, src *image.RGBA, wash color.Color) int {
+	w := min(dst.Rect.Dx(), src.Rect.Dx())
+	h := min(dst.Rect.Dy(), src.Rect.Dy())
+	if w <= 0 || h <= 0 {
+		return 0
+	}
+	var sa uint32
+	var sr, sg, sb uint32
+	if wash != nil {
+		sr, sg, sb, sa = wash.RGBA()
+	}
+	var top byte
+	n := w * 4
+	sx0, sy0 := src.Rect.Min.X, src.Rect.Min.Y
+	dx0, dy0 := dst.Rect.Min.X, dst.Rect.Min.Y
+	if sa == 0 {
+		for y := 0; y < h; y++ {
+			soff := src.PixOffset(sx0, sy0+y)
+			doff := dst.PixOffset(dx0, dy0+y)
+			sp := src.Pix[soff : soff+n : soff+n]
+			dp := dst.Pix[doff : doff+n : doff+n]
+			copy(dp, sp)
+			if top < 255 {
+				for i := 0; i+2 < len(dp); i += 4 {
+					if dp[i] > top {
+						top = dp[i]
+					}
+					if dp[i+1] > top {
+						top = dp[i+1]
+					}
+					if dp[i+2] > top {
+						top = dp[i+2]
+					}
+				}
+			}
+		}
+		return int(top)
+	}
+	if sa == 0xffff {
+		r8, g8, b8 := byte(sr>>8), byte(sg>>8), byte(sb>>8)
+		for y := 0; y < h; y++ {
+			doff := dst.PixOffset(dx0, dy0+y)
+			dp := dst.Pix[doff : doff+n : doff+n]
+			for i := 0; i+3 < len(dp); i += 4 {
+				dp[i], dp[i+1], dp[i+2], dp[i+3] = r8, g8, b8, 255
+			}
+		}
+		return int(max(r8, max(g8, b8)))
+	}
+	const m = 1<<16 - 1
+	a := (m - sa) * 0x101
+	var lut [4][256]uint8
+	for v := uint32(0); v < 256; v++ {
+		lut[0][v] = uint8((v*a/m + sr) >> 8)
+		lut[1][v] = uint8((v*a/m + sg) >> 8)
+		lut[2][v] = uint8((v*a/m + sb) >> 8)
+		lut[3][v] = uint8((v*a/m + sa) >> 8)
+	}
+	for y := 0; y < h; y++ {
+		soff := src.PixOffset(sx0, sy0+y)
+		doff := dst.PixOffset(dx0, dy0+y)
+		sp := src.Pix[soff : soff+n : soff+n]
+		dp := dst.Pix[doff : doff+n : doff+n]
+		for i := 0; i+3 < len(dp); i += 4 {
+			r0 := lut[0][sp[i]]
+			g0 := lut[1][sp[i+1]]
+			b0 := lut[2][sp[i+2]]
+			dp[i] = r0
+			dp[i+1] = g0
+			dp[i+2] = b0
+			dp[i+3] = lut[3][sp[i+3]]
+			if r0 > top {
+				top = r0
+			}
+			if g0 > top {
+				top = g0
+			}
+			if b0 > top {
+				top = b0
+			}
+		}
+	}
+	return int(top)
 }
 
 // slideStaticFGPressSig returns a discrete press signature ONLY when a finger press actually
@@ -496,8 +628,19 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 	}
 	// clockFrameKey returns "" while streaming/listening; include the active screensaver clock
 	// timestamp explicitly so screensaver clocks still tick while audio streams.
+	ckeyNoArt := ckey
 	if ckey == "" {
 		ckey = fmt.Sprintf("saver-t:%d|%v|%v", keyScene.now.Unix(), s.weather.Condition, s.weather.Temp)
+		ckeyNoArt = ckey
+	} else if isArt {
+		// Mirror clockFrameKey without raw artGen so t1 can be reused across readable.go's
+		// shapesFresh (30 s) window when Weather Art clouds drift without changing readableOver.
+		at := keyScene.now.Truncate(time.Second)
+		if minuteClock(keyScene) {
+			at = keyScene.now.Truncate(time.Minute)
+		}
+		ckeyNoArt = fmt.Sprintf("%+v|%v|%s|%d|%d", clockKeyOf(keyScene, at),
+			[5]color.RGBA{walnut, amber, cream, dim, ember}, drawnFont(), fonts.Generation(), textSize())
 	}
 	washAlpha := float32(slideshowWash) / 255.0
 	if s.slideshowScreensaver != nil && s.slideshowOverlay == config.SlideshowOverlayOff {
@@ -508,10 +651,11 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 		fgCountdown = int(min(max(s.saverDone, 0), 1)*200 + 0.5)
 	}
 	fgPressSig := slideStaticFGPressSig(s, r)
-	fgKey := fmt.Sprintf("slst|%v|%p|%d|%s|%v|%v|%v|%v|%s|%v|%d|%v|%v|%v%s",
-		artBehind, cur, artGen, ckey, s.slideshowOverlay, s.slideshowClockAt, s.saverWeather,
+	fgKeyBase := fmt.Sprintf("slst|%v|%p|%s|%v|%v|%v|%v|%s|%v|%d|%v|%v|%v%s",
+		artBehind, cur, ckeyNoArt, s.slideshowOverlay, s.slideshowClockAt, s.saverWeather,
 		s.slideshowCaptions, s.slideshowCollageTitle, s.saverCountdown, fgCountdown,
 		s.callButton, s.strip, r.lookKey(), fgPressSig)
+	fgKey := fmt.Sprintf("%s|art:%d", fgKeyBase, artGen)
 
 	m := &d.gpuUI.media
 	if d.gpuUI.texOwner[fxTexOverlay] == fxOwnerMedia {
@@ -535,15 +679,17 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 		washCol = cream
 	}
 	artBgKey := fmt.Sprintf("slart|%p|%d|%v|%.3f|%dx%d", cur, artGen, washCol, washAlpha, r.w, r.h)
-	if m.slideArtGen != gen || m.slideArtKey != artBgKey || d.gpuUI.texOwner[fxSlotPage] != fxOwnerMedia {
+	revsSlide, hasRevsSlide := slotRevsOf(d.dev)
+	artHot := m.slideArtGen == gen && m.slideArtKey == artBgKey && d.gpuUI.texOwner[fxSlotPage] == fxOwnerMedia &&
+		(!hasRevsSlide || (m.slideArtRev != 0 && revsSlide[fxSlotPage] == m.slideArtRev))
+	if !artHot {
 		var bgTop int
+		var wash color.Color
+		if washAlpha > 0.001 {
+			wash = washOf(washCol, slideshowWash)
+		}
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotPage, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
-			copyRectRows(dst, cur, r.dst.Rect.Min.X, r.dst.Rect.Max.X, r.dst.Rect.Min.Y, r.dst.Rect.Max.Y)
-			if washAlpha > 0.001 {
-				// Apply wash directly into the memfd without retaining a 4 MB copy in r.washed.
-				washOver(dst, dst.Rect, washOf(washCol, slideshowWash))
-			}
-			bgTop = brightestRGBAFast(dst)
+			bgTop = copyWashBrightest(dst, cur, wash)
 			return 0, 0, true
 		})
 		if err != nil {
@@ -552,14 +698,29 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 		}
 		m.slideArtGen = gen
 		m.slideArtKey = artBgKey
-		m.slidePrevPtr, m.slidePrevArt = nil, 0
-		m.slideTop = bgTop
-		if artBehind {
-			m.slideTop = max(bgTop, weatherParticleTop(s.artFx))
+		if postRevs, ok := slotRevsOf(d.dev); ok {
+			m.slideArtRev = postRevs[fxSlotPage]
+		} else {
+			m.slideArtRev = 0
 		}
+		m.slidePrevPtr, m.slidePrevArt = nil, 0
+		m.slideBGTop = bgTop
 	}
 	unpinBG := d.gpuUI.pinSlots(1 << fxSlotPage)
-	if m.slideGen != gen || m.slideFGKey != fgKey || d.gpuUI.texOwner[fxSlotStrip] != fxOwnerMedia {
+	revsFG, hasRevsFG := slotRevsOf(d.dev)
+	fgSlotLive := m.slideGen == gen && d.gpuUI.texOwner[fxSlotStrip] == fxOwnerMedia &&
+		(!hasRevsFG || (m.slideFGRev != 0 && revsFG[fxSlotStrip] == m.slideFGRev))
+	fgHot := fgSlotLive && m.slideFGKey == fgKey
+	if !fgHot && fgSlotLive && isArt && m.slideFGKeyBase == fgKeyBase &&
+		artGen >= m.slideFGArtGen && artGen-m.slideFGArtGen < shapesFresh {
+		// Mirror readable.go's shapesFresh (3 frames / 30 s) and shapesKept cache guard so t1 skips
+		// redundant 4 MB repaints on 2 of every 3 Weather Art ticks while repainting whenever the
+		// shape cache would reset or evict.
+		if !m.slideFGUsedOver || (r.over.shaped == cur && r.over.shapedGen == m.slideFGArtGen && len(r.over.shapes) < shapesKept) {
+			fgHot = true
+		}
+	}
+	if !fgHot {
 		var fgTop int
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxSlotStrip, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			clear(dst.Pix)
@@ -585,8 +746,24 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 			return 0, false
 		}
 		m.slideFGKey = fgKey
+		m.slideFGKeyBase = fgKeyBase
+		m.slideFGUsedOver = r.over.shaped == cur
+		if m.slideFGUsedOver {
+			m.slideFGArtGen = r.over.shapedGen
+		} else {
+			m.slideFGArtGen = artGen
+		}
+		if postRevs, ok := slotRevsOf(d.dev); ok {
+			m.slideFGRev = postRevs[fxSlotStrip]
+		} else {
+			m.slideFGRev = 0
+		}
 		m.slideCurPtr, m.slideCurArt = nil, 0
-		m.slideTop = max(m.slideTop, fgTop)
+		m.slideFGTop = fgTop
+	}
+	m.slideTop = max(m.slideBGTop, m.slideFGTop)
+	if artBehind {
+		m.slideTop = max(m.slideTop, weatherParticleTop(s.artFx))
 	}
 	unpinBG()
 	m.slideGen = gen
@@ -711,6 +888,7 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 	r.publishClockHits(m.slideFGHits)
 	if snapSrc != "" {
 		m.slideStaticKey = slideStaticBackdropKey(s, r)
+		m.slideStaticDrawerKey = slideStaticDrawerKey(s, r)
 		m.slideStaticSeq = d.dev.CanvasSeq()
 		m.slideStaticMin = s.now.Truncate(time.Minute)
 		m.slideStaticPerMinute = slideStaticScenePerMinute(s)
@@ -906,11 +1084,12 @@ func (d *Display) tryGPURadarFX(s scene, now time.Time) (time.Duration, bool) {
 	// Radar and Slideshow share fxOwnerMedia on t0/t1/t2; invalidate all Slideshow state (including
 	// layered art-behind-clock t0 cache) on switch.
 	if m.slideGen != 0 || m.slidePrevPtr != nil || m.slideCurPtr != nil || m.slideFGKey != "" ||
-		m.slideArtGen != 0 || m.slideArtKey != "" || m.slideStaticKey != "" {
-		m.slideGen, m.slidePrevPtr, m.slidePrevArt, m.slideCurPtr, m.slideCurArt, m.slideFGKey = 0, nil, 0, nil, 0, ""
-		m.slideFGHits = clockPageHits{}
-		m.slideArtGen, m.slideArtKey = 0, ""
-		m.slideStaticKey, m.slideStaticSeq, m.slideStaticMin, m.slideStaticPerMinute = "", 0, time.Time{}, false
+		m.slideArtGen != 0 || m.slideArtKey != "" || m.slideStaticKey != "" || m.slideStaticDrawerKey != "" {
+		m.slideGen, m.slidePrevPtr, m.slidePrevArt, m.slideCurPtr, m.slideCurArt = 0, nil, 0, nil, 0
+		m.clearSlideFG()
+		m.slideBGTop, m.slideTop = 0, 0
+		m.slideArtGen, m.slideArtKey, m.slideArtRev = 0, "", 0
+		m.clearSlideStatic()
 		d.gpuUI.clearLastLive("slide_static")
 	}
 	var alertSig string

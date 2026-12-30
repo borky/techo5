@@ -792,11 +792,15 @@ func (g *gpuUIState) claimSlot(slot uint32, owner fxTexOwner) {
 				g.volume.gen = 0
 			}
 		case fxOwnerMedia:
+			if slot == fxSlotPage {
+				g.media.slideArtKey, g.media.slideArtGen, g.media.slideArtRev = "", 0, 0
+			}
+			if slot == fxSlotStrip {
+				g.media.clearSlideFG()
+			}
 			if slot == fxSlotPage || slot == fxSlotStrip {
 				g.clearLastLive("slide_static")
-				g.media.slideStaticKey = ""
-				g.media.slideStaticSeq = 0
-				g.media.slideStaticMin = time.Time{}
+				g.media.clearSlideStatic()
 			}
 			g.media.slideGen = 0
 			g.media.radarGen = 0
@@ -2347,7 +2351,9 @@ func (d *Display) canStartDrawerClose(s scene, now time.Time) bool {
 			!g.freezeSlotLive(d.dev, g.progGen, d.r.w, d.r.h) {
 			return false
 		}
-		if liveSrc == "slide_static" && (!g.media.slideStaticPerMinute || !slideStaticScenePerMinute(s) || !g.media.slideStaticMin.Equal(s.now.Truncate(time.Minute))) {
+		if liveSrc == "slide_static" && (!g.media.slideStaticPerMinute || !slideStaticScenePerMinute(s) ||
+			!g.media.slideStaticMin.Equal(s.now.Truncate(time.Minute)) ||
+			g.media.slideStaticKey != slideStaticBackdropKey(s, d.r)) {
 			return false
 		}
 		return true

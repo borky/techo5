@@ -1041,21 +1041,22 @@ type gpuLayerFrame struct {
 	sdfQuads   [][12]float32
 	pressQuads [][12]float32 // transient touch press SDF quads; rendered live but automatically omitted from t3 snapshots
 
-	everyMs             uint32
-	untilMs             uint32
-	baseTop             int
-	portalPill          image.Rectangle
-	clearAlerts         bool
-	forceHeader         bool
-	suppressDashTimers  bool
-	extraModeB          dashExtraModeB
-	ytappActive         bool
-	appsActive          bool
-	keepCanvasFresh     bool   // preserve clean CPU canvas_tex freshness when baseMode==fxBaseModeCanvas and Mode B wrote nothing
-	preserveLive        bool   // overlay frame (Drawer/Picker/Modal): do not clear underlying page's lastLive receipt
-	snapshotSource      string // optional page ID ("dash", "board", "settings", "slide_static", "drawer", etc.) to retain settled receipt
-	snapshotDropSDFTail int    // legacy trailing SDF count excluded from snapshot (prefer pressQuads)
-	animTarget          uint8  // optional animation timestamp retimed right at GPU submission
+	everyMs              uint32
+	untilMs              uint32
+	baseTop              int
+	portalPill           image.Rectangle
+	clearAlerts          bool
+	forceHeader          bool
+	suppressDashTimers   bool
+	extraModeB           dashExtraModeB
+	ytappActive          bool
+	appsActive           bool
+	keepCanvasFresh      bool   // preserve clean CPU canvas_tex freshness when baseMode==fxBaseModeCanvas and Mode B wrote nothing
+	preserveLive         bool   // overlay frame (Drawer/Picker/Modal): do not clear underlying page's lastLive receipt
+	snapshotSource       string // optional page ID ("dash", "board", "settings", "slide_static", "drawer", etc.) to retain settled receipt
+	snapshotDropSet0Tail int    // trailing Set 0 item count (e.g. transient board tap pulse) excluded from t3 snapshots
+	snapshotDropSDFTail  int    // legacy trailing SDF count excluded from snapshot (prefer pressQuads)
+	animTarget           uint8  // optional animation timestamp retimed right at GPU submission
 }
 
 func (r *renderer) retimeAnim(target uint8, at time.Time) {
@@ -1108,7 +1109,12 @@ func (d *Display) presentGPULayerFrame(s scene, gen uint64, f gpuLayerFrame) (ti
 			snap.dim0 = f.dim1
 			snap.dimDur = 0
 		}
-		snap.set0Quads = append([][12]float32(nil), f.set0Quads...)
+		keepSet0 := len(f.set0Quads) - f.snapshotDropSet0Tail
+		if keepSet0 > 0 {
+			snap.set0Quads = append([][12]float32(nil), f.set0Quads[:keepSet0]...)
+		} else {
+			snap.set0Quads = nil
+		}
 		const overlaySlots = (1 << fxSlotDrawer) | (1 << fxSlotDrawerRow)
 		if f.snapshotSource != "drawer" && (f.set1Reads&overlaySlots) != 0 {
 			snap.set1Prog, snap.set1Reads, snap.set1Quads = 0, 0, nil
