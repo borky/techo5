@@ -429,13 +429,14 @@ files it touches, so it can be carried across upstream updates.
     glyph atlas & SDF progress fill/knob, and GPU `fxCloudy` weather forecast with 0-upload
     drifting cloud sprite + exact premultiplied foreground), plus hooks in `gpu_volume_fork.go`
     (60 fps zero-repaint GPU Volume drag slider over live GPU & clean CPU pages),
-    `gpu_dash_fork.go`, `gpu_controls_fork.go`, `gpu_blur_fork.go` (4-pass `t0→t7→t9→t7→t9`
+    `gpu_dash_fork.go` (plus `gpu_spot_fork.go` & `drawn_elements.go` yielding cleanly to CPU on
+    explicit `techo5_fade` single/gallery picture cards), `gpu_controls_fork.go`, `gpu_blur_fork.go` (4-pass `t0→t7→t9→t7→t9`
     Kawase Glass frost and slot-revision-verified `t3`/`t8` freeze/blur), `gpu_overlay_fork.go`,
     `gpu_media_fork.go` (100% weather FX + unified layer `slide_static` photo clock/screensaver
     with zero-upload clock-target SDF press, single-pass `copyWashBrightest` wash, `shapesFresh`
     Weather Art `t1` reuse with `FXTexRevs` guards, and `slideStaticDrawerKey` Drawer stability,
-    yielding cleanly to CPU when upstream's marquee (`#1313`), slideshow caption fade-in, or
-    explicit `techo5_fade` picture crossfade is active),
+    yielding cleanly to CPU when upstream's music-strip marquee `#1313` or slideshow caption
+    fade-in is active),
     `gpu_picker_fork.go` (100% GPU
     Settings & Drawer pickers for both `<= 18` multi-column and `> 18` scrollable lists over
     dimmed `t3` freeze keeping Settings `t0`/`t1` and Drawer `t4`/`t5`/`t8` hot), `gpu_camera_fork.go`

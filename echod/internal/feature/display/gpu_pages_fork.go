@@ -605,6 +605,31 @@ func (d *Display) tryGPUDeck(s scene, now time.Time) (time.Duration, bool) {
 	return next, true
 }
 
+// nowPlayingMarqueeKey captures only the inputs that affect whether Now Playing text lines
+// overflow into a sliding marquee (omitting clock minute, weather, footer, press, and seek state
+// so long-title tracks never repaint/re-upload 4 MB on minute ticks before yielding to CPU).
+func nowPlayingMarqueeKey(s scene, r *renderer) string {
+	rd := s.radio
+	h := newFNV64()
+	h.str("npmq")
+	h.bool(s.modernMusic)
+	h.bool(s.playing)
+	h.bool(s.paused)
+	h.bool(s.hasLyric)
+	h.bool(s.appsPop)
+	h.str(rd.Now)
+	h.str(rd.Chosen)
+	h.str(rd.Title)
+	h.str(rd.Artist)
+	h.u64(uint64(r.w))
+	h.u64(uint64(r.h))
+	h.str(r.font)
+	h.u64(r.fontGen)
+	h.u64(uint64(r.textSize))
+	h.str(screenLang())
+	return fmt.Sprintf("npmq|%x", h.h)
+}
+
 func nowPlayingPageKey(s scene, r *renderer, includePress bool) string {
 	rd := s.radio
 	h := newFNV64()
@@ -688,8 +713,9 @@ func (d *Display) tryGPUNowPlaying(s scene, now time.Time) (time.Duration, bool)
 
 	key := nowPlayingPageKey(s, r, true)
 	keyNoPress := nowPlayingPageKey(s, r, false)
+	marqKey := nowPlayingMarqueeKey(s, r)
 	pg := &d.gpuUI.pages
-	if pg.npMarqueeGen == gen && pg.npMarqueeKey == keyNoPress {
+	if pg.npMarqueeGen == gen && pg.npMarqueeKey == marqKey {
 		d.gpuUI.clearLastLive("nowplaying")
 		return 0, false
 	}
@@ -740,7 +766,7 @@ func (d *Display) tryGPUNowPlaying(s scene, now time.Time) (time.Duration, bool)
 			return 0, false
 		}
 		if hasMarquee {
-			pg.npMarqueeGen, pg.npMarqueeKey = gen, keyNoPress
+			pg.npMarqueeGen, pg.npMarqueeKey = gen, marqKey
 			pg.kind = ""
 			r.marq.next = 0
 			d.gpuUI.clearLastLive("nowplaying")

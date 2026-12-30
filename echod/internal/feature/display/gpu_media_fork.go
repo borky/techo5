@@ -74,8 +74,8 @@ type gpuMediaState struct {
 	slideCurArt          uint64
 	slideFGKey           string
 	slideFGKeyBase       string
-	slideFGMarqueeGen    uint64
-	slideFGMarqueeKey    string
+	stripMarqueeGen      uint64
+	stripMarqueeKey      string
 	slideFGArtGen        uint64
 	slideFGUsedOver      bool
 	slideFGRev           uint64
@@ -94,13 +94,11 @@ type gpuMediaState struct {
 	slideStaticPerMinute bool
 
 	// Screensaver weather-art cache
-	saverGen        uint64
-	saverKey        string
-	saverMarqueeGen uint64
-	saverMarqueeKey string
-	saverBaseOK     bool
-	saverCanvasSeq  uint64
-	saverTop        int
+	saverGen       uint64
+	saverKey       string
+	saverBaseOK    bool
+	saverCanvasSeq uint64
+	saverTop       int
 
 	// Radar loop cache (overlays & scaled frames painted directly into hole-punched/warm memfds)
 	radarProgTried uint64
@@ -210,6 +208,30 @@ func (g *gpuUIState) resetMedia(dev interface{ ReleaseFXTexture(uint32) }) {
 	}
 }
 
+// stripMarqueeKey captures only the inputs that affect whether musicStrip text overflows into a
+// sliding marquee (omitting clock minute, countdown steps, weather-art generation, and press state
+// so long music-strip titles never trigger throwaway GPU paints/uploads before yielding to CPU).
+func stripMarqueeKey(s scene, r *renderer) string {
+	rd := s.radio
+	h := newFNV64()
+	h.str("stmq")
+	h.bool(s.strip)
+	h.bool(s.paused)
+	h.bool(s.libraryWord != "")
+	h.bool(s.appsPop)
+	h.str(rd.Title)
+	h.str(rd.Artist)
+	h.str(rd.Now)
+	h.str(rd.Chosen)
+	h.u64(uint64(r.w))
+	h.u64(uint64(r.h))
+	h.str(r.font)
+	h.u64(r.fontGen)
+	h.u64(uint64(r.textSize))
+	h.str(screenLang())
+	return fmt.Sprintf("stmq|%x", h.h)
+}
+
 // tryGPUSlideshowCrossfade drives photo-to-photo crossfades on Background and Screensaver clocks
 // at 60 fps on the GPU, uploading each photo once instead of blending 4 MB on CPU per frame.
 func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duration, bool) {
@@ -237,6 +259,15 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 	}
 
 	m := &d.gpuUI.media
+	var stripMarqKey string
+	if s.strip {
+		r.useFont()
+		stripMarqKey = stripMarqueeKey(s, r)
+		if m.stripMarqueeGen == gen && m.stripMarqueeKey == stripMarqKey {
+			d.gpuUI.clearLastLive("slide_static")
+			return 0, false
+		}
+	}
 	// Slideshow and Radar share fxOwnerMedia on t0/t1/t2 (plus t3 for layered radar);
 	// invalidate Radar cache and release warm t3 rain texture immediately on switch.
 	if m.radarGen != 0 || m.radarHasFrame || m.radarMapKey != "" || m.radarGroundPtr != nil || m.radarLayered ||
@@ -289,12 +320,14 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 	if s.saverCountdown {
 		fgCountdown = int(min(max(s.saverDone, 0), 1)*200 + 0.5)
 	}
-	fgKey := fmt.Sprintf("slfg|%p|%s|%v|%v|%v|%v|%s|%d|%v|%d|%v|%v|%dx%d",
+	fgKey := fmt.Sprintf("slfg|%p|%s|%v|%v|%v|%v|%s|%d|%v|%d|%v|%v|%v|%dx%d",
 		cur, clockFrameKey(s), s.slideshowOverlay, s.slideshowClockAt, s.saverWeather,
-		s.slideshowCaptions, s.slideshowCollageTitle, s.photoWordsShort, s.saverCountdown, fgCountdown, walnut, cream, r.w, r.h)
+		s.slideshowCaptions, s.slideshowCollageTitle, s.photoWordsShort, s.saverCountdown, fgCountdown,
+		s.appsPop, walnut, cream, r.w, r.h)
 	if m.slideGen != gen || m.slideFGKey != fgKey || d.gpuUI.texOwner[fxTexOverlay] != fxOwnerMedia {
 		var fgTop int
 		var fgPort image.Rectangle
+		var hasMarquee bool
 		err := d.gpuUI.paintOwnedSurface(d.dev, fxTexOverlay, fxOwnerMedia, r.w, r.h, r.dst.Rect, false, true, func(dst *image.RGBA) (int, int, bool) {
 			clear(dst.Pix)
 			fgScene := s
@@ -309,6 +342,7 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 			r.wordsFade = wordsFade{}
 			r.draw(fgScene)
 			r.wordsFade = wordsFade{}
+			hasMarquee = r.marq.next > 0
 			r.marq.next = 0
 			r.transparentGround = false
 			fgPort = r.portalPillAt()
@@ -319,6 +353,17 @@ func (d *Display) tryGPUSlideshowCrossfade(s scene, now time.Time) (time.Duratio
 		if err != nil {
 			slog.Warn("gpu ui: slideshow overlay upload failed", "err", err)
 			return 0, false
+		}
+		if hasMarquee {
+			if s.strip {
+				m.stripMarqueeGen, m.stripMarqueeKey = gen, stripMarqKey
+			}
+			m.slideFGKey, m.slideFGKeyBase, m.slideFGRev = "", "", 0
+			d.gpuUI.clearLastLive("slide_static")
+			return 0, false
+		}
+		if s.strip {
+			m.stripMarqueeGen, m.stripMarqueeKey = 0, ""
 		}
 		m.clearSlideFG()
 		m.slideFGKey = fgKey
@@ -669,9 +714,14 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 	fgKey := fmt.Sprintf("%s|art:%d", fgKeyBase, artGen)
 
 	m := &d.gpuUI.media
-	if s.strip && m.slideFGMarqueeGen == gen && m.slideFGMarqueeKey == fgKeyBase {
-		d.gpuUI.clearLastLive("slide_static")
-		return 0, false
+	var stripMarqKey string
+	if s.strip {
+		r.useFont()
+		stripMarqKey = stripMarqueeKey(s, r)
+		if m.stripMarqueeGen == gen && m.stripMarqueeKey == stripMarqKey {
+			d.gpuUI.clearLastLive("slide_static")
+			return 0, false
+		}
 	}
 	if d.gpuUI.texOwner[fxTexOverlay] == fxOwnerMedia {
 		// Release the 4 MB crossfade t2 slot once settled onto t0/t1.
@@ -767,13 +817,16 @@ func (d *Display) tryGPUSlideshowStatic(s scene, now time.Time) (time.Duration, 
 		}
 		if hasMarquee {
 			unpinBG()
-			m.slideFGMarqueeGen, m.slideFGMarqueeKey = gen, fgKeyBase
-			m.slideFGKey = ""
-			m.slideFGRev = 0
+			if s.strip {
+				m.stripMarqueeGen, m.stripMarqueeKey = gen, stripMarqKey
+			}
+			m.slideFGKey, m.slideFGKeyBase, m.slideFGRev = "", "", 0
 			d.gpuUI.clearLastLive("slide_static")
 			return 0, false
 		}
-		m.slideFGMarqueeGen, m.slideFGMarqueeKey = 0, ""
+		if s.strip {
+			m.stripMarqueeGen, m.stripMarqueeKey = 0, ""
+		}
 		m.slideFGKey = fgKey
 		m.slideFGKeyBase = fgKeyBase
 		m.slideFGUsedOver = r.over.shaped == cur
@@ -952,6 +1005,15 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 
 	r := d.r
 	m := &d.gpuUI.media
+	var stripMarqKey string
+	if s.strip {
+		r.useFont()
+		stripMarqKey = stripMarqueeKey(s, r)
+		if m.stripMarqueeGen == gen && m.stripMarqueeKey == stripMarqKey {
+			m.saverBaseOK = false
+			return 0, false
+		}
+	}
 	keyScene := s
 	keyScene.now = s.now.Truncate(time.Minute)
 	sk := skin()
@@ -960,17 +1022,14 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 	if s.saverCountdown {
 		countdownBucket = int(min(max(s.saverDone, 0), 1)*200 + 0.5)
 	}
-	saverKey := fmt.Sprintf("svwx|%p|%d|%v|%v|%v|%s|%v|%v|%v|%s|%v|%v|%v|%d|%v|%v|%v|%v|%v|%s|%s|%s|%s|%s|%s|%p|%v|%s|%v|%v|%dx%d",
+	saverKey := fmt.Sprintf("svwx|%p|%d|%v|%v|%v|%s|%v|%v|%v|%s|%v|%v|%v|%d|%v|%v|%v|%v|%v|%v|%p|%p|%s|%s|%s|%s|%s|%s|%p|%v|%s|%v|%v|%dx%d",
 		s.slideshowScreensaver, artGen, keyScene.now.Unix(), s.slideshowOverlay, s.slideshowClockAt,
 		s.slideshowCollageTitle, s.saverWeather, s.weather.Temp, s.weather.Condition,
 		s.linkDown, s.muted, s.addonListening, s.saverCountdown, countdownBucket,
-		s.slideshowCaptions, s.strip, s.appsPop, s.playing, s.paused,
+		s.slideshowCaptions, s.strip, s.appsPop, s.playing, s.paused, s.spoken,
+		s.radio.Thumb, s.radio.Art,
 		s.radio.Title, s.radio.Artist, s.radio.Now, s.radio.Chosen, s.libraryWord,
 		sk, skinPackOf(sk), r.faceKey(), screenLang(), walnut, cream, r.w, r.h)
-	if s.strip && m.saverMarqueeGen == gen && m.saverMarqueeKey == saverKey {
-		m.saverBaseOK = false
-		return 0, false
-	}
 
 	skipCanvas := m.saverGen == gen && m.saverBaseOK && m.saverKey == saverKey &&
 		d.dev.CanvasSeq() == m.saverCanvasSeq
@@ -981,11 +1040,15 @@ func (d *Display) tryGPUScreensaverWeatherFX(s scene, now time.Time) (time.Durat
 		hasMarquee := r.marq.next > 0
 		r.marq.next = 0
 		if hasMarquee {
-			m.saverMarqueeGen, m.saverMarqueeKey = gen, saverKey
+			if s.strip {
+				m.stripMarqueeGen, m.stripMarqueeKey = gen, stripMarqKey
+			}
 			m.saverBaseOK = false
 			return 0, false
 		}
-		m.saverMarqueeGen, m.saverMarqueeKey = 0, ""
+		if s.strip {
+			m.stripMarqueeGen, m.stripMarqueeKey = 0, ""
+		}
 		m.saverTop = max(brightestRGBAFast(r.dst), weatherParticleTop(s.artFx))
 	}
 
